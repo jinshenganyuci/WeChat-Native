@@ -66,6 +66,33 @@ class DispatchTests(unittest.TestCase):
     def send(self, **kw):
         return dispatch.deliver(self.s, **{**self.request, **kw})
 
+    def test_signed_tool_and_native_delivery_share_durable_occurrence_receipts(self):
+        from wechat_native.hermes.cron_tools import delivery_state
+
+        job = {"id": "1" * 12, "execution_id": "2" * 32}
+        args = dict(source="cron", confirmation="a" * 64, cron_tool=True, text="x" * 1900,
+                    operation=job["id"] + ":" + job["execution_id"])
+        self.assertIsNone(delivery_state(self.s, job, self.admin))
+        result = self.send(**args)
+        self.assertEqual(result["state"], "sent")
+        self.assertGreater(result["parts"], 1)
+        self.assertEqual(delivery_state(self.s, job, self.admin), "sent")
+        self.assertIsNone(delivery_state(self.s, job, "different@chatroom"))
+        self.assertIsNone(delivery_state(self.s, dict(job, execution_id="3" * 32), self.admin))
+        self.assertEqual(self.send(**args)["state"], "sent")
+        self.assertEqual(len(self.sent), result["parts"])
+        self.assertEqual(self.send(**dict(args, text="changed"))["state"], "conflict")
+        with closing(sqlite3.connect(self.state / "dispatch.sqlite")) as db:
+            for last, expected in (("unknown", "unknown"), ("failed", "failed"), ("sent", "sent")):
+                with db:
+                    db.execute("UPDATE wn_dispatch SET state=? WHERE idem=?", (last, self.sent[-1][0]))
+                self.assertEqual(delivery_state(self.s, job, self.admin), expected)
+        # An ordinary native dispatch must not create a synthetic tool claim.
+        other = dict(job, execution_id="4" * 32)
+        self.assertEqual(self.send(**dict(args, operation=job["id"] + ":" + other["execution_id"],
+                                          cron_tool=False))["state"], "sent")
+        self.assertIsNone(delivery_state(self.s, other, self.admin))
+
     def test_daemon_interop_and_proof_binds_payload(self):
         # Same public test vector as the daemon; these are not pairing keys.
         body = {"binding": self.binding, "deadline": "2027-01-15T08:00:00+00:00",

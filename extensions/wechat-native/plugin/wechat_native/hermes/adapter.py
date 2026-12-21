@@ -418,5 +418,7 @@ def register(ctx):
         display_tier="minimal", max_message_length=1800, emoji="💬")
     favorites.register_tool(ctx)
     proactive.register_tool(ctx)
+    from . import mcp_bridge
+    mcp_bridge.register(ctx)
     webctx.register(ctx)
     progress_signals.register(ctx)

@@ -10,7 +10,9 @@ from importlib import import_module
 _MODULES = {
     'agent.context_references': ('inert_references',),
     'agent.delegation_context': ('is_delegated_child_context',),
+    'cron.cancellation': ('cancel_requested',),
     'cron.delivery_queue': ('get_status',),
+    'cron.execution_identity': ('current_cron_execution', '_current_cron_execution_job'),
     'cron.executions': ('get_execution',),
     'cron.job_definition': ('JOB_DEFINITION_FIELDS',),
     'cron.jobs': ('_current_cron_store', '_normalize_job_record', 'get_job'),

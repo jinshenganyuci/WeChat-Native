@@ -1,4 +1,4 @@
-"""Owner-initiated WeChat delivery. A model can propose, never approve, a recipient."""
+"""Owner-initiated WeChat delivery from verified Hermes turns and private messages."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ from . import favorites
 from ..core.access import AccessError
 from ..core.addressing import (
     _FILE, _NEGATIVE, _SELF, _SEND, _addresses, _control, _display, _instructions,
-    _value, intent, is_command, lookup, mention_intent, scheduled_intent,
+    _value, check_direct_content, direct_recipient, intent, is_command, lookup, mention_intent, scheduled_intent,
 )
 from .outbound import Unsendable, attachment_hint
 from ..core.proactive_pending import Invalid, digest
@@ -25,21 +25,23 @@ TOOL = "wechat_send"
 _DENIED = "请使用管理员的微信私聊，或在本人登录的 Hermes 桌面端或网页版主智能体中调用微信。"
 _UNAVAILABLE = "无法核实本次请求的结果，请先检查微信或任务记录，避免重复发送。"
 _REVIEW = re.compile(r"/?查看微信草稿[ \t]+([a-fA-F0-9]{32})")
+_PICK = re.compile(r"(?:选(?:择)?\s*第?|第)\s*([1-9]\d?|[一二三四五六七八九十]|十[一二三四五六])\s*(?:个|位|号)?[。.]?")
 _RESTRICTED = ("已识别管理员身份。Hermes 当前设置只允许发给管理员本人和文件传输助手，没有发送或创建任务。"
-               "请在默认智能体的「连接 → 消息平台 → WeChat Native → 微信主动投递」检查「确认后投递到好友和群」，"
+               "请在默认智能体的「连接 → 消息平台 → WeChat Native → 微信主动投递」检查「允许主动投递到好友和群」，"
                "并在手机「Hermes 配对」检查「主动外发授权」。开启后可在本对话重新发起。")
 _CARDS = OrderedDict()
 _LOCK = threading.RLock()
 
 
-def _cache(key, text=None):
+def _cache(key, text=None, state=None):
     with _LOCK:
         now = time.monotonic()
         while _CARDS and next(iter(_CARDS.values()))[0] < now:
             _CARDS.popitem(last=False)
-        if text is not None:
+        # A later search or selection in the same turn must not obscure a delivery receipt.
+        if text is not None and not (key in _CARDS and _CARDS[key][2] in ("sent", "scheduled", "unknown")):
             _CARDS.pop(key, None)
-            _CARDS[key] = (now + pending.TTL, text)
+            _CARDS[key] = (now + pending.TTL, text, state)
             if len(_CARDS) > 64:
                 _CARDS.popitem(last=False)
         return _CARDS.get(key, (0, None))[1]
@@ -118,7 +120,7 @@ def _context():
     sid, turn_id, words = evidence
     service = Service()
     # Both Hermes GUI clients use the existing signed webui delivery channel.
-    return service, Actor("webui", dispatch.owner_id(service), sid, turn_id, words, service.phone.binding,
+    return service, Actor("webui", dispatch.owner_id(service), sid, turn_id, words, service.phone.binding.copy(),
                           lambda: webctx.current() == evidence)
 
 
@@ -141,6 +143,31 @@ def _resolve(service, actor, query):
     choices = lookup(service, query)
     if len(choices) == 1 and choices[0]["id"] == actor.owner and not _addresses(instruction, {query}):
         raise Invalid("请在发送要求中明确指定管理员本人。")
+    return choices
+
+
+def _gui_choices(service, actor, query, mention):
+    # Resolve exactly what the owner typed, even if a model has already searched
+    # and passed the ID of one of several people sharing that name.
+    original = direct_recipient(actor.words)
+    if original.casefold() in _SELF | _FILE or original == actor.owner:
+        if original.casefold() in _FILE:
+            matches = query.casefold() in _FILE
+        else:
+            matches = query.casefold() in _SELF or query == actor.owner
+        return _resolve(service, actor, query) if matches else []
+    choices = [mentions.room(service, original)] if mention else _resolve(service, actor, original)
+    instruction = _instructions(actor.words)
+    if re.search(r"(?:微信群聊?|群聊?\s+)\s*" + re.escape(original), instruction):
+        choices = [row for row in choices if row["type"] == "room"]
+    elif re.search(r"好友\s*" + re.escape(original), instruction):
+        choices = [row for row in choices if row["type"] == "contact"]
+    # Directory search is fuzzy. A lone substring hit is not a verified address.
+    choices = [row for row in choices if original == row["id"] or original in row["name"].split(" / ")]
+    ids = [row["id"] for row in choices]
+    if ((original.startswith("wxid_") or original.endswith("@chatroom")) and ids != [original]
+            or query != original and query not in ids):
+        raise Invalid("工具收件人与本轮指定的名称或 ID 不一致，没有发送。")
     return choices
 
 
@@ -231,6 +258,11 @@ def prepare_draft(args):
 def _preview(body, code):
     choices = body["choices"]
     many = len(choices) > 1
+    if body.get("direct_choice"):
+        verb = "创建定时任务" if "spec" in body else "发送"
+        return "\n".join(["找到多个收件人，请选择一位。",
+                          *(f"{i}. {_display(r)}" for i, r in enumerate(choices, 1)),
+                          f"10 分钟内在本对话回复“选第 2 个”等序号即{verb}，或回复“取消发送”。"])
     lines = ["微信发送确认单 · 尚未发送" if "spec" not in body else "微信定时任务确认单 · 尚未创建"]
     if many:
         lines += ["找到多个候选，请先选择唯一收件人。"]
@@ -263,8 +295,11 @@ def _deliver(service, actor, body, origin, code=""):
     row = body["choices"][0]
     target = row["id"]
     personal = target in ("filehelper", actor.owner)
+    direct = actor.source == "webui" and not code
+    if direct and (origin != actor.turn) != (body.get("direct_choice") is True):
+        raise Invalid(_DENIED)
     if not personal:
-        if not code or origin == actor.turn:
+        if not direct and (not code or origin == actor.turn):
             raise Invalid(_DENIED)
         current = [item for item in lookup(service, target) if item["id"] == target]
         if current != [row]:
@@ -273,7 +308,7 @@ def _deliver(service, actor, body, origin, code=""):
         raise Invalid(_RESTRICTED)
     if "member" in body:
         mentions.verify(service, target, body["member"])
-    if code:
+    if code or direct:
         # The approved bytes are bound to the immutable copy, never to the
         # original path. Detect corruption before dispatch starts any upload.
         from ..core.outbox import prepare_parts
@@ -289,15 +324,23 @@ def _deliver(service, actor, body, origin, code=""):
     if "spec" in body:
         from . import routines
         try:
-            result = routines.create_confirmed(service, actor.owner, target, body["spec"],
-                                               origin if private else "", actor.turn if private and not personal else "",
-                                               code if not personal else "", request_id=origin)
+            if direct:
+                result = routines.create_direct(service, actor, body, origin)
+            else:
+                result = routines.create_confirmed(service, actor.owner, target, body["spec"],
+                                                   origin if private else "", actor.turn if private and not personal else "",
+                                                   code if not personal else "", request_id=origin)
         except ValueError as exc:
             raise Invalid("定时任务未创建，请检查收件人和执行时间。") from exc
         return {"state": "scheduled", "message": f"已创建微信定时任务，固定投递到{_display(row)}。任务编号 {result['id']}"}
     confirmation = ""
     if not personal:
-        confirmation = (actor.turn + ":" + code) if private else digest([actor.scope, origin, actor.turn, code, body])
+        if direct:
+            # The journal binds the recipient, parts, member and stable content hashes.
+            # Never include the randomized spool path in the admission proof.
+            confirmation = digest(["gui-direct-v1", actor.scope, origin, actor.turn, actor.words])
+        else:
+            confirmation = (actor.turn + ":" + code) if private else digest([actor.scope, origin, actor.turn, code, body])
     result = dispatch.deliver(service, source=actor.source, target=target,
                               operation=origin if private else digest([actor.scope, origin]),
                               text=body["text"], media=body["media"], event_id=origin if private else "",
@@ -326,7 +369,7 @@ def _control_request(service, actor, control):
         return {"state": "pending", "message": _preview(body, next_code)}
     try:
         if action == "取消":
-            return {"state": "cancelled", "message": "已取消这份确认单，没有发送或创建任务。"}
+            return {"state": "cancelled", "message": "已取消，没有发送或创建任务。"}
         return _deliver(service, actor, body, origin, code)
     finally:
         pending.discard(service, body)
@@ -338,13 +381,21 @@ def _request(service, actor, args):
     if control:
         # Neither code nor selection nor the confirm/cancel decision comes from the model.
         return _control_request(service, actor, control)
+    if actor.source == "webui":
+        words = actor.words.strip()
+        if selection := _PICK.fullmatch(words):
+            n = selection[1]
+            index = int(n) if n.isdecimal() else (10 if len(n) == 2 else 0) + "〇一二三四五六七八九十".index(n[-1])
+            return _control_request(service, actor, ("选择", None, index))
+        if words == "取消发送":
+            return _control_request(service, actor, ("取消", None, None))
     review = _REVIEW.fullmatch(actor.words.strip())
     if review:
         # Only a committed GUI message can claim a draft. Tool parameters are ignored.
         body, code = pending.adopt(service, actor, review[1].lower())
         return {"state": "choose" if len(body["choices"]) > 1 else "pending", "message": _preview(body, code)}
     if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members", "schedule"):
-        raise Invalid("请在原对话中单独回复确认单上的完整指令。")
+        raise Invalid("请在原对话中明确指定微信操作。")
     query = _value(args.get("target"), 128)
     if not intent(actor.words):
         raise Invalid("请先明确要求查找微信联系人或发送微信消息。")
@@ -369,7 +420,13 @@ def _request(service, actor, args):
         raise Invalid("请在本轮明确要求创建定时任务。")
     if scheduled_intent(actor.words) and args["action"] == "send" and not re.search(r"现在就发|立即发送", instruction):
         raise Invalid("检测到定时要求，不能立即发送。请改用定时任务。")
-    choices = [mentions.room(service, query)] if mention else _resolve(service, actor, query)
+    if actor.source == "webui":
+        pending.reject_previous(service, actor)
+        if args["action"] == "send":
+            check_direct_content(actor.words, args.get("text", ""), args.get("media"), args.get("member"))
+        choices = _gui_choices(service, actor, query, mention)
+    else:
+        choices = [mentions.room(service, query)] if mention else _resolve(service, actor, query)
     if not choices:
         raise Invalid("没有找到符合条件的微信好友或群，没有发送。")
     actor.guard(service)
@@ -381,7 +438,11 @@ def _request(service, actor, args):
     saved = False
     try:
         actor.guard(service)
-        if len(choices) != 1 or choices[0]["id"] not in (actor.owner, "filehelper"):
+        if actor.source == "webui":
+            pending.supersede_choices(service, actor)
+        if len(choices) != 1 or (actor.source == "owner_dm" and choices[0]["id"] not in (actor.owner, "filehelper")):
+            if actor.source == "webui":
+                body["direct_choice"] = True
             code = pending.issue(service, actor, body)
             saved = True
             return {"state": "choose" if len(choices) > 1 else "pending", "message": _preview(body, code)}
@@ -414,7 +475,7 @@ def _run(service, actor, args):
         with _LOCK:
             old = _cache(key)
             if not old or result["state"] in ("pending", "choose", "sent", "scheduled", "cancelled"):
-                _cache(key, result["message"])
+                _cache(key, result["message"], result["state"])
     return result
 
 
@@ -430,12 +491,17 @@ def command(service, event, token, *, live):
 
 def _tool(args, **_):
     try:
+        from . import cron_tools
+        if cron_tools.in_execution():
+            return json.dumps(cron_tools.run(args), ensure_ascii=False)
         service, actor = _context()
         result = _run(service, actor, args)
         if result.get("state") in ("pending", "choose"):
             # The native final-output hook prints the immutable card. The model
             # receives no capability code and cannot fabricate a follow-up turn.
-            result = {"state": result["state"], "message": "已生成确认单，尚未发送或创建定时任务。"}
+            result = {"state": result["state"], "message": (
+                "有多个候选，等待本人在原对话选择收件人。" if result["state"] == "choose"
+                else "已生成确认单，尚未发送或创建定时任务。")}
     except Exception:
         result = {"error": _DENIED}
     return json.dumps(result, ensure_ascii=False)
@@ -443,16 +509,18 @@ def _tool(args, **_):
 
 def register_tool(ctx):
     description = ("管理员在 Hermes 桌面端、网页版默认智能体或本人微信私聊中主动发微信或搜索分身通讯录。"
-                   "本轮须明确要求发送或查找。target 可使用本轮或会话上文明确的"
-                   "姓名、备注、微信 ID、群名或群 ID。重名时使用原始称呼，由用户选择。用户已明确选择候选时使用该候选的 ID。"
+                   "本人在 Hermes 默认智能体明确指定后直接发送或创建任务，无需确认码。target 使用本人提供的"
+                   "姓名、备注、微信 ID、群名或群 ID，不能替用户在重名结果中挑选。收到“选第 2 个”等选择时仅传 action=select。"
                    "只有本轮明确要求发给本人或文件传输助手，才使用这两个收件人。"
                    "用 search 查好友和群，members 按 target 群、member 姓名或 ID 查群成员。"
                    "send 支持文字及附件。转发 AList、UC 等网盘文件时先用来源工具下载到 Hermes，再传本地绝对路径。"
                    "发送查询结果时先调用对应工具，将结果整理为正文或文件。图片、GIF 和视频优先原生发送，不兼容时保留原文件。"
                    "原生群 @ 用 send，member 指定一名成员，text 仅填 @ 之后的正文，不混附件，不得改用普通文字冒充提醒。"
-                   "发给其他好友和群时，系统会显示确认单。收到用户单独发送的查看微信草稿、选择发送、确认发送或取消发送指令，"
+                   "仅管理员微信私聊对外发送和手动查看草稿保留确认单。收到用户单独发送的查看微信草稿、选择发送、确认发送或取消发送指令，"
                    "分别调用 review、select、confirm 或 cancel，只传 action，由系统读取原消息。"
-                   "指定好友或群定时投递用 schedule，指定本人用原生 cronjob。回执未知时先核实，避免重发或宣称成功。")
+                   "定时投递用 schedule 或原生 cronjob。本人授权的后台任务也可按条件直接用 send 给指定目标推送，"
+                   "例如有 Telegram 更新才推送，无更新保持静默。避免在同一任务中既主动发又重复投递。"
+                   "回执未知时先核实，避免重发或宣称成功。")
     ctx.register_tool(name=TOOL, toolset=TOOL, description=description, handler=_tool,
         default_platforms=("cli", "desktop", "wechat_native_owner_turn"),
         schema={"name": TOOL, "description": description, "parameters": {

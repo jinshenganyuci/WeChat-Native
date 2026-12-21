@@ -146,7 +146,7 @@ function Picker({ connectionId, onLock, prompt }: {
           <Identity contact={candidate} />
           <p className="text-xs leading-5">将投递这项例行任务生成的文字及附件，到点不再询问。</p>
           {prompt.trim() && <p className="max-h-24 overflow-auto whitespace-pre-wrap break-all text-xs text-muted-foreground">{prompt}</p>}
-          {page.restricted !== false && <p className="text-xs text-muted-foreground">尚未启用外部收件人，只能选择管理员或文件传输助手。</p>}
+          {page.restricted !== false && <p className="text-xs text-muted-foreground">当前只能选择管理员或文件传输助手。要选择其他收件人，请在「微信主动投递」中开启「允许主动投递到好友和群」。</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <Button onClick={() => setCandidate(undefined)} type="button" variant="ghost">重新选择</Button>
             <Button disabled={page.restricted !== false} type="button"

@@ -53,6 +53,8 @@ case $mode in
         runtime_paths=(
             cron/jobs.py
             cron/job_definition.py
+            cron/scheduler.py
+            cron/scheduler_prompt.py
             cron/scheduler_delivery.py
             hermes_cli/web_server_cron.py
             gateway/session_recovery.py

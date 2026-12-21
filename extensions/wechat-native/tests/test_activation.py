@@ -74,7 +74,9 @@ class ActivationTests(unittest.TestCase):
         ctx.register_platform.assert_called_once()
         self.assertEqual(ctx.register_platform.call_args.kwargs['name'], 'wechat_native')
         self.assertEqual({call.kwargs['name'] for call in ctx.register_tool.call_args_list},
-                         {'wechat_favorites', 'wechat_send'})
+                         {'wechat_favorites', 'wechat_send', 'mcp__wechat_native__send',
+                          'mcp__wechat_native__search', 'mcp__wechat_native__members',
+                          'mcp__wechat_native__schedule'})
         self.assertEqual({call.args[0] for call in ctx.register_hook.call_args_list},
                          {'transform_llm_output', 'on_tool_start', 'post_tool_call',
                           'on_human_input_request', 'on_human_input_resolved'})

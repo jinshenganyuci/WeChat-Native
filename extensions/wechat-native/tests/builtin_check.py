@@ -11,11 +11,12 @@ from urllib.parse import urlsplit
 
 HERMES = Path('/opt/hermes')
 EXTENSION = Path(__file__).resolve().parents[1]
-CRON_FILES = {
+BACKED_UP_CRON_FILES = {
     'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py', 'hermes_cli/web_server_cron.py',
 }
+SCHEDULER_FILES = {'cron/scheduler.py', 'cron/scheduler_prompt.py'}
 PROJECT_FILES = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
-RUNTIME_FILES = CRON_FILES | PROJECT_FILES
+RUNTIME_FILES = BACKED_UP_CRON_FILES | SCHEDULER_FILES | PROJECT_FILES
 
 
 def installed_file(path):
@@ -53,10 +54,14 @@ def check_plugin():
 
 def check_runtime():
     upstream = Path('/opt/wn-upstream')
-    # A locked image must preserve every pristine source independently.
-    # Regeneration from those originals must reproduce every installed byte.
-    for name in RUNTIME_FILES:
+    # The image backs up six originals. For the two scheduler edits the
+    # patcher also accepts a byte-exact reversal matching its pinned digest.
+    # Always verify the regenerated files against the installed runtime.
+    for name in BACKED_UP_CRON_FILES | PROJECT_FILES:
         installed_file(upstream / name)
+    for name in SCHEDULER_FILES:
+        if (upstream / name).exists():
+            installed_file(upstream / name)
     with tempfile.TemporaryDirectory(prefix='wn-builtin-runtime-') as tmp:
         expected = Path(tmp)
         subprocess.run([sys.executable, '-B', str(EXTENSION / 'runtime/cron_patch.py'),

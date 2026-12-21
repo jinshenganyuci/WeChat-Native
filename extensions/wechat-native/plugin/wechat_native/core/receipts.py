@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS wn_dispatch (
     state TEXT NOT NULL DEFAULT 'ready', upload TEXT, action TEXT, due INTEGER
 );
 CREATE INDEX IF NOT EXISTS wn_dispatch_due ON wn_dispatch(scope,due) WHERE due IS NOT NULL;
+CREATE TABLE IF NOT EXISTS wn_cron_tools (
+    idem TEXT PRIMARY KEY, parts INTEGER NOT NULL
+);
 """
 _DENIED = "当前身份没有主动投递权限。"
 _PROOF = re.compile("[a-f0-9]{64}")

@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sys
 import tempfile
 import threading
@@ -85,7 +84,7 @@ class WebTurnTests(unittest.TestCase):
         self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
         self.read.assert_called_once_with(admission_id="admission-test")
 
-    def test_desktop_proposes_and_owner_confirms_in_a_fresh_gui_turn(self):
+    def test_desktop_owner_direct_send_pins_original_recipient_and_text(self):
         from wechat_native import dispatch, proactive
         from wechat_native.hermes import service
 
@@ -105,23 +104,25 @@ class WebTurnTests(unittest.TestCase):
         self.enterContext(patch.object(service, "Service", return_value=SimpleNamespace(root=root, phone=phone)))
         self.enterContext(patch.object(dispatch, "owner_id", return_value="wxid_owner"))
         send = self.enterContext(patch.object(dispatch, "deliver", return_value={"state": "sent", "sent": 1}))
-        result = json.loads(proactive._tool({"action": "send", "target": room, "text": "在"}))
-        self.assertEqual(result.get("state"), "pending", result)
+        args = {"action": "send", "target": room, "text": "在"}
+        for extra in ({"target": "222@chatroom"}, {"text": "已替换"}, {"confirmation": "forged"}):
+            result = json.loads(proactive._tool({**args, **extra}))
+            self.assertEqual(result.get("state"), "denied", result)
+        send.assert_not_called()
+        result = json.loads(proactive._tool(args))
+        self.assertEqual(result.get("state"), "sent", result)
         card = webctx._transform_llm_output()
         self.assertIn(room, card)
-        code = re.search(r"确认发送 [a-f0-9]{8}", card)[0]
-        self.assertNotIn(code, result["message"])
-        send.assert_not_called()
-
-        self.event.message_id = self.row.admission_id = "admission-confirm"
-        self.submission_id = self.row.request_id = "submit-confirm"
-        self.live.event_stream.execution["admission_id"] = self.event.message_id
-        self.row.payload["text"] = code
-        approved = json.loads(proactive._tool({"action": "confirm", "target": "wxid_wrong"}))
-        self.assertEqual(approved.get("state"), "sent", approved)
+        self.assertEqual(card, result["message"])
+        self.assertNotIn("确认单", card)
         send.assert_called_once()
         self.assertEqual(send.call_args.kwargs["target"], room)
         self.assertEqual(send.call_args.kwargs["text"], "在")
+        self.assertRegex(send.call_args.kwargs["confirmation"], "^[a-f0-9]{64}$")
+        self.assertFalse((root / "send-approval.sqlite").exists())
+        self.row.principal_id = "uid:2000"
+        self.assertIn("error", json.loads(proactive._tool(args)))
+        send.assert_called_once()
 
     def test_native_desktop_requires_the_same_active_owner_admission(self):
         self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop", "version": "1.0.8"}

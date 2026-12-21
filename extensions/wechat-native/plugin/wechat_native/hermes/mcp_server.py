@@ -1,21 +1,23 @@
-"""Standard MCP stdio transport for drafts. Only Hermes can approve a draft."""
+"""MCP server shared by the draft-only stdio entry point and the Hermes client."""
+from copy import deepcopy
 import json
 import os
 import sys
 
 
 _NULLABLE = frozenset({"media", "member", "name"})
+_TARGET = {"type": "string", "maxLength": 128, "description": "好友昵称、备注、微信 ID、群名或完整群 ID。"}
 _TOOLS = {
     "wechat_prepare_send": {
         "action": "send",
         "description": "为已配对的微信创建文字、附件或群成员 @ 草稿。返回草稿编号。需要管理员在 Hermes 查看并确认。",
         "required": ("target",),
         "properties": {
-            "target": {"type": "string", "description": "好友昵称、备注、微信 ID、群名或完整群 ID。"},
-            "text": {"type": "string", "description": "拟发送的文字。", "default": ""},
+            "target": _TARGET,
+            "text": {"type": "string", "maxLength": 32000, "description": "拟发送的文字。", "default": ""},
             "media": {"type": "array", "items": {"type": "string"}, "maxItems": 10,
                       "description": "调用端与 Hermes 共用的本地文件路径。"},
-            "member": {"type": "string", "description": "要 @ 的群成员昵称或微信 ID。"},
+            "member": {"type": "string", "maxLength": 128, "description": "要 @ 的群成员昵称或微信 ID。"},
         },
     },
     "wechat_prepare_schedule": {
@@ -23,13 +25,21 @@ _TOOLS = {
         "description": "为微信创建例行投递草稿。请在 Hermes 核对目标、时间及任务内容并确认。",
         "required": ("target", "schedule", "prompt"),
         "properties": {
-            "target": {"type": "string", "description": "好友昵称、备注、微信 ID、群名或完整群 ID。"},
-            "schedule": {"type": "string", "description": "Hermes 例行任务支持的时间表达式。"},
-            "prompt": {"type": "string", "description": "到点执行的任务说明。"},
-            "name": {"type": "string", "description": "例行任务名称。"},
+            "target": _TARGET,
+            "schedule": {"type": "string", "maxLength": 160, "description": "Hermes 例行任务支持的时间表达式。"},
+            "prompt": {"type": "string", "maxLength": 10000, "description": "到点执行的任务说明。"},
+            "name": {"type": "string", "maxLength": 120, "description": "例行任务名称。"},
         },
     },
 }
+
+
+def _schema(tool):
+    properties = deepcopy(tool["properties"])
+    for key in _NULLABLE.intersection(properties).difference(tool["required"]):
+        properties[key] = {"anyOf": [properties[key], {"type": "null"}]}
+    return {"type": "object", "required": list(tool["required"]),
+            "properties": properties, "additionalProperties": False}
 
 
 def _denied(message="无法创建微信草稿。请检查 Hermes 主智能体的配置和配对状态。"):
@@ -41,12 +51,12 @@ def _valid(tool, args):
             or args.keys() - tool["properties"].keys()):
         return False
     for key, value in args.items():
-        if key in _NULLABLE and value is None:
+        if key in _NULLABLE and key not in tool["required"] and value is None:
             continue
         if key == "media":
             if not isinstance(value, list) or len(value) > 10 or not all(isinstance(x, str) for x in value):
                 return False
-        elif not isinstance(value, str):
+        elif not isinstance(value, str) or len(value) > tool["properties"][key]["maxLength"]:
             return False
     return True
 
@@ -70,29 +80,27 @@ def _prepare(tool, args):
     return _denied()
 
 
-def _build_server():
+def _build_server(*, tools=_TOOLS, invoke=_prepare):
     import anyio
     import mcp_types as types
     from mcp.server import Server
 
     async def list_tools(_ctx, _params):
-        return types.ListToolsResult(tools=[types.Tool(name=name, description=tool["description"], input_schema={
-            "type": "object", "required": list(tool["required"]),
-            "properties": {key: ({"anyOf": [schema, {"type": "null"}]} if key in _NULLABLE else schema)
-                           for key, schema in tool["properties"].items()},
-            "additionalProperties": False,
-        }) for name, tool in _TOOLS.items()])
+        return types.ListToolsResult(tools=[
+            types.Tool(name=name, description=tool["description"], input_schema=_schema(tool))
+            for name, tool in tools.items()
+        ])
 
     async def call_tool(_ctx, params):
         # Validate unmodified arguments ourselves so an SDK validation diagnostic cannot echo the payload.
-        tool = _TOOLS.get(params.name)
+        tool = tools.get(params.name)
         arguments = params.arguments
         invalid = tool is None or not _valid(tool, arguments)
         result = (_denied("工具名称或参数不受支持。") if invalid
-                  else await anyio.to_thread.run_sync(_prepare, tool, arguments))
+                  else await anyio.to_thread.run_sync(invoke, tool, arguments))
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
-            structured_content=result, is_error=invalid,
+            structured_content=result, is_error=invalid or "error" in result,
         )
 
     return Server("wechat-native", on_list_tools=list_tools, on_call_tool=call_tool)

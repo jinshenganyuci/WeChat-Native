@@ -44,6 +44,7 @@ assert set(mounts) == {
     '/opt/wn-device', '/opt/wn-state', '/opt/data/plugins/wechat_native',
     '/opt/hermes/apps/desktop/dist-webapp',
     '/opt/hermes/cron/jobs.py', '/opt/hermes/cron/job_definition.py',
+    '/opt/hermes/cron/scheduler.py', '/opt/hermes/cron/scheduler_prompt.py',
     '/opt/hermes/cron/scheduler_delivery.py', '/opt/hermes/hermes_cli/web_server_cron.py',
     '/opt/hermes/gateway/session_recovery.py', '/opt/hermes/tui_gateway/methods_projects.py',
 }

@@ -631,13 +631,15 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
         <div className="grid min-w-0 gap-3 border-t border-border p-4">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <label className="text-xs font-medium" htmlFor={id}>确认后投递到好友和群</label>
-              <p className={caption}>在 Hermes 确认收件人和内容后，主智能体可代你发消息或文件。</p>
+              <label className="text-xs font-medium" htmlFor={id}>允许主动投递到好友和群</label>
+              <p className={caption}>开启后，你本人在 Hermes 桌面端或网页版向默认智能体明确指定收件人和内容，即可直接发送消息或文件。</p>
             </div>
             <Switch checked={snapshot?.enabled === true} disabled={!snapshot?.editable || saving} id={id}
               onCheckedChange={enabled => enabled ? setConfirm(true) : void save(false)} size="xs" />
           </div>
-          <p className={caption}>还需在手机 App 的「Hermes 配对」中为当前连接授权向其他好友和群发送。</p>
+          <p className={caption}>你在默认智能体创建的一次性或周期定时任务，可自动投递结果，也可在满足条件时调用微信工具或 MCP 发送，无需逐次确认。</p>
+          <p className={caption}>管理员在微信私聊中要求代发时仍需确认。好友、群成员和其他智能体无权代发。</p>
+          <p className={caption}>请在手机 App 的「Hermes 配对」中为当前绑定开启「主动外发授权」。已开启的无需重复操作。</p>
           {snapshot?.editable === false && <p className={caption}>此设置由服务环境固定。</p>}
           {!snapshot && !error && <p className={caption} role="status">正在读取…</p>}
           {confirm && (

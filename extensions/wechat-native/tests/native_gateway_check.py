@@ -1,11 +1,12 @@
 """Run inside a disposable Docker-Hermes container with --network none.
 
 Use a fresh home and the actual adapter, pump, gateway, profile stores and agent.
-Only the handset and the OpenAI-compatible upstream are simulated.
+The handset, Telegram feed and OpenAI-compatible upstream are simulated.
 """
 import asyncio
 import base64
 from contextlib import chdir, closing, contextmanager
+from datetime import datetime
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -46,6 +47,8 @@ GUI_ROOM = "555@chatroom"
 SEND_OWNER = "用微信给我发消息：DELIVERY_SELF"
 SEND_HELPER = "给文件传输助手发消息：DELIVERY_HELPER"
 SEND_OTHER = "用微信给小李发消息：DELIVERY_OTHER"
+SEND_MCP = "用微信给小李发消息：DELIVERY_MCP"
+MCP_PROPOSAL = {"target": "小李", "text": "DELIVERY_MCP"}
 SEND_CASES = {
     SEND_OWNER: ("owner", {"action": "send", "target": "我", "text": "DELIVERY_SELF"}),
     SEND_HELPER: ("helper", {"action": "send", "target": "文件传输助手", "text": "DELIVERY_HELPER"}),
@@ -54,10 +57,14 @@ SEND_CASES = {
 ROUTINE_TOOL = "cronjob_manage"
 ROUTINE_REQUEST = "两小时后提醒我一次：DELIVERY_ONCE"
 ROUTINE_GROUP = "两小时后提醒我一次：DELIVERY_ONCE_GROUP"
+ROUTINE_LOCAL = f"两小时后检查 Telegram 频道 DELIVERY_ONCE_LOCAL，如有更新就通过微信发给 {GUI_ROOM}"
 ROUTINE_NAME = "DELIVERY_ONCE"
 MCP_TOOL = "mcp__fixture__ping"
 MCP_DESCRIPTION = "Return the fixed offline test response."
 MCP_RESULT = "NATIVE_MCP_PONG"
+NEWS_TOOL = "mcp__fixture__telegram_updates"
+NEWS_DESCRIPTION = "Read the next Telegram channel update after a cursor."
+MCP_SEND_TOOL = "mcp__wechat_native__send"
 ROUTINE_LIST = "定时任务有哪些"
 OLD_HINTS = ("本轮微信通讯录和主动发送使用", "用户当前明确提出微信收藏请求时")
 PROGRESS_PREFIX = "wn-progress-"
@@ -75,6 +82,40 @@ class Attachment(NamedTuple):
         return hashlib.sha256(self.payload).hexdigest()
 
 
+class NewsJob(NamedTuple):
+    channel: str
+    target: str
+    send_tool: str
+    recurring: bool
+    also_deliver: bool = False
+
+    @property
+    def prompt(self):
+        route = "使用微信发送工具" if self.send_tool else "通过微信"
+        return f"检查 Telegram 频道 {self.channel}，如有更新就{route}发给 {self.target}，无更新时保持静默。"
+
+    @property
+    def request(self):
+        return ("创建定时任务，每两小时" if self.recurring else "创建定时任务，两小时后") + self.prompt
+
+    @property
+    def deliver(self):
+        if self.send_tool and not self.also_deliver:
+            return "local"
+        return f"{PLATFORM}:{self.target}"
+
+
+NEWS_JOBS = (
+    NewsJob("TG_NATIVE_ONCE", GUI_ROOM, "", False),
+    NewsJob("TG_NATIVE_REPEAT", "wxid_li", "", True),
+    NewsJob("TG_TOOL_ONCE", "wxid_li", SEND_TOOL, False),
+    NewsJob("TG_TOOL_REPEAT", GUI_ROOM, SEND_TOOL, True),
+    NewsJob("TG_MCP_ONCE", GUI_ROOM, MCP_SEND_TOOL, False),
+    NewsJob("TG_MCP_REPEAT", "wxid_li", MCP_SEND_TOOL, True),
+    NewsJob("TG_BOTH_ONCE", GUI_ROOM, MCP_SEND_TOOL, False, also_deliver=True),
+)
+
+
 def serve_mcp():
     from mcp.server.mcpserver import MCPServer
 
@@ -83,6 +124,10 @@ def serve_mcp():
     @server.tool(description=MCP_DESCRIPTION)
     def ping() -> str:
         return MCP_RESULT
+
+    @server.tool(description=NEWS_DESCRIPTION)
+    def telegram_updates(channel: str, cursor: int) -> str:
+        return f"TG_EMPTY_{channel}" if cursor else f"TG_UPDATE_{channel}"
 
     server.run(transport="stdio")
 
@@ -119,6 +164,46 @@ def offer_tool(choice, messages, tools, name, arguments, call_id, denied, *, des
     choice["message"]["content"] = denied
 
 
+def news_turn(choice, messages, tools, case, cursors):
+    """Create with the native tool. In the scheduled run, branch on a real MCP result."""
+    user = next(str(m["content"]) for m in reversed(messages) if m["role"] == "user")
+    if case.request in user:
+        create_id = "call_create_" + case.channel
+        if (result := tool_result(messages, create_id)) is not None:
+            choice["message"]["content"] = "NEWS_CREATED" if "job_id" in result else "NEWS_CREATE_FAILED"
+        else:
+            args = {"action": "create", "schedule": "every 2h" if case.recurring else "in 2h",
+                    "name": case.channel, "prompt": case.prompt, "deliver": case.deliver, "wrap_response": "off"}
+            offer_tool(choice, messages, tools, ROUTINE_TOOL, args, create_id, "NEWS_CREATE_DENIED",
+                       description="Schedule recurring or one-off agent tasks")
+        return
+
+    read_id = "call_read_" + case.channel
+    update = "TG_UPDATE_" + case.channel
+    if (feed := tool_result(messages, read_id)) is None:
+        args = {"channel": case.channel, "cursor": int(case.channel in cursors)}
+        offer_tool(choice, messages, tools, NEWS_TOOL, args, read_id, "NEWS_READ_DENIED",
+                   description=NEWS_DESCRIPTION)
+    elif "TG_EMPTY_" + case.channel in feed:
+        choice["message"]["content"] = "[SILENT]"
+    elif update not in feed:
+        choice["message"]["content"] = "NEWS_READ_FAILED"
+    else:
+        cursors.add(case.channel)
+        send_id = "call_dispatch_" + case.channel
+        if not case.send_tool:
+            choice["message"]["content"] = update
+        elif tool_result(messages, send_id) is not None:
+            # Force a non-silent native queue entry for a job which already
+            # sent by MCP. Its generated summary must never reach the phone.
+            choice["message"]["content"] = "ALREADY_POSTED" if case.also_deliver else "[SILENT]"
+        else:
+            args = {"target": case.target, "text": update}
+            if case.send_tool == SEND_TOOL:
+                args["action"] = "send"
+            offer_tool(choice, messages, tools, case.send_tool, args, send_id, "NEWS_SEND_DENIED", description="")
+
+
 def fixtures(home):
     from test_inbound import picture
 
@@ -151,6 +236,7 @@ def fixtures(home):
 @contextmanager
 def model_endpoint(key, media, model_holds):
     calls = []
+    cursors = set()
     replies = {
         "NATIVE_VIDEO": f"MEDIA:{media['video'].path}",
         "NATIVE_AUDIO_FILE": f"[[audio_as_voice]]\nMEDIA:{media['tone'].path}",
@@ -230,7 +316,9 @@ def model_endpoint(key, media, model_holds):
                         return self.send_error(503, "Fixture timed out waiting for progress assertion")
                     reply = PROGRESS_RESPONSE + progress_prompt
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
-            if primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
+            if primary and (news := next((case for case in NEWS_JOBS if case.channel in last), None)):
+                news_turn(choice, messages, tools, news, cursors)
+            elif primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
                                               if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments, expected, success = favorite
                 # A later progress probe repeats the same query in the same
@@ -244,20 +332,22 @@ def model_endpoint(key, media, model_holds):
                 else:
                     offer_tool(choice, messages, tools, FAVORITES_TOOL, arguments, call_id,
                                "FAVORITES_DENIED", description="搜索、查看或添加本人微信收藏")
-            elif primary and str(users[-1]).endswith((ROUTINE_REQUEST, ROUTINE_GROUP)):
+            elif primary and last.endswith((ROUTINE_REQUEST, ROUTINE_GROUP, ROUTINE_LOCAL)):
                 # Exercise the model-facing native tool and its default delivery
                 # policy without a supplied destination. Separately try an
                 # explicit WeChat delivery from a group and verify denial.
-                group = str(users[-1]).endswith(ROUTINE_GROUP)
-                call_id = "call_create_group" if group else "call_create_once"
-                name = ROUTINE_NAME + ("_GROUP" if group else "")
+                group, local = last.endswith(ROUTINE_GROUP), last.endswith(ROUTINE_LOCAL)
+                name = ROUTINE_NAME + ("_GROUP" if group else "_LOCAL" if local else "")
+                call_id = "call_create_" + name
                 if (result := tool_result(messages, call_id)) is not None:
-                    created = all(field in result for field in ("job_id", name, PLATFORM))
+                    created = all(field in result for field in ("job_id", name, "local" if local else PLATFORM))
                     choice["message"]["content"] = "DELIVERY_ONCE_CREATED" if created else "DELIVERY_ONCE_DENIED"
                 else:
                     args = {"action": "create", "schedule": "in 2h", "name": name, "prompt": name}
                     if group:
                         args["deliver"] = PLATFORM
+                    if local:
+                        args.update(deliver="local", prompt=ROUTINE_LOCAL)
                     offer_tool(choice, messages, tools, ROUTINE_TOOL, args, call_id,
                                "DELIVERY_ONCE_DENIED", description="Schedule recurring or one-off agent tasks")
             elif primary and str(users[-1]).endswith(ROUTINE_LIST):
@@ -267,6 +357,12 @@ def model_endpoint(key, media, model_holds):
                 else:
                     offer_tool(choice, messages, tools, MCP_TOOL, {}, call_id, "MCP_DENIED",
                                description=MCP_DESCRIPTION)
+            elif primary and last.endswith(SEND_MCP):
+                if tool_result(messages, "call_send_mcp") is None:
+                    offer_tool(choice, messages, tools, MCP_SEND_TOOL, MCP_PROPOSAL,
+                               "call_send_mcp", "DELIVERY_DENIED", description="")
+                else:
+                    choice["message"]["content"] = "DELIVERY_MODEL_UNVERIFIED_REPLY"
             elif primary and (send := next((case for prompt, case in SEND_CASES.items()
                                            if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments = send
@@ -301,7 +397,8 @@ def configure(home, url, person, key):
         cfg = {
             "gateway": {"multiplex_profiles": True},
             "approvals": {"destructive_slash_confirm": True},
-            "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"], "cli": []},
+            "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"],
+                                                 "cron": ["memory", "fixture"], "cli": []},
             "agent": {"service_tier": "priority", "image_input_mode": "auto"},
             "plugins": {"enabled": [], "auto_apply": False},
             "mcp_servers": {"fixture": {"command": sys.executable,
@@ -573,10 +670,11 @@ async def exercise_proactive(turn, phone, calls, ordinary_tools):
     assert "确认单无效" in await turn("admin", "确认发送 " + code)
     assert len(calls) == first and len(phone.deliveries) == 2 and len(phone.uploads) == uploads
     for sender, room in (("admin", True), ("alice", False), ("alice", True)):
-        first = len(calls)
-        assert await turn(sender, SEND_OWNER, room=room, mention=room) == "DELIVERY_DENIED"
-        denied_tool_turn(calls, first, sender, SEND_TOOL)
-        assert len(phone.deliveries) == 2 and len(phone.uploads) == uploads
+        for prompt, tool in ((SEND_OWNER, SEND_TOOL), (SEND_MCP, MCP_SEND_TOOL)):
+            first = len(calls)
+            assert await turn(sender, prompt, room=room, mention=room) == "DELIVERY_DENIED"
+            denied_tool_turn(calls, first, sender, tool)
+            assert len(phone.deliveries) == 2 and len(phone.uploads) == uploads
 
 
 async def exercise_gui(runner, phone, calls, kind):
@@ -605,9 +703,9 @@ async def exercise_gui(runner, phone, calls, kind):
         assert "result" in response, (method, response.get("error"))
         return response["result"]
 
-    async def turn(text, action):
+    async def turn(text, action=None):
         request_id = secrets.token_hex(16)
-        with patch.dict(SEND_CASES, {text: (kind + "_" + request_id[:12], action)}):
+        with patch.dict(SEND_CASES, {text: (kind + "_" + request_id[:12], action)} if action else {}):
             receipt = await rpc("prompt.submit", session_id=session["session_id"], submission_id=request_id,
                                 surface="desktop", clarify_batch=True, text=text)
             aid = receipt["admission_id"]
@@ -618,32 +716,98 @@ async def exercise_gui(runner, phone, calls, kind):
             assert row.principal_id == host_owner_subject() and row.request_id == request_id
             assert row.payload["surface_v1"] == {"client": Viewer.client_identity, "surface": "desktop"}
             assert row.payload["cli_turn_v1"] == {"clarify_batch": True}
-            assert result.get("response_transformed"), result.get("text")
+            if action:
+                assert result.get("response_transformed"), result.get("text")
             return result["text"]
 
     try:
         session = await rpc("session.create", request_id=secrets.token_hex(16), source="gui",
-                            toolsets=["memory", SEND_TOOL])
+                            toolsets=["memory", SEND_TOOL, "cronjob"])
         prior = len(phone.deliveries)
         prompt = f"你现在像我的微信群 群 ID： `{GUI_ROOM}` 发送一条消息 说 在"
         proposal = {"action": "send", "target": GUI_ROOM, "text": "在"}
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="owner_only"):
             blocked = await turn(prompt, proposal)
-            assert "确认后投递到好友和群" in blocked and len(phone.deliveries) == prior, blocked
+            assert "允许主动投递到好友和群" in blocked and len(phone.deliveries) == prior, blocked
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
-            first = len(calls)
-            answer = await turn(prompt, proposal)
-            assert len(phone.deliveries) == prior
-            assert all(term in answer for term in ("微信发送确认单", "测试群", GUI_ROOM)), answer
-            code = re.search(r"确认发送 [0-9a-f]{8}", answer)
-            assert code and all(code[0] not in r[3] for r in calls[first:])
-            answer = await turn(code[0], {"action": "confirm", "target": "wxid_wrong"})
-            assert "微信已确认发送" in answer and len(phone.deliveries) == prior + 1, answer
-            assert phone.deliveries[-1]["target"] == {"type": "room", "id": GUI_ROOM}
-            assert phone.deliveries[-1]["content"] == {"type": "text", "text": "在"}
-            print("PASS GUI confirmation and signed synthetic delivery", kind, flush=True)
+            for text, args, target in (
+                (prompt, proposal, {"type": "room", "id": GUI_ROOM}),
+                (SEND_OTHER, SEND_CASES[SEND_OTHER][1], {"type": "contact", "id": "wxid_li"}),
+                (SEND_MCP, MCP_PROPOSAL, {"type": "contact", "id": "wxid_li"}),
+            ):
+                answer = await turn(text, args)
+                prior += 1
+                assert "微信已确认发送" in answer and target["id"] in answer, answer
+                assert "确认单" not in answer and not re.search(r"确认发送 [0-9a-f]{8}", answer)
+                assert len(phone.deliveries) == prior, answer
+                assert phone.deliveries[-1]["delivery"]["channel"] == "webui"
+                assert phone.deliveries[-1]["target"] == target
+                assert phone.deliveries[-1]["content"] == {"type": "text", "text": args["text"]}
+            print("PASS GUI one-turn signed synthetic delivery", kind, flush=True)
+
+            for case in NEWS_JOBS:
+                if case.recurring == (kind == "desktop"):
+                    first = len(calls)
+                    answer = await turn(case.request)
+                    assert answer == "NEWS_CREATED", (case.channel, answer, [sorted(r[4]) for r in calls[first:]])
+                    assert len(phone.deliveries) == prior, "Scheduled update sent at creation"
     finally:
         await connection.close()
+
+
+async def exercise_news(runner, phone, service, calls):
+    """Run the scheduled jobs after both GUI connections are gone, including the queue drain."""
+    from cron import delivery_queue, executions, jobs, scheduler
+    from wechat_native import routines
+
+    loop = asyncio.get_running_loop()
+    cases = {case.channel: case for case in NEWS_JOBS}
+
+    def fire(job):
+        run = executions.create_execution(job["id"], source="builtin", scheduled_instant=job.get("_scheduled_instant"))
+        assert scheduler._process_due_job(dict(job, execution_id=run["id"]), runner.adapters, loop, False)
+        scheduler.drain_delivery_queue(runner.adapters, loop)
+        assert not scheduler.drain_delivery_queue(runner.adapters, loop), "Duplicate queue delivery"
+        return executions.get_execution(run["id"]), delivery_queue.get_status(run["id"])
+
+    with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+        saved = jobs.load_jobs()
+        assert sorted(job["name"] for job in saved) == sorted(cases)
+        for job in saved:
+            case = cases[job["name"]]
+            assert job["deliver"] == case.deliver and job["prompt"] == case.prompt
+            assert job["schedule"]["kind"] == ("interval" if case.recurring else "once")
+            assert routines.authorized_targets(service, job) == {case.target}, case.channel
+            tag = job[routines._TOOLS]["tag"] if case.deliver == "local" else job[routines._AUTH]
+            assert all(tag not in row[3] for row in calls), "Routine signature leaked into the model context"
+        for fresh in (True, False):
+            active = {j["name"]: j for j in jobs.load_jobs() if j.get("enabled")}
+            assert active.keys() == {name for name, case in cases.items() if fresh or case.recurring}
+            # Advance the schedule clock only; the claim, run, agent, queue and phone proofs are real.
+            now = max(datetime.fromisoformat(j["next_run_at"]) for j in active.values())
+            with patch.object(jobs, "_hermes_now", return_value=now):
+                due = jobs.get_due_jobs()
+                assert {job["name"] for job in due} == active.keys()
+                for job in due:
+                    case = cases[job["name"]]
+                    first, prior = len(calls), len(phone.deliveries)
+                    run, queued = await asyncio.to_thread(fire, job)
+                    assert run["status"] == "completed", (case.channel, run.get("error"))
+                    recent = calls[first:]
+                    marker = ("TG_UPDATE_" if fresh else "TG_EMPTY_") + case.channel
+                    assert recent and all(r[1] == "admin" for r in recent) and marker in recent[-1][3], (
+                        case.channel, marker, [sorted(r[4]) for r in recent])
+                    assert len(phone.deliveries) == prior + int(fresh), (case.channel, run, queued)
+                    if fresh:
+                        request = phone.deliveries[-1]
+                        assert request["delivery"]["channel"] == "cron"
+                        assert request["target"]["id"] == case.target
+                        assert request["content"] == {"type": "text", "text": marker}
+                    if fresh and case.deliver != "local":
+                        assert queued and queued["status"] == "delivered", queued
+                    else:
+                        assert not queued and jobs.get_job(job["id"])["last_run_silent"]
+                    print("PASS scheduled Telegram check", case.channel, "updated" if fresh else "silent", flush=True)
 
 
 async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools):
@@ -655,7 +819,7 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
 
     def reminders(profile):
         with jobs.use_cron_store(profile):
-            return [job for job in jobs.load_jobs() if job.get("name") in (ROUTINE_NAME, ROUTINE_NAME + "_GROUP")]
+            return [job for job in jobs.load_jobs() if job.get("name", "").startswith(ROUTINE_NAME)]
 
     assert not reminders(home) and not reminders(friend)
     start = len(calls)
@@ -683,6 +847,22 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
             if sender == "alice":
                 denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
             assert reminders(home) == [job] and not reminders(friend)
+            # Even when the host accepts an ordinary local task from this chat,
+            # its later execution must not inherit the default owner's authority.
+            first = len(calls)
+            answer = await turn(sender, ROUTINE_LOCAL, room=room, mention=room)
+            if sender == "alice":
+                denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
+            assert not reminders(friend)
+            if answer == "DELIVERY_ONCE_CREATED":
+                extra, = [item for item in reminders(home) if item["id"] != job["id"]]
+                assert extra["deliver"] == "local" and extra["prompt"] == ROUTINE_LOCAL
+                assert not routines.authorized_targets(service, extra)
+                assert routines._AUTH not in extra and routines._TOOLS not in extra
+                assert jobs.remove_job(extra["id"])
+            else:
+                assert answer == "DELIVERY_ONCE_DENIED"
+            assert reminders(home) == [job]
         assert len(phone.deliveries) == delivered, "A future reminder was delivered immediately"
     finally:
         for profile in (home, friend):
@@ -1156,6 +1336,10 @@ async def run(home, state, url, key, calls, media, model_holds):
                                                             "is_friend": True}]}
             return super().contacts(q, cursor, limit)
 
+        def members(self, room, *, limit):
+            assert room == GUI_ROOM and limit == 1
+            return {"binding": self.binding, "items": [{"id": "wxid_li", "nickname": "小李"}]}
+
         submit_delivery = Phone.submit_delivery
 
         def _check(self, binding):
@@ -1170,8 +1354,9 @@ async def run(home, state, url, key, calls, media, model_holds):
                 return super().submit(key, request)
             proof = request["delivery"]
             assert proof["owner_id"] == "admin"
-            if proof["channel"] == "webui":
-                assert request["target"] == {"type": "room", "id": GUI_ROOM}
+            if proof["channel"] in ("webui", "cron"):
+                assert request["target"] in ({"type": "room", "id": GUI_ROOM},
+                                             {"type": "contact", "id": "wxid_li"})
                 assert "origin_event_id" not in proof and re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
             else:
                 assert request["target"] in ({"type": "contact", "id": "admin"},
@@ -1295,6 +1480,7 @@ async def run(home, state, url, key, calls, media, model_holds):
                 await exercise(runner, phone, service, home, state, url, key, calls, progress, model_holds)
                 for kind in ("webapp", "desktop"):
                     await exercise_gui(runner, phone, calls, kind)
+                await exercise_news(runner, phone, service, calls)
             finally:
                 await runner.stop()
         finally:
@@ -1334,7 +1520,8 @@ def main():
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
           "native WeChat transcripts with text replies, quote, H.264, private favorites, "
           "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
-          "confirmation isolation, native project filing, slow-turn progress and profile boundaries")
+          "owner GUI direct delivery, isolated DM confirmation, Telegram updates via native Cron, tool and MCP, "
+          "native project filing, slow-turn progress and profile boundaries")
 
 
 if __name__ == "__main__":

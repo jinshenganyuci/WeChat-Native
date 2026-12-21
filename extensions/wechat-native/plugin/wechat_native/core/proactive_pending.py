@@ -57,7 +57,7 @@ def _db(service):
 
 def issue(service, actor, body):
     origin = actor.turn
-    code = secrets.token_hex(4)
+    code = None if body.get("direct_choice") else secrets.token_hex(4)
     with _db(service) as db:
         if db.execute("SELECT 1 FROM approvals WHERE scope=? AND origin=?", (actor.scope, origin)).fetchone():
             raise Invalid("本条消息已生成确认单，请查看原确认单。")
@@ -66,15 +66,47 @@ def issue(service, actor, body):
     return code
 
 
+def reject_previous(service, actor):
+    """A replay of an older proposal, including one from before the upgrade, cannot auto-send."""
+    if not (Path(service.root) / "send-approval.sqlite").exists():
+        return
+    with _db(service) as db:
+        if db.execute("SELECT 1 FROM approvals WHERE scope=? AND origin=?", (actor.scope, actor.turn)).fetchone():
+            raise Invalid("本轮已有收件人选择或确认单，不能重复执行。")
+
+
+def supersede_choices(service, actor):
+    """After a fresh GUI instruction, a bare selection must not revive an old send."""
+    if actor.source != "webui" or not (Path(service.root) / "send-approval.sqlite").exists():
+        return
+    with _db(service) as db:
+        # Only GUI choices store a body with no code under this scope. Drafts
+        # use their own scope, and reviewed drafts and legacy approvals have codes.
+        match = "scope=? AND origin<>? AND code IS NULL AND body IS NOT NULL"
+        args = (actor.scope, actor.turn)
+        rows = db.execute("SELECT body FROM approvals WHERE " + match, args).fetchall()
+        db.execute("UPDATE approvals SET body=NULL WHERE " + match, args)
+    for row in rows:
+        discard(service, json.loads(row[0]))
+
+
 def take(service, actor, code, action, index=None):
     """Linearize confirmation before network I/O. Even a lost response cannot reuse this code."""
     with _db(service) as db:
-        row = db.execute("SELECT * FROM approvals WHERE scope=? AND code=?", (actor.scope, code)).fetchone()
+        direct = code is None
+        if direct:
+            if actor.source != "webui" or action not in ("选择", "取消"):
+                raise Invalid(_INVALID)
+            # Never fall back to an older item when the latest one was consumed.
+            row = db.execute("SELECT * FROM approvals WHERE scope=? ORDER BY rowid DESC LIMIT 1",
+                             (actor.scope,)).fetchone()
+        else:
+            row = db.execute("SELECT * FROM approvals WHERE scope=? AND code=?", (actor.scope, code)).fetchone()
         if (not row or actor.turn in (row["origin"], row["issued_by"])
                 or row["expires"] <= time.time() or not row["body"]):
             raise Invalid(_INVALID)
         body = json.loads(row["body"])
-        if digest(body) != row["checksum"]:
+        if digest(body) != row["checksum"] or direct != (body.get("direct_choice") is True):
             raise Invalid(_INVALID)
         next_code = None
         choices = body["choices"]
@@ -82,7 +114,8 @@ def take(service, actor, code, action, index=None):
             if len(choices) < 2 or not 1 <= index <= len(choices):
                 raise Invalid("请选择确认单中列出的序号。")
             body["choices"] = [choices[index-1]]
-            next_code = secrets.token_hex(4)
+            if not direct:
+                next_code = secrets.token_hex(4)
         elif action == "确认":
             if len(choices) != 1:
                 raise Invalid("请先选择唯一的收件人。")
@@ -90,9 +123,9 @@ def take(service, actor, code, action, index=None):
             raise Invalid(_INVALID)
         # Erase the content as soon as the last approval is used or cancelled.
         db.execute("""UPDATE approvals SET code=?,issued_by=?,body=?,checksum=?,expires=?
-                   WHERE scope=? AND code=?""",
+                   WHERE scope=? AND origin=?""",
                    (next_code, actor.turn, json.dumps(body) if next_code else None,
-                    digest(body), time.time() + TTL, actor.scope, code))
+                    digest(body), time.time() + TTL, actor.scope, row["origin"]))
     return body, row["origin"], next_code
 
 

@@ -1,7 +1,13 @@
 """Regression against the real Hermes files staged by the optional cron overlay."""
+from __future__ import annotations
+
+import ast
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import hmac
 import inspect
 from pathlib import Path
+from runpy import run_path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
@@ -16,8 +22,42 @@ except ModuleNotFoundError as exc:
     jobs = None
 
 
+def _scheduler_under_test():
+    from cron import scheduler, scheduler_prompt
+
+    if hasattr(scheduler, "_base_cron_enabled_toolsets"):
+        # Full builds exercise the actual imported scheduler, including its
+        # imported prompt function. Never patch or reload a deployed module.
+        return scheduler
+
+    # Docker-Hermes' isolated cron check mounts only four runtime files. Use
+    # the real generator and both pristine, digest-checked scheduler modules
+    # for the two remaining edits. Compile just their affected functions in
+    # private copies of the host namespaces to avoid repeating startup effects.
+    builder = run_path(str(Path(__file__).resolve().parents[1] / "compat" / "cron.py"))
+    source = Path(scheduler.__file__).resolve().parents[1]
+    generated = builder["_generate"](source, builder["_SCHEDULER_EDITS"])
+    functions = {}
+    for name, host, wanted in (
+        ("cron/scheduler.py", scheduler, {"_base_cron_enabled_toolsets", "_resolve_cron_enabled_toolsets"}),
+        ("cron/scheduler_prompt.py", scheduler_prompt, {"_build_job_prompt"}),
+    ):
+        tree = ast.parse(generated[name], filename=name)
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in wanted]
+        if {node.name for node in tree.body} != wanted or len(tree.body) != len(wanted):
+            raise AssertionError(f"Missing or ambiguous scheduler functions in {name}")
+        namespace = vars(host).copy()
+        exec(compile(tree, name, "exec"), namespace)
+        functions.update({key: namespace[key] for key in wanted})
+    return NS(**functions)
+
+
 @unittest.skipUnless(jobs is not None and hasattr(jobs, "_wn_dashboard"), "requires staged Hermes cron overlay")
 class CronOverlayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scheduler = _scheduler_under_test()
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -37,6 +77,162 @@ class CronOverlayTests(unittest.TestCase):
 
     def create(self, **fields):
         return jobs.create_job(**{"prompt": "test routine", "schedule": "5m", **fields})
+
+    def test_gui_and_dashboard_persist_and_refresh_conditional_pushes(self):
+        from cron import execution_identity
+        from hermes_cli import web_server_cron as web
+        from wechat_native import proactive, routines, service
+
+        owner = NS(profiles=NS(root=self.home), phone=NS(
+            binding={"account_id": "test"}, members=Mock(return_value={"items": []})))
+        contact = {"id": "wxid_friend", "name": "同事", "type": "contact"}
+        room = {"id": "room_9@chatroom", "name": "更新群", "type": "room"}
+        actor = NS(source="webui", guard=Mock())
+        env = {"HERMES_SESSION_PLATFORM": "local", "HERMES_SESSION_CHAT_TYPE": "dm",
+               "HERMES_SESSION_PROFILE": "default"}
+
+        def bind(candidate, *, dashboard):
+            self.assertEqual(getattr(jobs._jobs_lock_state, "depth", 0), 0)
+            routines.bind(candidate, dashboard=dashboard)
+
+        self.verified.side_effect = bind
+        with (patch.object(web, "_cron_profile_home", side_effect=lambda name: (name, self.home)),
+              patch.object(service, "Service", return_value=owner),
+              patch.object(proactive, "lookup") as lookup,
+              patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
+              patch.object(routines.dispatch, "sandbox_allows", return_value=True),
+              patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
+                           hmac.digest(b"test only", data, hashlib.sha256).hex()),
+              patch.object(routines.dispatch, "deliver") as send):
+            call = web._call_cron_for_profile
+            for when, destination, row in (("in 5m", "local", contact), ("every 5m", "origin", room),
+                                           ("every 5m", "inbox", room),
+                                           ("every 5m", "telegram:example", contact),
+                                           ("in 5m", "wechat_native:" + room["id"], room)):
+                with self.subTest(destination=destination):
+                    prompt = f"检查 Telegram 频道，有更新时通过微信发给 {row['id']}，无更新时保持静默。"
+                    lookup.return_value = [row]
+                    actor.words = "定时任务 " + prompt
+                    with (patch("gateway.session_context.bound_session_env", side_effect=lambda key: env.get(key, "")),
+                          patch.object(proactive, "_context", return_value=(owner, actor))):
+                        job = self.create(deliver=destination, prompt=prompt, schedule=when)
+                    self.assertFalse(self.verified.call_args.kwargs["dashboard"])
+                    grant = "_wn_delivery" if destination.startswith("wechat_native") else "_wn_tools"
+                    self.assertIn(grant, job)
+                    self.assertNotIn(grant, call("default", "get_job", job["id"]))
+                    result = call("default", "update_job", job["id"], {"name": "updated " + destination})
+                    self.assertTrue(self.verified.call_args.kwargs["dashboard"])
+                    self.assertNotIn(grant, result)
+                    updated = jobs.get_job(job["id"])
+                    self.assertNotEqual(job[grant], updated[grant])
+                    self.assertEqual(updated["schedule"]["kind"], "once" if when.startswith("in ") else "interval")
+                    token = execution_identity.enter_cron_execution(updated, "a" * 32, {"source": "builtin"})
+                    try:
+                        snap = execution_identity._current_cron_execution_job()
+                        updated["schedule"]["kind"] = "changed"
+                        if grant == "_wn_tools":
+                            updated[grant]["targets"][0] = "wxid_changed"
+                        with patch.object(proactive, "_context", side_effect=AssertionError("no GUI during fire")):
+                            self.assertEqual(routines.authorized_targets(owner, snap), {row["id"]})
+                            self.assertFalse(routines.authorized_targets(owner, updated))
+                            self.assertIn("wechat_send", self.scheduler._resolve_cron_enabled_toolsets(snap, {}))
+                            model_prompt = self.scheduler._build_job_prompt(snap)
+                        self.assertIn("wechat_send", model_prompt)
+                        self.assertIn("mcp__wechat_native__send", model_prompt)
+                        self.assertNotIn("or try to deliver the output yourself", model_prompt)
+                        self.assertIn("[SILENT]", model_prompt)
+                        self.assertIn("[CRON_FAILURE]", model_prompt)
+                        self.assertIn("RECURSION:", model_prompt)
+                        self.assertNotIn(snap[grant] if grant == "_wn_delivery" else snap[grant]["tag"], model_prompt)
+                        if grant == "_wn_delivery":
+                            self.assertIn("Do not send it twice", model_prompt)
+                    finally:
+                        execution_identity.exit_cron_execution(token)
+            # Editing the last native job back to a tool-only push (and vice
+            # versa) must not leave both grants or retain the old signature.
+            for route, expected, removed in (("local", "_wn_tools", "_wn_delivery"),
+                                              (destination, "_wn_delivery", "_wn_tools")):
+                public = call("default", "update_job", job["id"], {"deliver": route})
+                self.assertFalse({expected, removed} & public.keys())
+                stored = jobs.get_job(job["id"])
+                self.assertIn(expected, stored)
+                self.assertNotIn(removed, stored)
+                self.assertEqual(routines.authorized_targets(owner, stored), {room["id"]})
+            send.assert_not_called()
+
+    def test_forged_grants_and_untrusted_platforms_are_not_authorized(self):
+        from hermes_cli import web_server_cron as web
+
+        for platform, kind, profile, cron in (("wechat_native", "dm", "", ""),
+                                               ("wechat_native", "group", "", ""),
+                                               ("local", "dm", "other", ""),
+                                               ("local", "dm", "default", "true"),
+                                               ("local", "group", "", "")):
+            values = {"HERMES_SESSION_PLATFORM": platform, "HERMES_SESSION_CHAT_TYPE": kind,
+                      "HERMES_SESSION_PROFILE": profile, "HERMES_CRON_SESSION": cron}
+            with patch("gateway.session_context.bound_session_env", side_effect=values.get):
+                job = self.create(deliver="local", prompt="将更新发给微信好友")
+                self.assertNotIn("_wn_tools", job)
+        with patch.object(web, "_cron_profile_home", return_value=("friend", self.home)):
+            web._call_cron_for_profile("friend", "update_job", job["id"], {"prompt": "微信发给同事"})
+        for key in ("_wn_tools", "_wn_delivery"):
+            with self.assertRaisesRegex(ValueError, "cannot be updated"):
+                jobs.update_job(job["id"], {key: "a" * 64})
+        self.verified.assert_not_called()
+
+    def test_local_without_plugin_and_unrelated_cron_settings(self):
+        from hermes_cli import web_server_cron as web
+
+        def tools(job, *, dashboard):
+            self.assertTrue(dashboard)
+            self.assertEqual(getattr(jobs._jobs_lock_state, "depth", 0), 0)
+            job["_wn_tools"] = {"tag": "a" * 64, "targets": ["wxid_example"]}
+
+        self.verified.side_effect = tools
+        with patch.object(web, "_cron_profile_home", return_value=("default", self.home)):
+            call = web._call_cron_for_profile
+            draft_id = str(uuid4())
+            kwargs = dict(prompt="检查 Telegram，有更新时通过微信发给 wxid_example",
+                          deliver="local", schedule="every 10m", paused=True)
+            created = call("default", "create_paused_draft", draft_id, **kwargs)
+            self.assertNotIn("_wn_tools", created)
+            self.assertEqual(call("default", "create_paused_draft", draft_id, **kwargs)["id"], created["id"])
+            self.verified.assert_called_once()
+            self.verified.reset_mock()
+        previous = jobs.get_job(created["id"])
+        self.assertIn("_wn_tools", previous)
+
+        with (patch.object(web, "_cron_profile_home", return_value=("default", self.home)),
+              patch.object(delivery, "_registry_entry", return_value=None)):
+            self.assertIn("or try to deliver the output yourself", self.scheduler._build_job_prompt(previous))
+            self.assertEqual(self.scheduler._resolve_cron_enabled_toolsets(
+                {**previous, "enabled_toolsets": ["web", "no_mcp"]}, {}), ["web"])
+            call("default", "update_job", previous["id"], {"prompt": "local report"})
+            self.assertNotIn("_wn_tools", jobs.get_job(previous["id"]))
+            result = call("default", "create_job", prompt="normal task", schedule="5m", paused=True)
+            self.assertNotIn("_wn_tools", result)
+            self.assertEqual(call("default", "update_job", result["id"], {"prompt": "test"})["prompt"], "test")
+            self.assertIn("or try to deliver the output yourself", self.scheduler._build_job_prompt(result))
+            with self.assertRaisesRegex(ValueError, "connected administrator profile"):
+                call("default", "update_job", result["id"], {"deliver": "wechat_native"})
+            self.assertEqual(jobs.get_job(result["id"])["deliver"], "local")
+        self.verified.assert_not_called()
+
+    def test_tool_visibility_respects_empty_and_disabled_policies_and_mcp_scope(self):
+        resolve = self.scheduler._resolve_cron_enabled_toolsets
+        grant = {"_wn_tools": {"targets": ["wxid_friend"], "tag": "a" * 64}}
+        explicit = {"enabled_toolsets": ["web", "mcp-telegram"]}
+        cfg = {"mcp_servers": {"telegram": {}, "other": {}}}
+        with patch("tools.toolsets.enabled_mcp_server_names", return_value={"telegram", "other"}):
+            self.assertEqual(resolve(explicit, cfg), ["web", "mcp-telegram"])
+            self.assertEqual(resolve({**explicit, **grant}, cfg), ["web", "mcp-telegram", "wechat_send"])
+            self.assertEqual(resolve({**grant, "enabled_toolsets": []}, cfg), [])
+            self.assertEqual(resolve({**grant, "enabled_toolsets": ["web", "no_mcp"]}, cfg),
+                             ["web", "wechat_send"])
+            self.assertEqual(resolve({**grant, **explicit}, {**cfg, "agent": {"disabled_toolsets": ["wechat_send"]}}),
+                             ["web", "mcp-telegram"])
+        with patch("tools.toolsets._get_platform_tools", return_value=set()):
+            self.assertEqual(resolve(grant, {}), [])
 
     def test_legacy_string_origin_and_other_channel_updates_do_not_bind(self):
         legacy = self.create(origin="legacy metadata", deliver="origin")
@@ -181,7 +377,8 @@ class CronOverlayTests(unittest.TestCase):
             result = save()
             self.assertEqual(result["state"], "paused")
             self.assertEqual(result["paused_draft"]["id"], ident)
-            self.assertEqual(result["_wn_delivery"], "test-marker")
+            self.assertNotIn("_wn_delivery", result)
+            self.assertEqual(jobs.get_job(result["id"])["_wn_delivery"], "test-marker")
             self.assertTrue(self.verified.call_args.kwargs["dashboard"])
             self.verified.side_effect = AssertionError("replay attempted to contact the phone")
             self.assertEqual(save()["id"], result["id"])

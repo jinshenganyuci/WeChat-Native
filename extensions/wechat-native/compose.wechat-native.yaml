@@ -38,6 +38,18 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/scheduler.py
+        target: /opt/hermes/cron/scheduler.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/scheduler_prompt.py
+        target: /opt/hermes/cron/scheduler_prompt.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/scheduler_delivery.py
         target: /opt/hermes/cron/scheduler_delivery.py
         read_only: true

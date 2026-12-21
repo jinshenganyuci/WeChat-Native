@@ -116,7 +116,7 @@ def reconcile_pending(service):
 
 def deliver(service, *, source: str, target: str, operation: str, text: str = "", media=(),
             event_id: str = "", confirmation: str = "", member_id: str = "",
-            live: Callable[[], bool], timeout: float = 35) -> dict:
+            live: Callable[[], bool], timeout: float = 35, cron_tool: bool = False) -> dict:
     """Synchronous API for an already authorized request. Run in a worker.
 
     The caller owns any supplied Spool snapshots and can discard them on return.
@@ -177,6 +177,11 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                                   VALUES(?,?,?,?)""", [(k, service.access.scope, digest, expires) for k in keys[1:]])
                 if any(_row(db, k)["digest"] != digest for k in keys[1:]):
                     return {**result, "state": "conflict"}
+                if source == "cron" and cron_tool:
+                    # Claim the automatic delivery slot in the same transaction as
+                    # the plan. The queue may run after a restart or a lost receipt.
+                    db.execute("INSERT OR IGNORE INTO wn_cron_tools(idem,parts) VALUES(?,?)",
+                               (_digest(keys[0], target), len(keys)))
             expires = _row(db, keys[0])["expires"]
             payloads = {}
             # Validate all attachments and get phone-side handles before the

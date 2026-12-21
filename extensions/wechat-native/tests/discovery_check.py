@@ -86,6 +86,8 @@ def check(mode):
             assert Path(adapter.__file__).resolve() == builtin_root / 'hermes/adapter.py', adapter.__file__
         assert bool(registry.get_toolset_for_tool('wechat_favorites')) == active, mode
         assert bool(registry.get_toolset_for_tool('wechat_send')) == active, mode
+        for action in ('send', 'search', 'members', 'schedule'):
+            assert bool(registry.get_toolset_for_tool('mcp__wechat_native__' + action)) == active, mode
         if active:
             assert callable(entry.adapter_factory.file_new_session)
         for name in ('pre_llm_call', 'transform_llm_output', 'on_tool_start', 'post_tool_call',

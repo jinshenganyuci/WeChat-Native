@@ -1,12 +1,17 @@
-"""Exercise the actual SDK client and server across stdio without connecting to a phone."""
+"""Exercise the actual SDK over stdio and Hermes memory transports without a phone."""
+import asyncio
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
 import socket
 import sys
 import tempfile
+from threading import Barrier
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import wechat_native
 
@@ -89,6 +94,11 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stdio_rejects_forged_authority_and_passes_only_expected_values(self):
         async with self.client("-c", _FIXTURE, enabled=True) as client:
+            for name in ("send", "search", "members", "schedule", "mcp__wechat_native__send"):
+                result = await client.call_tool(name, {"target": "日报群", "text": "private fixture"})
+                self.assertTrue(result.is_error)
+                self.assertEqual(self.data(result)["state"], "denied")
+                self.assertNotIn("private fixture", str(result))
             for key in ("confirmation", "confirmed", "session", "actor", "action"):
                 with self.subTest(key=key):
                     result = await client.call_tool(_SEND, {"target": "日报群", key: "validation fixture"})
@@ -109,3 +119,107 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
                     result = await client.call_tool(tool, args)
                     self.assertFalse(result.is_error)
                     self.assertEqual(self.data(result), {"state": "draft", "draft_id": "d" * 24, "message": "待 Hermes 确认。"})
+
+
+@unittest.skipUnless(os.getenv("WECHAT_NATIVE_TEST_HERMES") == "1", "requires isolated Hermes with the MCP SDK")
+class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from wechat_native.hermes import mcp_bridge
+
+        self.assertEqual({name for _, name in socket.if_nameindex()}, {"lo"})
+        self.tools = {}
+
+        def register_tool(**entry):
+            self.tools[entry["name"]] = entry
+
+        mcp_bridge.register(SimpleNamespace(register_tool=register_tool))
+
+    def call(self, action, args, **kwargs):
+        handler = self.tools["mcp__wechat_native__" + action]["handler"]
+        return json.loads(handler(args, **kwargs))
+
+    async def test_hermes_schema_and_roundtrip_use_real_mcp_discovery_and_tools_call(self):
+        from mcp import Client
+        from wechat_native.hermes import proactive
+
+        cases = {
+            "send": dict(target="日报群", text="有更新", media=["/workspace/fixture.txt"]),
+            "search": dict(target="日报"),
+            "members": dict(target="日报群", member="测试成员"),
+            "schedule": dict(target="测试好友", schedule="0 9 * * *", prompt="检查更新", name="日报"),
+        }
+        self.assertEqual(set(self.tools), {"mcp__wechat_native__" + name for name in cases})
+        calls = []
+        original = Client.call_tool
+
+        async def observe(client, name, arguments):
+            schemas = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+            result = await original(client, name, arguments)
+            calls.append((schemas, name, result.is_error))
+            return result
+
+        with patch.object(Client, "call_tool", observe), patch.object(proactive, "_tool") as native:
+            native.side_effect = lambda args: json.dumps({"state": "fixture", "payload": args})
+            for action, args in cases.items():
+                with self.subTest(action=action):
+                    result = self.call(action, args)
+                    self.assertEqual(result, {"state": "fixture", "payload": dict(args, action=action)})
+                    schemas, called, error = calls.pop()
+                    self.assertEqual(called, action)
+                    self.assertFalse(error)
+                    self.assertEqual(set(schemas), set(cases))
+                    entry = self.tools["mcp__wechat_native__" + action]
+                    self.assertEqual(entry["toolset"], "wechat_send")
+                    # Scheduler grants the shared wechat_send toolset only to signed jobs.
+                    self.assertEqual(set(entry["default_platforms"]), {"desktop"})
+                    self.assertEqual(schemas[action], entry["schema"]["parameters"])
+                    self.assertFalse(schemas[action]["additionalProperties"])
+                    self.assertNotIn("action", schemas[action]["properties"])
+            self.assertEqual(native.call_count, len(cases))
+
+    async def test_concurrent_gui_and_cron_calls_keep_live_context_separate(self):
+        from wechat_native.hermes import proactive
+
+        turn = ContextVar("fixture_turn", default="none")
+        rendezvous = Barrier(2, timeout=20)
+
+        def native(args):
+            rendezvous.wait()
+            return json.dumps({"source": turn.get(), "target": args["target"]})
+
+        async def send(source):
+            token = turn.set(source)
+            try:
+                return await asyncio.to_thread(self.call, "send", {"target": source, "text": "fixture"})
+            finally:
+                turn.reset(token)
+
+        with patch.object(proactive, "_tool", native):
+            results = await asyncio.gather(send("gui"), send("cron"))
+        self.assertEqual(results, [{"source": source, "target": source} for source in ("gui", "cron")])
+
+    async def test_untrusted_arguments_never_supply_authority_or_change_action(self):
+        from wechat_native.hermes import proactive
+
+        args = {"target": "日报群", "text": "private fixture"}
+        with patch.object(proactive, "_tool") as native:
+            for key in ("actor", "action", "confirmation", "session", "job_id", "owner", "signature"):
+                result = self.call("send", {**args, key: "spoof"})
+                self.assertEqual(result["state"], "denied")
+                self.assertNotIn("private fixture", str(result))
+            self.assertEqual(self.call("members", {"target": "群", "member": None})["state"], "denied")
+            native.assert_not_called()
+        # A caller without a current GUI admission or signed job cannot gain
+        # authority via the handler's out-of-band Hermes kwargs either.
+        result = self.call("send", args, actor="owner", session="gui", confirmed=True, job_id="spoof")
+        self.assertIn("error", result)
+        self.assertNotIn("private fixture", str(result))
+
+    async def test_uncertain_result_is_never_retried_or_echoed(self):
+        from wechat_native.hermes import proactive
+
+        with patch.object(proactive, "_tool", return_value="invalid JSON: private fixture") as native:
+            result = self.call("send", {"target": "日报群", "text": "private fixture"})
+            self.assertEqual(result["state"], "unknown")
+            self.assertNotIn("private fixture", str(result))
+            native.assert_called_once()
