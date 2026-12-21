@@ -1,0 +1,30 @@
+{
+  "fixture_only": true,
+  "send_enabled": false,
+  "device": "OnePlus 13",
+  "android_user": 999,
+  "package": "com.tencent.mm",
+  "wechat_version": "8.0.81",
+  "wechat_build": 3240,
+  "abi": "arm64-v8a",
+  "idempotency_key": "fixture.m1.001",
+  "request": {
+    "binding": {
+      "ledger_id": "fixture-ledger",
+      "installation_id": "fixture-installation",
+      "account_id": "fixture-account",
+      "binding_epoch": 1
+    },
+    "target": {
+      "type": "contact",
+      "id": "filehelper"
+    },
+    "action": "send",
+    "content": {
+      "type": "text",
+      "text": "M1 offline fixture"
+    },
+    "deadline": "2000-01-01T00:00:00Z",
+    "offline_policy": "reject"
+  }
+}

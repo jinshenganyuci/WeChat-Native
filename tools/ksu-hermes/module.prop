@@ -1,0 +1,6 @@
+id=cc_nanci_hermes_clone
+name=WeChat Native · 分身服务
+version=0.5.0
+versionCode=5
+author=Hermes mobile lab
+description=在一加 13 的分身用户 999 解锁后启动本机 Hermes 监护。无挂载，无系统属性变更。停用并重启可取消自启，保留账本和配对。

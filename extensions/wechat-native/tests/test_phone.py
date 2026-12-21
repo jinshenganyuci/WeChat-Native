@@ -1,0 +1,349 @@
+"""Offline wire-format tests. All sockets and certificate operations are mocked."""
+import io
+import json
+import ssl
+import unittest
+from email.message import Message
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from wechat_native.phone import Phone, PhoneError
+
+
+BINDING = {"ledger_id": "l1", "installation_id": "i1", "account_id": "a1", "binding_epoch": 1}
+HEADERS = {"X-Ledger-Id": "l1", "X-Installation-Id": "i1", "X-Account-Id": "a1", "X-Binding-Epoch": "1"}
+OTHER = {**BINDING, "binding_epoch": 2}
+ACTION = {"binding": BINDING, "action_id": "act_01", "state": "unknown"}
+EVENT = {"binding": BINDING, "seq": 7, "event_id": "evt_1", "type": "message", "data": {}}
+PAGE = {"binding": BINDING, "items": [EVENT], "next_after": 7, "has_more": False}
+ENDPOINT = "https://gateway.invalid:38443/v1/"
+
+
+class Reply(io.BytesIO):
+    def __init__(self, obj, status=200, mime="application/json"):
+        data = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+        super().__init__(data)
+        self.length = len(data)
+        self.headers = Message()
+        self.headers["Content-Type"] = mime
+        self.status = status
+
+
+class PhoneTests(unittest.TestCase):
+    def setUp(self):
+        tls = patch("wechat_native.phone.ssl.SSLContext")
+        client = patch("wechat_native.phone.http.client.HTTPSConnection")
+        self.addCleanup(tls.stop)
+        self.addCleanup(client.stop)
+        self.tls = tls.start()
+        self.client = client.start()
+        self.conn = self.client.return_value
+        self.phone = Phone(ENDPOINT, Path("pairing"), BINDING)
+
+    def reply(self, *args, **kwargs):
+        res = Reply(*args, **kwargs)
+        self.conn.getresponse.return_value = res
+        return res
+
+    def request(self, method, path, bound=True):
+        call = self.conn.request.call_args
+        self.assertEqual(call.args, (method, "/v1/" + path))
+        fields = call.kwargs["headers"]
+        self.assertEqual({k: fields[k] for k in HEADERS if k in fields}, HEADERS if bound else {})
+        return fields, call.kwargs["body"]
+
+    def test_tls_and_fixed_binding(self):
+        self.tls.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        ctx = self.tls.return_value
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
+        ctx.load_verify_locations.assert_called_once_with(cafile="pairing/ca.pem")
+        ctx.load_cert_chain.assert_called_once_with("pairing/client.pem", "pairing/client.key", password=b"")
+        self.phone.binding.update(OTHER)
+        self.reply({"binding": BINDING, **BINDING, "hook": "ready"})
+        self.assertEqual(self.phone.status()["hook"], "ready")
+        self.request("GET", "status", bound=False)
+        self.client.assert_called_once_with("gateway.invalid", 38443, context=ctx, timeout=12)
+        self.conn.close.assert_called_once()
+
+    def test_wrong_generation_or_outer_status(self):
+        for data in ({"binding": OTHER}, {"binding": None},
+                     {"binding": {**BINDING, "binding_epoch": True}}, {"installation_id": "i2"}):
+            self.reply({"binding": BINDING, **BINDING, **data})
+            with self.assertRaises(PhoneError) as err:
+                self.phone.status()
+            self.assertEqual(err.exception.status, 409)
+
+    def test_unsafe_endpoint_and_header_rejected_before_request(self):
+        for endpoint in ("http://bad", "https://a@b", "https://host/v1/../../", "https://host?key",
+                         "https://host:65536", "https://host#token", "https://bad\r\nhost"):
+            with self.assertRaises(PhoneError):
+                Phone(endpoint, Path("."), BINDING)
+        for bad in ({"account_id": "line\r\n"}, {"ledger_id": "one,two"}, {"binding_epoch": False}):
+            with self.assertRaises(PhoneError):
+                Phone(ENDPOINT, Path("."), {**BINDING, **bad})
+        self.client.assert_not_called()
+
+    def test_page_then_explicit_ack(self):
+        self.reply(PAGE)
+        self.assertEqual(self.phone.page(6), PAGE)
+        self.request("GET", "events?after=6&limit=50")
+        self.assertEqual(self.conn.request.call_count, 1)
+        self.reply({"binding": BINDING, "after": 7})
+        self.phone.ack(7)
+        fields, body = self.request("POST", "events/ack")
+        self.assertEqual(json.loads(body), {"after": 7})
+        self.assertEqual(fields["Content-Type"], "application/json")
+        self.reply({"binding": BINDING, "after": 8})
+        with self.assertRaises(PhoneError):
+            self.phone.ack(7)
+
+    def test_favorites_are_bound_posts_and_writes_are_not_retried(self):
+        request = {"origin_event_id": "e" * 48, "kind": "text", "text": "P3"}
+        self.reply({"binding": BINDING, "items": []})
+        self.assertEqual(self.phone.favorites_query(request)["items"], [])
+        fields, body = self.request("POST", "favorites/query")
+        self.assertNotIn("Idempotency-Key", fields)
+        self.assertEqual(json.loads(body), request)
+        self.reply({}, status=504)
+        with self.assertRaises(PhoneError) as err:
+            self.phone.favorites_add(request, "same-key")
+        self.assertEqual(err.exception.status, 504)
+        fields, body = self.request("POST", "favorites")
+        self.assertEqual(fields["Idempotency-Key"], "same-key")
+        self.assertEqual(json.loads(body), request)
+        self.assertEqual(self.conn.request.call_count, 2)
+        self.reply({"binding": OTHER, "items": []})
+        with self.assertRaises(PhoneError) as err:
+            self.phone.favorites_query(request)
+        self.assertEqual(err.exception.status, 409)
+
+    def test_page_gap_or_cross_binding_stops_consumption(self):
+        for data in ({"items": [{**EVENT, "seq": 8}]}, {"items": [{**EVENT, "binding": OTHER}]},
+                     {"items": [{**EVENT, "type": "action.changed", "data": {**ACTION, "binding": OTHER}}]},
+                     {"next_after": 8}, {"items": [], "next_after": 6, "has_more": True}):
+            self.reply({**PAGE, **data})
+            with self.assertRaises(PhoneError):
+                self.phone.page(6)
+        self.reply({}, status=410)
+        with self.assertRaises(PhoneError) as err:
+            self.phone.page(6)
+        self.assertEqual(err.exception.status, 410)
+        self.assertTrue(all(call.args[0] == "GET" for call in self.conn.request.call_args_list))
+
+    def test_sse_hints_ignore_duplicates_and_end_on_maintenance_tick(self):
+        hint = b"event: hint\ndata: %d\n\n"
+        beat = b": heartbeat\r\n\r\n"
+        res = self.reply(hint % 6 + hint % 7 + hint % 7 + beat + beat + hint % 8, mime="text/event-stream")
+        self.assertEqual(list(self.phone.hints(6)), [7])
+        self.assertTrue(res.closed)
+        headers, _ = self.request("GET", "events/stream")
+        self.assertEqual(headers["Accept"], "text/event-stream")
+        self.assertEqual(self.conn.request.call_count, 1)
+
+    def test_eof_or_malformed_sse_does_not_reconnect(self):
+        self.reply(b"", mime="text/event-stream")
+        self.assertEqual(list(self.phone.hints(6)), [])
+        for raw in (b"event: hint\ndata: 5\n\n", b"event: hint\ndata: 7\n", b"x" * 1024):
+            self.reply(raw, mime="text/event-stream")
+            with self.assertRaises(PhoneError):
+                list(self.phone.hints(6))
+        self.assertEqual(self.conn.request.call_count, 4)
+        self.assertEqual(self.conn.close.call_count, 4)
+
+    def test_directory_encodes_query_and_restricts_room_identifier(self):
+        self.reply({"binding": BINDING, "items": [], "next_cursor": "opaque"})
+        self.assertEqual(self.phone.contacts(q="阿 &+", cursor="a/b=")["next_cursor"], "opaque")
+        url = urlsplit(self.conn.request.call_args.args[1])
+        self.assertEqual(url.path, "/v1/contacts")
+        self.assertEqual(parse_qs(url.query), {"q": ["阿 &+"], "cursor": ["a/b="], "limit": ["50"]})
+        self.reply({"binding": BINDING, "items": []})
+        self.phone.members("group@chatroom")
+        self.request("GET", "rooms/group@chatroom/members?limit=50")
+        with self.assertRaises(PhoneError):
+            self.phone.members("../test@chatroom")
+        with self.assertRaises(PhoneError):
+            self.phone.contacts(limit=201)
+        self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_people_replace_checks_returned_set(self):
+        self.reply({"binding": BINDING, "people": ["a", "b"]})
+        self.phone.replace_people(["b", "a"])
+        _, body = self.request("PUT", "people")
+        self.assertEqual(json.loads(body), {"people": ["b", "a"]})
+        self.reply({"binding": BINDING, "people": []})
+        self.assertEqual(self.phone.people(), [])
+        self.request("GET", "people")
+        self.reply({"binding": BINDING, "people": ["stranger"]})
+        with self.assertRaises(PhoneError):
+            self.phone.replace_people([])
+
+    def test_actions_only_post_once_and_reconcile_original_id(self):
+        self.reply(ACTION, status=202)
+        request = {"action": "send", "reply_to_event_id": "evt_1"}
+        self.assertEqual(self.phone.submit("k", request), ACTION)
+        fields, body = self.request("POST", "actions", bound=False)
+        self.assertEqual(json.loads(body), {"binding": BINDING, **request})
+        self.assertNotIn("binding", request)
+        self.assertEqual(fields["Idempotency-Key"], "k")
+        self.reply(ACTION)
+        self.assertEqual(self.phone.by_key("k")["state"], "unknown")
+        self.assertEqual(self.request("GET", "actions/by-key")[0]["Idempotency-Key"], "k")
+        self.reply({**ACTION, "state": "sent"})
+        self.assertEqual(self.phone.reconcile("act_01")["state"], "sent")
+        self.assertIsNone(self.request("POST", "actions/act_01/reconcile")[1])
+        self.reply({**ACTION, "action_id": "act_02"})
+        with self.assertRaises(PhoneError):
+            self.phone.reconcile("act_01")
+        self.reply({}, status=404)
+        self.assertIsNone(self.phone.by_key("k"))
+        self.assertEqual(self.conn.request.call_count, 5)
+
+    def test_capability_checks_are_bound_directional_and_fresh(self):
+        ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
+        active = {"name": "quote", "direction": "receive", "enabled": True}
+
+        def negotiate(items, binding=BINDING):
+            self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": binding, "items": items})]
+            return self.phone.require_capability("quote", "receive")
+
+        self.assertEqual(negotiate([active]), active)
+        self.request("GET", "capabilities")
+        for items in ([], [active, active], [dict(active, direction="send")], [dict(active, enabled=False)]):
+            with self.assertRaises(PhoneError) as error:
+                negotiate(items)
+            self.assertEqual(error.exception.code, "unsupported_capability")
+        with self.assertRaises(PhoneError) as transient:
+            negotiate([dict(name="text", direction="send", enabled=False, disabled_reason="wechat_not_ready")])
+        self.assertEqual((transient.exception.code, transient.exception.status), ("not_ready", 503))
+        with self.assertRaises(PhoneError) as err:
+            negotiate([active], OTHER)
+        self.assertEqual(err.exception.code, "binding_mismatch")
+        self.conn.getresponse.side_effect = [Reply(dict(ready, hook="offline"))]
+        with self.assertRaises(PhoneError) as err:
+            self.phone.require_capability("voice", "receive")
+        self.assertEqual(err.exception.status, 503)
+        self.request("GET", "status", bound=False)
+
+    def voice_event(self):
+        return {**EVENT, "data": {"direction": "incoming", "kind": "voice"}}
+
+    def transcript_wire(self, *result, **capability):
+        ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
+        active = {"name": "voice", "direction": "receive", "enabled": True, **capability}
+        self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [active]}),
+                                             *result]
+        self.conn.request.reset_mock()
+
+    def test_transcript_reuses_bound_event_and_only_polls_pending(self):
+        pending = {"binding": BINDING, "event_id": EVENT["event_id"], "state": "pending"}
+        self.transcript_wire(Reply(pending), Reply({**pending, "state": "ready", "text": " 你好 👋 "}))
+        with patch("wechat_native.phone.time.sleep") as sleeping:
+            self.assertEqual(self.phone.transcript(self.voice_event()), "你好 👋")
+        sleeping.assert_called_once()
+        self.assertEqual([call.args for call in self.conn.request.call_args_list],
+                         [("GET", "/v1/status"), ("GET", "/v1/capabilities"),
+                          ("POST", "/v1/events/evt_1/transcript"), ("POST", "/v1/events/evt_1/transcript")])
+        for call in self.conn.request.call_args_list[2:]:
+            self.assertEqual(json.loads(call.kwargs["body"]), {})
+            self.assertEqual({name: call.kwargs["headers"][name] for name in HEADERS}, HEADERS)
+
+    def test_transcript_refuses_legacy_voice_transfer_and_malformed_results(self):
+        ready = {"binding": BINDING, "event_id": EVENT["event_id"], "state": "ready", "text": "你好"}
+        for delta in ({"event_id": "another"}, {"binding": OTHER}, {"text": " "}, {"text": "中" * 8001},
+                      {"text": "甲\u200b乙"}, {"text": "甲\0乙"}, {"text": "甲\n乙"}, {"state": []},
+                      {"state": "unknown"}, {"state": "pending"}, {"codec": "old"}):
+            self.transcript_wire(Reply({**ready, **delta}))
+            with self.subTest(delta=delta), self.assertRaises(PhoneError):
+                self.phone.transcript(self.voice_event())
+            self.assertEqual(self.conn.request.call_count, 3)
+        self.transcript_wire(max_bytes=4 << 20, mime_types=["audio/silk"])
+        with self.assertRaises(PhoneError) as err:
+            self.phone.transcript(self.voice_event())
+        self.assertEqual(err.exception.code, "unsupported_capability")
+        self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_transcript_failure_never_retries_network_or_loses_cancellation(self):
+        base = {"binding": BINDING, "event_id": EVENT["event_id"], "state": "pending"}
+        with patch("wechat_native.phone.time.sleep") as sleeping:
+            for reply, expected in ((TimeoutError("secret"), "transport"),
+                                    (Reply({**base, "state": "unavailable"}), "transcript_unavailable")):
+                self.transcript_wire(reply)
+                with self.assertRaises(PhoneError) as err:
+                    self.phone.transcript(self.voice_event())
+                self.assertEqual(err.exception.code, expected)
+                self.assertEqual(self.conn.request.call_count, 3)
+            self.transcript_wire(Reply(base))
+            with self.assertRaises(PhoneError) as err:
+                self.phone.transcript(self.voice_event(), allowed=Mock(side_effect=[True, True, False]))
+            self.assertEqual(err.exception.code, "cancelled")
+            self.assertEqual(self.conn.request.call_count, 3)
+        sleeping.assert_not_called()
+
+    def test_pending_is_bounded_and_no_voice_post_allowed(self):
+        pending = {"binding": BINDING, "event_id": EVENT["event_id"], "state": "pending"}
+        self.transcript_wire(Reply(pending))
+        with (patch("wechat_native.phone.time.monotonic", side_effect=[0, 1, 13, 15]),
+              self.assertRaises(PhoneError) as err):
+            self.phone.transcript(self.voice_event())
+        self.assertEqual(err.exception.code, "transcript_timeout")
+        self.assertEqual(self.conn.request.call_count, 3)
+        self.conn.request.reset_mock()
+        with self.assertRaises(PhoneError):
+            self.phone.require_capability("voice", "send")
+        with self.assertRaises(PhoneError):
+            self.phone.submit("unused", {"action": "send", "content": {"type": "voice"}})
+        for event in (dict(self.voice_event(), event_id="../other"),
+                      dict(self.voice_event(), binding=OTHER), EVENT):
+            with self.assertRaises(PhoneError):
+                self.phone.transcript(event)
+        self.conn.request.assert_not_called()
+
+    def test_quote_origin_can_only_be_provided_by_the_reply_anchor(self):
+        request = dict(action="send", reply_to_event_id="evt_1", content={"type": "quote", "text": "回复"})
+        for change in ({"reply_to_event_id": None}, {"reply_to_event_id": "../other"},
+                       {"content": {"type": "quote", "text": " "}},
+                       {"content": {"type": "quote", "text": "x" * 8001}},
+                       {"target": {"type": "contact", "id": "filehelper"}},
+                       {"quoted": {"message_id": "other"}},
+                       {"content": {**request["content"], "quoted": {"message_id": "other"}}},
+                       {"content": {**request["content"], "media_id": "wrong"}}):
+            with self.assertRaises(PhoneError):
+                self.phone.submit("key", {**request, **change})
+        self.conn.request.assert_not_called()
+        self.reply(ACTION, status=202)
+        self.assertEqual(self.phone.submit("key", request)["state"], "unknown")
+        headers, body = self.request("POST", "actions", bound=False)
+        self.assertEqual(headers["Idempotency-Key"], "key")
+        self.assertEqual(json.loads(body), {"binding": BINDING, **request})
+        self.conn.request.assert_called_once()
+
+    def test_action_wrong_binding_or_injection_never_sent(self):
+        with self.assertRaises(PhoneError):
+            self.phone.submit("k", {"binding": OTHER})
+        with self.assertRaises(PhoneError):
+            self.phone.submit("k\nheader", {})
+        with self.assertRaises(PhoneError):
+            self.phone.reconcile("../")
+        self.client.assert_not_called()
+
+    def test_post_timeout_not_retried_or_logged(self):
+        self.conn.getresponse.side_effect = TimeoutError("sensitive")
+        with self.assertRaises(PhoneError) as err:
+            self.phone.submit("k", {"content": {"text": "sensitive"}})
+        self.assertNotIn("sensitive", str(err.exception))
+        self.assertEqual(err.exception.status, 0)
+        self.conn.request.assert_called_once()
+        self.conn.close.assert_called_once()
+
+    def test_no_redirects_or_ambiguous_json(self):
+        self.reply({"token": "sensitive"}, status=307)
+        with self.assertRaises(PhoneError) as err:
+            self.phone.by_key("k")
+        self.assertEqual(err.exception.status, 307)
+        self.assertNotIn("sensitive", str(err.exception))
+        self.conn.request.assert_called_once()
+        self.reply(b'{"binding":{},"binding":{}}')
+        with self.assertRaises(PhoneError) as err:
+            self.phone.status()
+        self.assertEqual(err.exception.code, "invalid_response")

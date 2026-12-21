@@ -1,0 +1,44 @@
+plugins { id "com.android.application" }
+
+// Current clone build stays on user 999. A future single-user build must opt in
+// and provision the daemon for that user separately. This does not change the hook scope.
+def pairingUser = providers.gradleProperty("hermesPairingUser").getOrElse("999")
+if (!(pairingUser in ["999", "0"])) throw new GradleException("hermesPairingUser must be 999 or 0")
+def pairingDaemonUid = Integer.parseInt(pairingUser) * 100000 + 9041
+
+android {
+    namespace "cc.nanci.hermes.m1"
+    compileSdk 35
+    defaultConfig {
+        applicationId "cc.nanci.hermes.m1"
+        minSdk 29
+        targetSdk 35
+        versionCode 9
+        versionName "0.8.2"
+        buildConfigField "int", "PAIRING_DAEMON_UID", "${pairingDaemonUid}"
+        buildConfigField "int", "PAIRING_ANDROID_USER", pairingUser
+        buildConfigField "int", "PAIRING_PANEL_USER", pairingUser
+        manifestPlaceholders = [pairingAppLabel: pairingUser == "999" ? "Hermes 微信分身" : "Hermes 微信通道"]
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildFeatures { buildConfig true }
+}
+
+dependencies {
+    compileOnly "de.robv.android.xposed:api:82"
+    testImplementation "junit:junit:4.13.2"
+}
+
+// Debug probe executable is packaged in the app's immutable native library directory.
+android {
+    sourceSets { main { jniLibs.srcDirs = ["../../build/native"] } }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ["**/libmobileprobe.so"]
+        }
+    }
+}

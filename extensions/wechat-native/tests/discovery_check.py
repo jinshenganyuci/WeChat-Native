@@ -1,0 +1,65 @@
+"""Real Hermes plugin discovery with an ephemeral identity, no sockets or phone."""
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def check(mode):
+    builtin = os.environ.get('WN_TEST_IMAGE_MODE') == 'builtin'
+    builtin_root = Path('/opt/hermes/plugins/wechat_native')
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        device = home / 'device'
+        state = home / 'state'
+        for path in (device, state):
+            path.mkdir(mode=0o700)
+        external = Path(__file__).resolve().parents[1] / 'plugin/wechat_native'
+        if builtin:
+            assert not external.exists() and not (home / 'plugins').exists()
+            assert builtin_root.is_dir()
+        else:
+            shutil.copytree(external, home / 'plugins/wechat_native')
+        if mode != 'no-config':
+            cfg = {'plugins': {'enabled': ['wechat_native'], 'auto_apply': False},
+                   'platforms': {'wechat_native': {'enabled': mode != 'platform-off'}}}
+            (home / 'config.yaml').write_text(json.dumps(cfg))
+        os.environ.update(HERMES_HOME=tmp, WN_OWNER_HOME=tmp, WN_DEVICE=str(device), WN_STATE=str(state),
+                          WN_ENDPOINT='https://phone.invalid', WN_ENABLED='0' if mode == 'off' else '1')
+        if mode != 'unpaired':
+            (device / 'binding.json').write_text(json.dumps(dict(ledger_id='sample', installation_id='test',
+                                                              account_id='account', binding_epoch=1)))
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+                            '-nodes', '-subj', '/CN=fixture.invalid', '-days', '1', '-out', 'client.pem',
+                            '-keyout', 'client.key'], cwd=device, check=True, stderr=subprocess.DEVNULL)
+            shutil.copyfile(device / 'client.pem', device / 'ca.pem')
+        from hermes_cli.plugins import discover_plugins, iter_hook_callbacks
+        from gateway.platform_registry import platform_registry
+        from tools.registry import registry
+
+        discover_plugins()
+        active = mode == 'on'
+        entry = platform_registry.get('wechat_native')
+        assert bool(entry) == active, mode
+        if builtin and active:
+            adapter = sys.modules[entry.adapter_factory.__module__]
+            assert Path(adapter.__file__).resolve() == builtin_root / 'adapter.py', adapter.__file__
+        assert bool(registry.get_toolset_for_tool('wechat_favorites')) == active, mode
+        assert bool(registry.get_toolset_for_tool('wechat_send')) == active, mode
+        for name in ('pre_llm_call', 'transform_llm_output'):
+            callbacks = [c for c in iter_hook_callbacks(name) if 'wechat_native' in c.__module__]
+            assert len(callbacks) == int(active and name == 'transform_llm_output'), (mode, name)
+        assert not list(state.iterdir()), 'Discovery must not start the worker'
+        print('PASS native plugin discovery', mode)
+
+
+if __name__ == '__main__':
+    if not __debug__ or {name for _, name in socket.if_nameindex()} != {'lo'}:
+        raise SystemExit('Run in the isolated test container')
+    if len(sys.argv) != 2 or sys.argv[1] not in {'no-config', 'unpaired', 'off', 'platform-off', 'on'}:
+        raise SystemExit('Specify a known discovery case')
+    check(sys.argv[1])

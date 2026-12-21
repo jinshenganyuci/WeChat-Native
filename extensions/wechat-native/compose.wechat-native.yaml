@@ -1,0 +1,62 @@
+# Load only with the project's root compose.yaml and scripts/compose.sh.
+services:
+  hermes:
+    image: "${WN_IMAGE:?use the prepared image digest}"
+    environment:
+      WN_ENABLED: "${WN_ENABLED:-0}"
+      WN_OWNER_HOME: /opt/data
+      WN_ENDPOINT: "${WN_ENDPOINT:?set the paired HTTPS endpoint}"
+      WN_LIVE_SCOPE: "${WN_LIVE_SCOPE:-owner_dm}"
+      WN_DEVICE: /opt/wn-device
+      WN_STATE: /opt/wn-state
+      WN_CRON_HOME: owner
+      WN_DELIVERY_SCOPE: "${WN_DELIVERY_SCOPE:-owner_only}"
+    volumes:
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/plugin
+        target: /opt/data/plugins/wechat_native
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/webapp
+        target: /opt/hermes/apps/desktop/dist-webapp
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/jobs.py
+        target: /opt/hermes/cron/jobs.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/job_definition.py
+        target: /opt/hermes/cron/job_definition.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/cron/scheduler_delivery.py
+        target: /opt/hermes/cron/scheduler_delivery.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/hermes_cli/web_server_cron.py
+        target: /opt/hermes/hermes_cli/web_server_cron.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/device
+        target: /opt/wn-device
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/state
+        target: /opt/wn-state
+        read_only: false
+        bind:
+          create_host_path: false

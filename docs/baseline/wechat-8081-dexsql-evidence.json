@@ -1,0 +1,681 @@
+{
+  "artifact": "WeChat mobile adapter design review / static evidence",
+  "version": "0.1",
+  "scope": "只读静态分析。evidence 中是同一方法解码结果中可核对的指令引用或常量片段，索引用于复核，不能据此证明分支可达、运行权限、可靠性或真机收发。无手机、线上或 Hermes 测试。",
+  "input": {
+    "apk": "weixin8081android3240_0x28005131_arm64_1.apk",
+    "app": "com.tencent.mm",
+    "versionName": "8.0.81",
+    "versionCode": 3240,
+    "abi": "arm64-v8a",
+    "bytes": 296719575,
+    "sha256": "9c95d2d2ce0c2d448dd199e061c5f17601a7325d9746e60cfcdc581057dbd1ef",
+    "signer_sha256": "0fe4ff85c215918396dadc7cd8ce6963339af33d37751a56e54c7206b63a3c7c",
+    "dexCount": 18,
+    "dexsql": "0.1.1"
+  },
+  "previous": {
+    "source": "docs/compatibility/wechat-8.0.80-3220.json",
+    "oldSha256": "9d9b6c516e8e07e437c81485fde21fe13ce4f61b37d19e793fff40c71be39c0e",
+    "scope": "只比较旧清单的三个顶层定义组，按声明类+完整描述符匹配，未含 83 条关系/资源检查。类同名不代表语义保持。",
+    "exact_matches_in_3240": {
+      "classes": [
+        "Lcom/tencent/mm/sdk/platformtools/e2;",
+        "Lcom/tencent/mm/storage/f9;",
+        "Lcom/tencent/mm/storage/r3;",
+        "Lcom/tencent/mm/modelbase/a3;",
+        "Lus/g;",
+        "Lcom/tencent/mm/modelbase/n1;"
+      ],
+      "methods": [],
+      "fields": []
+    },
+    "original": {
+      "classes": [
+        "Lcom/tencent/mm/modelbase/a3;",
+        "Lcom/tencent/mm/modelbase/n1;",
+        "Lcom/tencent/mm/sdk/platformtools/e2;",
+        "Lcom/tencent/mm/storage/f9;",
+        "Lcom/tencent/mm/storage/r3;",
+        "Lfi5/n0;",
+        "Llm/d8;",
+        "Lq61/o1;",
+        "Lq61/p1;",
+        "Lq61/s1;",
+        "Lq61/t1;",
+        "Lus/g;",
+        "Lus/h;",
+        "Lw41/e2;",
+        "Lw41/z1;",
+        "Lzp0/b0;",
+        "Lzp0/j1;"
+      ],
+      "methods": [
+        "Lcom/tencent/mm/sdk/platformtools/e2;->i([B)I",
+        "Lcom/tencent/mm/sdk/platformtools/e2;->c()Z",
+        "Lcom/tencent/mm/sdk/platformtools/e2;->g()Ljava/lang/String;",
+        "Lcom/tencent/mm/sdk/platformtools/e2;->e()I",
+        "Llm/d8;->parseBuff()V",
+        "Llm/d8;->F0()Ljava/lang/String;",
+        "Lcom/tencent/mm/storage/f9;->s2(Ljava/lang/String;)Z",
+        "Lcom/tencent/mm/modelbase/a3;->c()Z",
+        "Lq61/t1;->a(Ljava/lang/String;)Lq61/s1;",
+        "Lq61/s1;->g(Ljava/lang/String;)Lq61/s1;",
+        "Lq61/s1;->e(Ljava/lang/String;)Lq61/s1;",
+        "Lq61/s1;->h(I)Lq61/s1;",
+        "Lq61/s1;->a()Lq61/o1;",
+        "Lq61/o1;->a()Z",
+        "Lw41/e2;->C(Ljava/lang/String;)I",
+        "Lzp0/j1;->x()Lzp0/b0;",
+        "Lzp0/b0;->g()Ljava/lang/String;",
+        "Lzp0/b0;->h()Ljava/lang/String;",
+        "Lzp0/b0;->c()Lcom/tencent/mm/storage/r3;",
+        "Lcom/tencent/mm/storage/r3;->m(ILjava/lang/Object;)Ljava/lang/Object;",
+        "Lw41/z1;->u()Ljava/lang/String;",
+        "Lw41/z1;->m()Ljava/lang/String;"
+      ],
+      "fields": [
+        "Llm/d8;->G:Ljava/lang/String;",
+        "Llm/d8;->field_lvbuffer:[B",
+        "Lus/g;->a:[Lus/h;",
+        "Lfi5/n0;->f:[Z",
+        "Lq61/t1;->a:Lq61/p1;",
+        "Lq61/s1;->b:Ljava/lang/String;",
+        "Lq61/s1;->d:Ljava/lang/String;",
+        "Lq61/s1;->e:I",
+        "Lq61/s1;->f:I",
+        "Lq61/s1;->i:I",
+        "Lq61/o1;->a:Lcom/tencent/mm/modelbase/n1;",
+        "Lq61/o1;->b:J"
+      ]
+    }
+  },
+  "method_count": 68,
+  "methods": [
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Ldb2/h;->J(Landroid/content/Context;Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;Ljava/lang/String;)Ljava/lang/String;",
+      "evidence": [
+        "WXEmojiObject;",
+        "EmojiLogic;->s("
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/plugin/emoji/model/EmojiLogic;->s(Landroid/content/Context;[BLjava/lang/String;[BLjava/lang/String;)V",
+      "evidence": [
+        "Lum5/l;->Y1",
+        "z1;->d([B)"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Ldb2/h;->Z(Ljava/lang/String;Lcom/tencent/mm/storage/emotion/EmojiInfo;Lcom/tencent/mm/storage/i9;Lcom/tencent/mm/plugin/msg/MsgIdTalker;Laf5/d;I)Z",
+      "evidence": [
+        "feature/emoji/zb;"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes13.dex",
+      "method": "Lcom/tencent/mm/ui/tools/ShareImgUI;->s8(Ljava/lang/String;)I",
+      "evidence": [
+        "image/gif"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes13.dex",
+      "method": "Lcom/tencent/mm/ui/tools/ShareImgUI;->h8(Lcom/tencent/mm/ui/tools/ShareImgUI;Z)V",
+      "evidence": [
+        "z1;->c("
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lzp/c;->a()I",
+      "evidence": [
+        "0x500000",
+        "InputLimitSendAppMsgEmotionBufSize"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lzp/c;->c()I",
+      "evidence": [
+        "0x400",
+        "InputLimitSendEmotionWidth"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Liy5/h6;->d(Landroid/content/Context;Landroid/content/Intent;Lcom/tencent/mm/pluginsdk/model/app/m;Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;Ljava/util/LinkedList;IZZLjava/lang/String;ILjava/lang/String;ILiy5/o5;Liy5/p5;)V",
+      "evidence": [
+        "Ldb2/h;->N",
+        "Liy5/h6;->j"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/feature/emoji/b0;->Rj(Lcom/tencent/mm/storage/h5;Lcom/tencent/mm/modelbase/p0;Z)V",
+      "evidence": [
+        "Lcom/tencent/mm/storage/i9;",
+        "0x2f"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/viewitems/u6;->p(Lcom/tencent/mm/ui/chatting/viewitems/h0;Lsp5/d;Lnr5/d;Ljava/lang/String;)V",
+      "evidence": [
+        "RTChattingEmojiView;->b"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/emoji/decode/MMGIFJNIFactory$Companion;->getDecoder(Lcom/tencent/mm/storage/emotion/EmojiInfo;)Lsr/d;",
+      "evidence": [
+        "Lbg5/b;->x",
+        "EmojiInfo;"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/pluginsdk/model/app/k0;->s(Loz0/r;)I",
+      "evidence": [
+        "0x100031",
+        "0x8 ->"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Liy5/h6;->j(Lcom/tencent/mm/pluginsdk/model/app/m;Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;Ljava/util/LinkedList;Ljava/lang/String;Ljava/lang/String;IZZLjava/lang/String;Ljava/lang/String;Ljava/lang/Object;Liy5/o5;Liy5/p5;)V",
+      "evidence": [
+        "Lcom/tencent/mm/pluginsdk/model/app/k0;->I"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/pluginsdk/model/app/k0;->M(Loz0/r;Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILcom/tencent/mm/pluginsdk/model/app/a;Ljava/util/Map;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+      "evidence": [
+        "Lcom/tencent/mm/storage/j9;->Dc"
+      ]
+    },
+    {
+      "scope": "动图",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/opensdk/modelmsg/WXEmojiObject;->checkArgs()Z",
+      "evidence": [
+        "0xa00000"
+      ]
+    },
+    {
+      "scope": "回执",
+      "dex": "classes13.dex",
+      "method": "Lpz0/h0;->k(Ljava/lang/String;J)Lcom/tencent/mm/storage/i9;",
+      "evidence": [
+        "getMsgId()J",
+        "Ltm/d8;->N0"
+      ]
+    },
+    {
+      "scope": "回执",
+      "dex": "classes11.dex",
+      "method": "Ltm/d8;->N0()Ljava/lang/String;",
+      "evidence": [
+        "field_talker:"
+      ]
+    },
+    {
+      "scope": "回执",
+      "dex": "classes11.dex",
+      "method": "Ltm/d8;->M0()I",
+      "evidence": [
+        "field_status:"
+      ]
+    },
+    {
+      "scope": "回执",
+      "dex": "classes11.dex",
+      "method": "Ltm/d8;->C0()I",
+      "evidence": [
+        "field_isSend:"
+      ]
+    },
+    {
+      "scope": "回执",
+      "dex": "classes11.dex",
+      "method": "Ltm/d8;->B0()Ljava/lang/String;",
+      "evidence": [
+        "field_imgPath:"
+      ]
+    },
+    {
+      "scope": "图片",
+      "dex": "classes14.dex",
+      "method": "Lcom/tencent/mm/ui/PhotoEditProxy;->sendImageInMM(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+      "evidence": [
+        "Lwb0/l;-><init>",
+        "Lac0/w;->tk"
+      ]
+    },
+    {
+      "scope": "图片",
+      "dex": "classes3.dex",
+      "method": "Lac0/w;->tk(Lwb0/l;)Lkotlinx/coroutines/flow/k;",
+      "evidence": [
+        "Ljc0/y0;"
+      ]
+    },
+    {
+      "scope": "图片",
+      "dex": "classes3.dex",
+      "method": "Ljc0/y0;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;",
+      "evidence": [
+        "Ljc0/v1;->X7"
+      ]
+    },
+    {
+      "scope": "图片",
+      "dex": "classes3.dex",
+      "method": "Ljc0/v1;->X7(Lwb0/h;)V",
+      "evidence": [
+        "Lwb0/h;"
+      ]
+    },
+    {
+      "scope": "引用",
+      "dex": "classes3.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/viewitems/ln;->onClick(Landroid/view/View;)V",
+      "evidence": [
+        ".msg.appmsg.refermsg.svrid"
+      ]
+    },
+    {
+      "scope": "引用",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/viewitems/qc;->a(Lcom/tencent/mm/storage/i9;Lcom/tencent/mm/plugin/msgquote/model/MsgQuoteItem;)Lcom/tencent/mm/storage/i9;",
+      "evidence": [
+        "MsgQuoteItem;->",
+        "Ltm/d8;->getMsgId()"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes15.dex",
+      "method": "Lcom/tencent/mm/plugin/fav/ui/adapter/c;->y()V",
+      "evidence": [
+        "Lxg2/v5;->ha",
+        "Lxg2/v5;->c8"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes13.dex",
+      "method": "Lcom/tencent/mm/plugin/fav/n;->qk()Lxg2/v5;",
+      "evidence": [
+        "Ljh2/f;",
+        "Llh2/d;"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/z5;->b(JILandroid/content/Context;Landroidx/fragment/app/Fragment;Landroid/app/Activity;Lcom/tencent/mm/storage/i9;)V",
+      "evidence": [
+        "DoFavoriteEvent;",
+        "Lkg5/h2;->k"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes15.dex",
+      "method": "Lcom/tencent/mm/plugin/fav/ui/z;->callback(Lcom/tencent/mm/sdk/event/IEvent;)Z",
+      "evidence": [
+        "DoFavoriteEvent;"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes13.dex",
+      "method": "Llh2/d;->ha(IILjava/util/List;Ljava/util/Set;Lxg2/t5;)Ljava/util/List;",
+      "evidence": [
+        "FavItemInfo",
+        "updateTime"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes13.dex",
+      "method": "Llh2/d;->H(J)Lxg2/y3;",
+      "evidence": [
+        "localId"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes15.dex",
+      "method": "Lcom/tencent/mm/plugin/fav/ui/e0;->c(Lxg2/y3;I)V",
+      "evidence": [
+        "Lxg2/v5;",
+        "Lkh2/b4;"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/plugin/favorite/ui/FavOpenApiEntry;->Y7(Lcom/tencent/mm/plugin/favorite/ui/FavOpenApiEntry;Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;)V",
+      "evidence": [
+        "WXTextObject;",
+        "WXImageObject;"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes13.dex",
+      "method": "Lkh2/c4;->run()V",
+      "evidence": [
+        "Lxg2/v5;->d5"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes13.dex",
+      "method": "Llh2/d;->c8(JILjava/util/List;Ljava/util/Set;Lxg2/t5;)Ljava/util/List;",
+      "evidence": [
+        "updateTime"
+      ]
+    },
+    {
+      "scope": "收藏",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/plugin/favorite/ui/FavOpenApiEntry;->Z7(Lcom/tencent/mm/opensdk/modelmsg/WXMediaMessage;Ljava/lang/String;)V",
+      "evidence": [
+        "Lcom/tencent/mm/plugin/fav/ui/e0;->a"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes3.dex",
+      "method": "Liy5/v;->c(Lvu/a1;)V",
+      "evidence": [
+        "Lpu/j;->gk"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes3.dex",
+      "method": "Lvu/r0;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;",
+      "evidence": [
+        "field_status",
+        "field_totalLen",
+        "field_offset"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes15.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/AppAttachNewDownloadUI;->h8(IJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/tencent/mm/pluginsdk/model/app/d;",
+      "evidence": [
+        "Lcom/tencent/mm/pluginsdk/model/app/e;->N1",
+        "field_fileFullPath"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes11.dex",
+      "method": "Lvu/z0;->n()Lkv3/o0;",
+      "evidence": [
+        "MsgIdTalker;",
+        "Lkv3/o0;->g"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/pluginsdk/model/app/e;->N1(JLjava/lang/String;)Lcom/tencent/mm/pluginsdk/model/app/d;",
+      "evidence": [
+        "Lcom/tencent/mm/vfs/x7;->f"
+      ]
+    },
+    {
+      "scope": "文件",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/vfs/x7;->f(Ljava/lang/String;JIZ)Z",
+      "evidence": [
+        "Ljava/io/File;->renameTo"
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes10.dex",
+      "method": "Leu/u5;->callback(Lcom/tencent/mm/sdk/event/IEvent;)Z",
+      "evidence": [
+        "SendMsgEvent;",
+        "Li81/t1;->a(",
+        "Li81/s1;->g(",
+        "Li81/s1;->e(",
+        "Li81/o1;->a()Z"
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes11.dex",
+      "method": "Li81/s1;->a()Li81/o1;",
+      "evidence": [
+        "Li81/o1;->b:J",
+        "Li81/o1;->a:Lcom/tencent/mm/modelbase/o1;"
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes11.dex",
+      "method": "Li81/o1;->a()Z",
+      "evidence": [
+        "modelbase/t1;->h("
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes11.dex",
+      "method": "Li81/s1;->g(Ljava/lang/String;)Li81/s1;",
+      "evidence": [
+        "Li81/s1;->b:"
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes11.dex",
+      "method": "Li81/s1;->e(Ljava/lang/String;)Li81/s1;",
+      "evidence": [
+        "Li81/s1;->d:"
+      ]
+    },
+    {
+      "scope": "文字",
+      "dex": "classes11.dex",
+      "method": "Li81/s1;->h(I)Li81/s1;",
+      "evidence": [
+        "Li81/s1;->e:I"
+      ]
+    },
+    {
+      "scope": "群聊",
+      "dex": "classes11.dex",
+      "method": "Ltm/d8;->parseBuff()V",
+      "evidence": [
+        "platformtools/f2;->g",
+        "Ltm/d8;->G:"
+      ]
+    },
+    {
+      "scope": "群聊",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/storage/i9;->u2(Ljava/lang/String;)Z",
+      "evidence": [
+        ".msgsource.atuserlist",
+        "Ltm/d8;->G:",
+        "->split("
+      ]
+    },
+    {
+      "scope": "群聊",
+      "dex": "classes2.dex",
+      "method": "Lcom/tencent/mm/pluginsdk/ui/chat/ChatFooter;->X0(Ljava/lang/String;Ljava/lang/String;)Ljava/util/HashMap;",
+      "evidence": [
+        "atuserlist",
+        "HashMap;->put"
+      ]
+    },
+    {
+      "scope": "群聊",
+      "dex": "classes15.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/component/bo;->v0(Ljava/lang/String;ILjava/lang/String;Ljava/util/HashMap;)Z",
+      "evidence": [
+        "atuserlist",
+        "->containsKey"
+      ]
+    },
+    {
+      "scope": "群聊",
+      "dex": "classes10.dex",
+      "method": "Lcom/tencent/mm/storage/c3;->I1(Ljava/util/List;)Ljava/util/List;",
+      "evidence": [
+        "roomdata",
+        "chatroomname"
+      ]
+    },
+    {
+      "scope": "视频",
+      "dex": "classes11.dex",
+      "method": "Lcom/tencent/mm/ui/chatting/component/tc;->s0(Lcom/tencent/mm/ui/chatting/component/tc;Landroid/net/Uri;Ljava/lang/String;)V",
+      "evidence": [
+        "Lbh5/e;->d",
+        "Llk0/p2;->Yj"
+      ]
+    },
+    {
+      "scope": "视频",
+      "dex": "classes3.dex",
+      "method": "Llk0/p2;->Yj(Llk0/a3;Ljava/lang/String;)Z",
+      "evidence": [
+        "Llk0/n3;",
+        "Llk0/e3;->ik"
+      ]
+    },
+    {
+      "scope": "视频",
+      "dex": "classes5.dex",
+      "method": "Lf91/r0;->onGYNetEnd(IIILjava/lang/String;Lcom/tencent/mm/network/y0;[B)V",
+      "evidence": [
+        "Lf91/u1;"
+      ]
+    },
+    {
+      "scope": "设置",
+      "dex": "classes.dex",
+      "method": "Lcom/tencent/mm/plugin/setting/ui/setting_new/base/BaseSettingPrefUI;->getLayoutId()I",
+      "evidence": [
+        "0x7f0e13b1"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes15.dex",
+      "method": "Ljm/s0;->f(Ljava/lang/String;Lcom/tencent/mm/storage/i9;Ljava/lang/String;)Z",
+      "evidence": [
+        "opus_",
+        "spx_",
+        "amr_"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes15.dex",
+      "method": "Ljm/s0;->stop()Z",
+      "evidence": [
+        "Lj91/e1;->u("
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes11.dex",
+      "method": "Ldl0/x;->W(Ldl0/x;Liv3/h;I)V",
+      "evidence": [
+        "VoiceMsgDownloadFinishEvent",
+        "Lpz0/h0;->k"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes11.dex",
+      "method": "Lj91/e1;->s(Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;",
+      "evidence": [
+        "Lj91/e1;->u"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes15.dex",
+      "method": "Lom/c;->h(Ljm/q0;IZ)I",
+      "evidence": [
+        "VoiceOpus;->nativeEncode"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes15.dex",
+      "method": "Lj91/x;->c([B)[B",
+      "evidence": [
+        "VoiceOpus;->nativeDecode"
+      ]
+    },
+    {
+      "scope": "语音",
+      "dex": "classes11.dex",
+      "method": "Lj91/e1;->u(Ljava/lang/String;IILcom/tencent/mm/storage/i9;Ljava/lang/String;)Z",
+      "evidence": [
+        "Lov3/a;->N1"
+      ]
+    },
+    {
+      "scope": "账号",
+      "dex": "classes10.dex",
+      "method": "Lo61/z1;->u()Ljava/lang/String;",
+      "evidence": [
+        "Ljr0/i1;->x()",
+        "Lcom/tencent/mm/storage/o3;->n(I",
+        "0x2"
+      ]
+    },
+    {
+      "scope": "账号",
+      "dex": "classes10.dex",
+      "method": "Lo61/z1;->n()Ljava/lang/String;",
+      "evidence": [
+        "Lcom/tencent/mm/storage/o3;->n(I",
+        "0x4"
+      ]
+    },
+    {
+      "scope": "账号",
+      "dex": "classes13.dex",
+      "method": "Ljr0/a0;->g()Ljava/lang/String;",
+      "evidence": [
+        "EnMicroMsg.db",
+        "Ljr0/a0;->h()"
+      ]
+    }
+  ]
+}

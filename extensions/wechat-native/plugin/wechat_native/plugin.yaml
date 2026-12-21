@@ -1,0 +1,5 @@
+name: wechat_native
+label: WeChat Native
+kind: platform
+version: 0.8.0
+description: Paired WeChat channel using Hermes Gateway, native profile routing and a durable mobile outbox.

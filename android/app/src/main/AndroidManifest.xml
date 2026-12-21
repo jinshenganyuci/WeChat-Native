@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries><package android:name="com.tencent.mm" /></queries>
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:allowBackup="false" android:label="${pairingAppLabel}"
+                 android:extractNativeLibs="true" android:hasCode="true">
+        <activity android:name=".pairing.PairingActivity"
+                  android:exported="true"
+                  android:icon="@drawable/ic_hermes_pairing"
+                  android:excludeFromRecents="true"
+                  android:theme="@style/HermesPairingTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <meta-data android:name="xposedmodule" android:value="true"/>
+        <meta-data android:name="xposedminversion" android:value="93"/>
+        <meta-data android:name="xposeddescription" android:value="仅一加 13 微信分身 user 999 的本机通道与 Hermes 配对。请勿选主微信。"/>
+    </application>
+</manifest>

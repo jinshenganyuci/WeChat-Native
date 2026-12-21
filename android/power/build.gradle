@@ -1,0 +1,28 @@
+plugins { id "com.android.application" }
+
+// Night connectivity is device-wide. A separate explicit opt-in is mandatory.
+def deepSleep = providers.gradleProperty("hermesPowerDeepSleep").orElse("false").get()
+if (!(deepSleep in ["true", "false"])) throw new GradleException("Invalid hermesPowerDeepSleep")
+
+android {
+    namespace "cc.nanci.hermes.power"
+    compileSdk 35
+    defaultConfig {
+        applicationId "cc.nanci.hermes.power"
+        minSdk 33
+        targetSdk 35
+        versionCode 2
+        versionName "0.2.0-m2"
+        buildConfigField "boolean", "DEEP_SLEEP_ENABLED", deepSleep
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildFeatures { buildConfig true }
+}
+
+dependencies {
+    compileOnly "de.robv.android.xposed:api:82"
+    testImplementation "junit:junit:4.13.2"
+}

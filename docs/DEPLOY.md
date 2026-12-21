@@ -1,0 +1,70 @@
+# 构建与部署说明
+
+## 手机端基线
+
+Hook 0.8.2、独立面板 0.8.1、电源模块 0.2.0-m2 和开机模块 0.5.0 分别维护版本。现场适配针对一加 13、PJZ110、微信 8.0.81 / 3240、64 位应用分身。首次部署涉及设备身份、LSPosed 作用域、独立服务账户和密钥配置。现有手机日常使用只需[手机配对](pairing-080.md)。
+
+### 构建环境
+
+在 Linux x86-64 源码根目录运行。工具链包含 Python 3、Go、C 编译器、JDK 21、Android SDK 35、Build Tools 35.0.0 和 NDK 27.3.13750724。设置 `JAVA_HOME` 和 `ANDROID_HOME`。Go 模块声明 1.21，验证环境使用 Go 1.26。视频回归用到带 libx264 和 AAC 的 FFmpeg。
+
+仓库包含 Gradle 8.9 Wrapper，首次构建需可用的 Gradle、Google、Maven Central 和 Xposed 仓库或相应缓存。预配置构建机自动复用现有缓存。设置 `HERMES_GRADLE_OFFLINE=1` 可只用缓存，设置为 `0` 允许解析依赖。
+
+```bash
+python3 -B protocol/check_contract.py
+python3 -B -m unittest discover -s tools
+(cd daemon && go mod verify && go vet -tags sqlite_omit_load_extension ./... && go test -race -tags sqlite_omit_load_extension ./...)
+(cd android && ./gradlew :app:testDebugUnitTest :panel:testDebugUnitTest :power:testDebugUnitTest)
+```
+
+### 现有手机目标的构建顺序
+
+以下命令只生成 Android 目标的本地产物。调试 APK 的签名由构建机提供，更新已安装的模块需要原签名。签名密钥和设备身份不随代码分发。
+
+```bash
+tools/build-m2.sh prepare
+tools/build-m2.sh daemon
+tools/build-m2.sh clone
+tools/build-m2.sh panel
+```
+
+| 步骤 | 产物及作用 |
+| --- | --- |
+| prepare | `build/m2/supervisor` 和 `build/native/arm64-v8a/libmobileprobe.so`，后者供 Hook 打包 |
+| daemon | `build/m2/m2d`，包含控制台静态文件 |
+| clone | `android/app/build/outputs/apk/debug/app-debug.apk`，核对包内探针 |
+| panel | `android/panel/build/outputs/apk/debug/panel-debug.apk`，普通桌面独立入口 |
+
+电源模块独立构建。默认使用 `(cd android && ./gradlew :power:testDebugUnitTest :power:assembleDebug)`。历史 `tools/build-m2.sh power` 会显式编入设备级深睡选项，可能影响整机夜间联网，应先复核固件与作用域。
+
+### 设备与启动边界
+
+- Hook 仅用于已核实的分身微信。安装前核对设备、微信签名和构建号、分身应用 UID、模块签名及作用域。独立面板位于普通桌面，面板没有微信 Hook。修改 `hermesPairingUser` 不能自动适配另一台设备或主微信。
+- [C 监护](../tools/m2-supervisor.c)负责降权和进程恢复。[守护进程](../daemon/cmd/m2d/)检查工作目录、身份、安装 ID、IPC 密钥、TLS 证书及权限。首次安装须在目标设备上单独配置这些信息。[原型诊断说明](ipc-m1.md)仅适用于早期 M1 探针。
+- [KernelSU 模板](../tools/ksu-hermes/)只负责在系统启动且分身解锁后拉起已部署的监护。核实设备并在本地设置 `HERMES_DEVICE_SERIAL` 后，使用 `python3 tools/package-ksu.py` 生成专属的 `build/m2/ksu-hermes.zip`。模板保留机型、序列号、微信 UID 和监护摘要校验。摘要不符时先审查二进制与构建环境。生成包包含本机标识，应留在私有环境。
+- 首次接入前根据[配对说明](pairing-080.md)在手机私有数据目录配置 `network.json` 并核实面板身份。账号变更后重新授权。未知回执只查询，不通过清库、重建绑定或换键来重发。
+
+## Hermes 插件
+
+本仓库的 [extensions/wechat-native](../extensions/wechat-native/) 是完整的可编辑目录。需要验证时，先在隔离环境准备固定摘要的 Hermes v1.0.8 Desktop 镜像，再执行插件自带检查。该脚本使用断网容器、模拟模型和模拟手机，不要求个人证书。
+
+```bash
+bash extensions/wechat-native/scripts/check.sh docker.io/nousresearch/hermes-agent:v1.0.8-desktop@sha256:5b209dabce016bec5c3d251b758121cea6e7f91bad7cd6c69b725b51e614a784
+```
+
+部署时使用包含目标插件版本的 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 镜像。配套目录移植时保持相同相对路径，在 Docker-Hermes 检出目录内构建。扩展的 Compose 覆盖文件依赖宿主项目根目录的 `compose.yaml`。只复制 Python 文件无法同时接入 WebUI、消息平台管理和例行任务。
+
+升级前备份数据、工作区和插件私有目录，记录镜像摘要。需要回滚时先暂停消息平台，按 [Docker-Hermes 部署说明](https://github.com/jinshenganyuci/Docker-Hermes/blob/15224022bd1b6a01f5886dd8ab021241a7337caa/docs/DEPLOY.md) 切换已验证镜像，核对账号、游标和待查回执后恢复。不要启动第二个消费者读取同一账号的历史事件。
+
+## 诊断资料
+
+`tools/m2-*` 和 `tools/m5-*` 保留早期验证用途。诊断脚本要求支持 TLS 1.3 的 Python，按需安装 cryptography、Pillow 或 Playwright 及 Chromium。它们依赖独立实验凭据，不能替代日常 App 配对。部分命令会写入设备或实际发送消息，只在单独授权的测试环境使用。
+
+| 环境变量 | 适用场景 |
+| --- | --- |
+| `HERMES_PHONE_IP` | 诊断用 IPv4 地址，默认 API 和控制台端口分别为 38443、38444 |
+| `HERMES_PHONE_ALT_IP` | 可选的实验服务器证书第二个 IPv4 地址 |
+| `HERMES_ADB_TRANSPORT`、`HERMES_DEVICE_SERIAL` | 核对 ADB 传输目标与设备硬件身份 |
+| `HERMES_ADB_PORT` | 早期黑屏测试的无线调试端口 |
+| `HERMES_TEST_CONTACT` | 浏览器诊断中可唯一匹配的测试联系人，仅用于搜索与导出脱敏检查 |
+| `ADB` | 可选的 ADB 可执行文件位置 |

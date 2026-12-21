@@ -1,0 +1,107 @@
+"""One-shot recipient choice and approval, scoped to an authenticated conversation."""
+from contextlib import closing, contextmanager, suppress
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import time
+
+from .access import _private
+
+TTL = 600
+_INVALID = "确认单无效、已处理或已过期。请在原对话中重新发起。"
+
+
+class Invalid(ValueError):
+    """A fixed, safe message for the administrator."""
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def discard(service, body):
+    for item in body.get("media", ()):
+        with suppress(Exception):
+            service.spool.discard(Path(item["path"]))
+
+
+@contextmanager
+def _db(service):
+    path = Path(service.root) / "send-approval.sqlite"
+    os.close(_private(path))
+    expired = []
+    with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("""CREATE TABLE IF NOT EXISTS approvals(
+            scope TEXT, origin TEXT, issued_by TEXT, code TEXT UNIQUE, expires INTEGER,
+            body TEXT, checksum TEXT, PRIMARY KEY(scope, origin))""")
+        db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        for row in db.execute("SELECT body FROM approvals WHERE expires<=? AND body IS NOT NULL", (now,)):
+            expired.append(json.loads(row[0]))
+        db.execute("UPDATE approvals SET body=NULL,code=NULL WHERE expires<=? AND body IS NOT NULL", (now,))
+        db.execute("DELETE FROM approvals WHERE expires<?", (now-86400,))
+        # Expired records are swept even if a presented code subsequently fails verification.
+        db.commit()
+        for body in expired:
+            discard(service, body)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+
+def issue(service, actor, body):
+    origin = actor.turn
+    code = secrets.token_hex(4)
+    with _db(service) as db:
+        if db.execute("SELECT 1 FROM approvals WHERE scope=? AND origin=?", (actor.scope, origin)).fetchone():
+            raise Invalid("本条消息已生成确认单，请查看原确认单。")
+        db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?)",
+                   (actor.scope, origin, origin, code, time.time() + TTL, json.dumps(body), digest(body)))
+    return code
+
+
+def take(service, actor, code, action, index=None):
+    """Linearize confirmation before network I/O. Even a lost response cannot reuse this code."""
+    with _db(service) as db:
+        row = db.execute("SELECT * FROM approvals WHERE scope=? AND code=?", (actor.scope, code)).fetchone()
+        if (not row or actor.turn in (row["origin"], row["issued_by"])
+                or row["expires"] <= time.time() or not row["body"]):
+            raise Invalid(_INVALID)
+        body = json.loads(row["body"])
+        if digest(body) != row["checksum"]:
+            raise Invalid(_INVALID)
+        next_code = None
+        choices = body["choices"]
+        if action == "选择":
+            if len(choices) < 2 or not 1 <= index <= len(choices):
+                raise Invalid("请选择确认单中列出的序号。")
+            body["choices"] = [choices[index-1]]
+            next_code = secrets.token_hex(4)
+        elif action == "确认":
+            if len(choices) != 1:
+                raise Invalid("请先选择唯一的收件人。")
+        elif action != "取消":
+            raise Invalid(_INVALID)
+        # Erase the content as soon as the last approval is used or cancelled.
+        db.execute("""UPDATE approvals SET code=?,issued_by=?,body=?,checksum=?,expires=?
+                   WHERE scope=? AND code=?""",
+                   (next_code, actor.turn, json.dumps(body) if next_code else None,
+                    digest(body), time.time() + TTL, actor.scope, code))
+    return body, row["origin"], next_code
+
+
+def invalidate_scope(service, scope):
+    path = Path(service.root) / "send-approval.sqlite"
+    if not path.exists():
+        return
+    with _db(service) as db:
+        old = db.execute("SELECT body FROM approvals WHERE scope=? AND body IS NOT NULL", (scope,)).fetchall()
+        db.execute("UPDATE approvals SET body=NULL,code=NULL WHERE scope=?", (scope,))
+    for row in old:
+        discard(service, json.loads(row[0]))

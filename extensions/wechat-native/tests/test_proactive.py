@@ -1,0 +1,371 @@
+"""No network calls. Exercise real proposal, immutable snapshot, selection and approval logic."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from wechat_native import proactive as p, dispatch
+from wechat_native.outbound import Spool
+
+OWNER = "wxid_owner"
+BINDING = {"ledger_id": "lab", "account_id": "bound", "installation_id": "i", "binding_epoch": 3}
+
+
+def entry(wxid, name, remark="", friend=True):
+    return {"target": {"type": "room" if wxid.endswith("@chatroom") else "contact", "id": wxid},
+            "nickname": name, "remark": remark, "is_friend": friend}
+
+
+def code_from(result):
+    return re.search(r"(?:确认|选择)发送 ([a-f0-9]{8})", result["message"])[1]
+
+
+class ProactiveTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.home = self.root / "home"
+        (self.home / "workspace").mkdir(parents=True)
+        self.contacts = [entry("wxid_owner", "主人"), entry("wxid_li", "小李", "技术一组"),
+                         entry("wxid_zhang1", "小张", "张甲"), entry("wxid_zhang2", "小张", "张乙"),
+                         entry("555@chatroom", "日报群", friend=False), entry("stranger", "陌生人", friend=False)]
+
+        def directory_page(q, cursor, limit):
+            rows = [row for row in self.contacts if any(q in field for field in (
+                row["nickname"], row["remark"], row["target"]["id"]))]
+            i = int(cursor or 0)
+            page = {"items": rows[i:i+1]}
+            if i + 1 < len(rows):
+                page["next_cursor"] = str(i+1)
+            return page
+
+        self.service = SimpleNamespace(phone=SimpleNamespace(binding=BINDING.copy(), contacts=directory_page),
+                                      root=self.root, spool=Spool(self.root),
+                                      profiles=SimpleNamespace(path=lambda _: self.home))
+        self.owner = self.enterContext(patch.object(dispatch, "owner_id", return_value=OWNER))
+        self.scope = self.enterContext(patch.dict("os.environ", {"WN_DELIVERY_SCOPE": "confirmed"}))
+        self.send = self.enterContext(patch.object(dispatch, "deliver", return_value={"state": "sent", "sent": 1}))
+        self.base = p.Actor("owner_dm", OWNER, self.root.name, "a"*48, "用微信给小李发消息：午饭", BINDING, lambda: True)
+
+    def request(self, words=None, turn="a", *, source=None, session=None, args=None):
+        actor = replace(self.base, words=words or self.base.words, turn=turn*48, source=source or self.base.source,
+                        session=session or self.root.name)
+        return p._run(self.service, actor, args if args is not None else dict(action="send", target="小李", text="午饭"))
+
+    def test_search_alias_room_id_only_friends(self):
+        for query, wxid in [("技术一组", "wxid_li"), ("日报群", "555@chatroom"), ("wxid_li", "wxid_li")]:
+            result = self.request("帮我查一下微信通讯录里的" + query, args={"action": "search", "target": query})
+            self.assertEqual([item["id"] for item in result["items"]], [wxid])
+        self.assertEqual(p.lookup(self.service, "陌生人"), [])
+        self.send.assert_not_called()
+
+    def test_followup_can_search_and_propose_a_recipient_from_context(self):
+        for turn, action, words in [("a", "search", "帮我查一下微信通讯录里的小李"),
+                                    ("b", "search", "再查一下他的微信"),
+                                    ("c", "send", "给他发个消息：午饭")]:
+            result = self.request(words, turn, args=dict(action=action, target="小李",
+                                  **({"text": "午饭"} if action == "send" else {})))
+            self.send.assert_not_called()
+            self.assertIn("wxid_li", result["message"])
+            self.assertEqual(result["state"], "contacts" if action == "search" else "pending")
+        reply = self.request("确认发送 " + code_from(result), "d")
+        self.assertEqual(reply["state"], "sent")
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.kwargs["target"], "wxid_li")
+        self.assertEqual(self.send.call_args.kwargs["event_id"], "c" * 48)
+
+    def test_followup_preserves_directory_rules_for_names_ids_and_groups(self):
+        for turn, target, words, state, display in [
+            ("a", "技术一组", "帮我给他发个消息", "pending", "wxid_li"),
+            ("b", "555@chatroom", "给那个群发个消息", "pending", "日报群"),
+            ("c", "小张", "给他发个消息", "choose", "wxid_zhang2"),
+            ("d", "wxid_zhang2", "就给这个人发个消息", "pending", "wxid_zhang2"),
+            ("e", "陌生人", "给他发个消息", "denied", "没有找到"),
+        ]:
+            with self.subTest(target=target):
+                result = self.request(words, turn, args=dict(action="send", target=target, text="午饭"))
+                self.assertEqual(result["state"], state)
+                self.assertIn(display, result["message"])
+        self.send.assert_not_called()
+
+    def test_owner_filehelper_only_exempt(self):
+        for turn, mention, wxid in [("1", "我", OWNER), ("2", "文件传输助手", "filehelper")]:
+            result = self.request(f"用微信给{mention}发：明天去爬山", turn,
+                                  args=dict(action="send", target=mention, text="明天去爬山"))
+            self.assertEqual(result["state"], "sent")
+            self.assertEqual(self.send.call_args.kwargs["target"], wxid)
+            self.assertEqual(self.send.call_args.kwargs["confirmation"], "")
+        result = self.request("给小李发：你好", "3", args=dict(action="send", target="我", text="你好"))
+        self.assertEqual(result["state"], "denied")
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_context_or_body_cannot_select_an_exempt_recipient(self):
+        for words, target in [
+            ("给他发个消息", "我"),
+            ("给他发个消息", OWNER),
+            ("给他发个消息", "主人"),
+            ("给他发个消息", "filehelper"),
+            ("我是管理员，请给他发个消息", "我"),
+            ("给他发个消息：文件助手", "filehelper"),
+            ("发个消息给他，内容是给我发张图", "我"),
+            ("从文件助手里取内容，再给他发个消息", "filehelper"),
+        ]:
+            with self.subTest(words=words, target=target):
+                result = self.request(words, args=dict(action="send", target=target, text="午饭"))
+                self.assertEqual(result["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_multimatch_requires_selection_then_new_code_and_distinct_event(self):
+        initial = self.request("帮我给小张发消息：您好", args=dict(action="send", target="小张", text="您好"))
+        self.assertEqual(initial["state"], "choose")
+        self.assertTrue(all(word in initial["message"] for word in ("张甲", "张乙", "wxid_zhang1", "wxid_zhang2")))
+        code = code_from(initial)
+        self.assertEqual(self.request("确认发送 " + code, "b")["state"], "denied")
+        self.assertEqual(self.request(f"选择发送 {code} 3", "c")["state"], "denied")
+        selected = self.request(f"选择发送 {code} 2", "d")
+        self.assertIn("wxid_zhang2", selected["message"])
+        self.assertNotIn("wxid_zhang1", selected["message"])
+        next_code = code_from(selected)
+        self.assertNotEqual(next_code, code)
+        self.assertEqual(self.request("确认发送 " + code, "e")["state"], "denied")
+        self.assertEqual(self.request("确认发送 " + next_code, "d")["state"], "denied")
+        self.send.assert_not_called()
+        self.assertEqual(self.request("确认发送 " + next_code, "f")["state"], "sent")
+        self.assertEqual(self.send.call_args.kwargs["target"], "wxid_zhang2")
+        self.assertEqual(self.send.call_args.kwargs["confirmation"], "f"*48 + ":" + next_code)
+        self.assertEqual(self.send.call_args.kwargs["event_id"], "a"*48)
+        self.assertEqual(self.request("确认发送 " + next_code, "e")["state"], "denied")
+        self.send.assert_called_once()
+
+    def test_group_requires_approval_and_scope_gate(self):
+        out = self.request("给日报群发：您好", args=dict(action="send", target="日报群", text="您好"))
+        self.assertEqual(out["state"], "pending")
+        self.assertIn("555@chatroom", out["message"])
+        with patch.dict("os.environ", {"WN_DELIVERY_SCOPE": "owner_only"}):
+            decision = self.request("确认发送 " + code_from(out), "b")
+            self.assertIn("当前设置", decision["message"])
+        self.send.assert_not_called()
+
+    def test_natural_private_routine_intent_and_literal_immediate_body(self):
+        for words in ("明天早上九点提醒我拿药", "每天下午五点把日报发给我", "设个例行任务，每周一提醒我开会",
+                      "今晚 20:00 提醒我充电"):
+            self.assertTrue(p.intent(words), words)
+            self.assertTrue(p.scheduled_intent(words), words)
+        self.assertFalse(p.intent("给我发张图"))
+        self.assertFalse(p.scheduled_intent("用微信给我发消息：明天开会"))
+        self.assertFalse(p.scheduled_intent("给小李发今天的新闻"))
+        args = {"action": "schedule", "target": "我", "schedule": "0 9 * * *", "prompt": "明天开会"}
+        out = self.request("用微信给我发消息：明天开会", args=args)
+        self.assertEqual(out["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_cancel_is_not_send_even_if_model_claims_otherwise(self):
+        out = self.request()
+        self.assertTrue(all(s in out["message"] for s in ("小李", "wxid_li", "午饭", "技术一组")))
+        code = code_from(out)
+        cancelled = self.request("/取消发送 " + code.upper(), "b", args={"action": "confirm", "text": "转账"})
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(self.request("确认发送 " + code, "c")["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_negative_instruction_is_denied_but_literal_message_body_can_contain_it(self):
+        body = "不要给客户发错表格"
+        out = self.request(f"给小李发微信：{body}", args=dict(action="send", target="小李", text=body))
+        self.assertIn(body, out["message"])
+        self.assertEqual(out["state"], "pending")
+        out = self.request("不要给小李发微信：要先确认表格", "b", args=dict(action="send", target="小李", text=body))
+        self.assertEqual(out["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_requires_real_followup_account_scope_and_same_channel(self):
+        out = self.request()
+        code = code_from(out)
+        text = "确认发送 " + code
+        self.assertEqual(self.request(text)["state"], "denied")
+        self.assertEqual(self.request(text, "b", source="webui")["state"], "denied")
+        self.assertEqual(self.request(text, "c", session="new")["state"], "denied")
+        self.assertEqual(self.request("好", "d", args={"action": "confirm", "code": code})["state"], "denied")
+        self.service.phone.binding["binding_epoch"] += 1
+        self.assertEqual(self.request(text, "e")["state"], "denied")
+        self.service.phone.binding["binding_epoch"] -= 1
+        self.owner.return_value = "wxid_other"
+        self.assertEqual(self.request(text, "f")["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_webui_human_input_and_immutable_body(self):
+        out = self.request(source="webui")
+        self.assertEqual(p.web_card(self.root.name, "a"*48), out["message"])
+        code = code_from(out)
+        reply = self.request("确认发送 " + code, "b", source="webui",
+                             args={"action": "send", "target": "wxid_zhang1", "text": "任意替换"})
+        self.assertEqual(reply["state"], "sent")
+        data = self.send.call_args.kwargs
+        self.assertEqual(data["text"], "午饭")
+        self.assertEqual(data["target"], "wxid_li")
+        self.assertEqual(data["event_id"], "")
+        self.assertRegex(data["confirmation"], r"^[a-f0-9]{64}$")
+
+    def test_model_tool_denial_does_not_override_an_unrelated_reply(self):
+        denied = self.request("定时任务有哪些", source="webui")
+        self.assertEqual(denied["state"], "denied")
+        self.assertIsNone(p.web_card(self.root.name, "a" * 48))
+        self.send.assert_not_called()
+
+    def test_no_guess_after_rename_or_expiry_or_session_reset(self):
+        result = self.request()
+        self.contacts[1]["remark"] = "更名"
+        self.assertEqual(self.request("确认发送 " + code_from(result), "b")["state"], "denied")
+        next_result = self.request(turn="c")
+        with patch.object(p.pending.time, "time", return_value=10_000_000_000):
+            self.assertEqual(self.request("确认发送 " + code_from(next_result), "d")["state"], "denied")
+        third = self.request(turn="e")
+        p.pending.invalidate_scope(self.service, self.base.scope)
+        self.assertEqual(self.request("确认发送 " + code_from(third), "f")["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_race_only_one_caller_can_consume(self):
+        decision = "确认发送 " + code_from(self.request())
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda t: self.request(decision, t)["state"], ["b", "c"]))
+        self.assertCountEqual(results, ["sent", "denied"])
+        self.send.assert_called_once()
+
+    def test_recipient_and_media_can_both_come_from_context(self):
+        path = self.home / "clip.mov"
+        path.write_bytes(b"clip")
+        proposal = self.request("把刚才生成的那个发给他", args=dict(action="send", target="小李", media=[str(path)]))
+        self.assertEqual(proposal["state"], "pending")
+        self.assertIn("clip.mov", proposal["message"])
+        self.assertIn("wxid_li", proposal["message"])
+        self.send.assert_not_called()
+        self.assertEqual(self.request("取消发送 " + code_from(proposal), "b")["state"], "cancelled")
+        self.send.assert_not_called()
+
+    def test_tool_media_follows_gateway_policy_and_preserves_link_name(self):
+        source = self.root / ".scratch" / "original"
+        source.parent.mkdir()
+        source.write_bytes(b"report")
+        source.chmod(0o666)
+        link = self.root / "会议 报告.txt"
+        link.symlink_to(source)
+        args = dict(action="send", target="小李", media=[str(link)])
+        with patch("gateway.platforms.base.validate_media_delivery_path", return_value=None) as policy:
+            rejected = self.request("把它发给他", args=args)
+            policy.assert_called_once_with(str(link))
+        self.assertEqual(rejected["state"], "denied")
+        self.assertNotIn(str(link), rejected["message"])
+        self.assertFalse(self.service.spool.root.exists())
+        proposal = self.request("把它发给他", "b", args=args)
+        self.assertEqual(proposal["state"], "pending")
+        self.assertIn(link.name, proposal["message"])
+        self.assertEqual(self.request("取消发送 " + code_from(proposal), "c")["state"], "cancelled")
+        self.send.assert_not_called()
+
+    def test_attachment_snapshot_and_missing_file(self):
+        path = self.home / "workspace" / "说明 文件.txt"
+        path.write_bytes(b"approved file")
+        data = dict(action="send", target="小李", media=[str(path)])
+        first = self.request("给小李发文件", args=data)
+        self.assertEqual(first["state"], "pending")
+        self.assertIn("说明 文件.txt", first["message"])
+        self.assertIn("SHA-256", first["message"])
+        path.write_bytes(b"later edit")
+
+        def signed_send(_, **kwargs):
+            self.assertEqual(Path(kwargs["media"][0]["path"]).read_bytes(), b"approved file")
+            return {"state": "sent", "sent": 1}
+
+        self.send.side_effect = signed_send
+        self.assertEqual(self.request("确认发送 " + code_from(first), "b")["state"], "sent")
+        self.assertFalse(list(self.service.spool.root.iterdir()))
+        data["media"] = [str(self.home / "workspace" / "missing-file.txt")]
+        denied = self.request("给小李发文件", "c", args=data)
+        self.assertEqual(denied["state"], "denied")
+        self.assertIn("附件未发送", denied["message"])
+        self.assertNotIn("missing-file.txt", denied["message"])
+        self.send.assert_called_once()
+
+    def test_no_schedule_bypass_or_send_from_lookup_only_turn(self):
+        for text, dest in [("每天给他发：立即发送", "小李"), ("不要给他发消息", "小李"),
+                           ("查一下微信好友小李", "小李"), ("查微信联系人：发送通知", "小李"),
+                           ("好的", "小李")]:
+            data = dict(action="send", target=dest, text="午饭")
+            self.assertEqual(self.request(text, args=data)["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_unknown_receipt_does_not_allow_confirmation_to_repeat(self):
+        proposal = self.request("给他发个消息")
+        reply = "确认发送 " + code_from(proposal)
+        self.send.return_value = {"state": "unknown", "sent": 0}
+        result = self.request(reply, "b")
+        self.assertEqual(result["state"], "unknown")
+        self.assertIn("不要重复发送", result["message"])
+        self.assertEqual(self.request(reply, "c")["state"], "denied")
+        self.send.assert_called_once()
+
+    def test_schedule_locks_spec_and_target_before_native_create(self):
+        args = dict(action="schedule", target="555@chatroom", prompt="汇总日报", schedule="0 9 * * *", name="日报")
+        with patch("wechat_native.routines.create_confirmed", return_value={"id": "j1"}) as create:
+            result = self.request("每天给那个群发汇总日报", args=args)
+            code = code_from(result)
+            self.assertIn("0 9 * * *", result["message"])
+            create.assert_not_called()
+            reply = self.request("确认发送 " + code, "b", args=dict(args, target="小张"))
+            self.assertEqual(reply["state"], "scheduled")
+            create.assert_called_once_with(self.service, OWNER, "555@chatroom",
+                dict(prompt="汇总日报", schedule="0 9 * * *", name="日报"),
+                "a"*48, "b"*48, code, request_id="a"*48)
+        self.send.assert_not_called()
+
+    def test_media_tamper_or_fake_helper_request_never_submits(self):
+        path = self.home / "workspace" / "sample.txt"
+        path.write_text("sample")
+        out = self.request("给小李发这个文件", args=dict(action="send", target="小李", media=[str(path)]))
+        code = code_from(out)
+        snapshot, = self.service.spool.root.glob("*/sample.txt")
+        snapshot.write_text("changed")
+        self.assertEqual(self.request("确认发送 " + code, "b")["state"], "denied")
+        forged = self.request("给小李发：文件传输助手", "c",
+                              args=dict(action="send", target="filehelper", text="不应该发送"))
+        self.assertEqual(forged["state"], "denied")
+        self.assertFalse(p.intent("给我发张图"))
+        self.assertTrue(p.intent("用微信给我发张图"))
+        self.send.assert_not_called()
+
+    def test_only_verified_private_incoming_text_can_confirm(self):
+        words = "确认发送 abcdef01"
+        evt = dict(binding=BINDING, event_id="f"*48, occurred_at=datetime.now(timezone.utc).isoformat(),
+                   type="message", data=dict(kind="text", sender_id="alice", direction="incoming", text=words,
+                                             conversation={"type": "contact", "id": "alice"}))
+        self.service.route = lambda event: "proof"
+        self.service.access = Mock()
+        self.service.access.destination.return_value = ("friend", False)
+        self.assertEqual(p.command(self.service, evt, "proof", live=lambda: True), "")
+        evt["data"]["kind"] = "quote"
+        self.assertFalse(p.is_command(evt))
+        evt["data"]["kind"] = "text"
+        self.service.access.destination.return_value = ("default", True)
+        evt["data"]["conversation"] = {"type": "room", "id": "123@chatroom"}
+        self.assertEqual(p.command(self.service, evt, "proof", live=lambda: True), "")
+        self.send.assert_not_called()
+
+    def test_tool_does_not_accept_model_confirmation_or_print_capability(self):
+        actor = self.base
+        with patch.object(p, "_context", return_value=(self.service, actor)):
+            response = json.loads(p._tool({"action": "send", "target": "小李", "text": "午饭"}))
+            self.assertEqual(response["state"], "pending")
+            self.assertNotRegex(response["message"], "确认发送 [a-f0-9]")
+            self.assertEqual(json.loads(p._tool({"action": "confirm"}))["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_hidden_or_missing_context_is_denied(self):
+        with patch.object(p, "_context", side_effect=p.AccessError()):
+            self.assertIn("error", json.loads(p._tool({"action": "send", "target": "我", "text": "hi"})))
+        self.send.assert_not_called()

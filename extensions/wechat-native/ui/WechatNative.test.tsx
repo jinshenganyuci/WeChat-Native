@@ -1,0 +1,278 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import type { WritableAtom } from 'nanostores'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { $apiRequestScope } from '@/api/client'
+import { $focusedAgentOwner } from '@/store/focused-agent'
+import { $settingsScopeProfile } from '@/store/settings-scope'
+
+import WechatNative, { useWechatNativeSetup, needsWechatNativeSetup } from './WechatNative'
+
+const api = vi.fn()
+const rest = vi.fn()
+const restart = vi.fn()
+const watch = vi.fn()
+
+vi.mock('@/api/client', async () => {
+  const { atom } = await import('nanostores')
+  return {
+    $apiRequestScope: atom({ connectionId: 'test-a', profile: 'default' }),
+    hermesApiAs: (...args: unknown[]) => api(...args)
+  }
+})
+vi.mock('@/api/plugins', () => ({ pluginRest: (...args: unknown[]) => rest(...args) }))
+vi.mock('@/store/connection-registry-state', async () => {
+  const { atom } = await import('nanostores')
+  return { $connectionsRegistry: atom(null) }
+})
+vi.mock('@/store/focused-agent', async () => {
+  const { atom } = await import('nanostores')
+  return { $focusedAgentOwner: atom({ connectionId: 'test-a', profile: 'default' }) }
+})
+vi.mock('@/store/settings-scope', async () => {
+  const { atom } = await import('nanostores')
+  return { $settingsScopeProfile: atom('default') }
+})
+vi.mock('@/store/system-actions', async () => {
+  const { atom } = await import('nanostores')
+  return {
+    $gatewayRestarting: atom(false),
+    runGatewayRestart: (...args: unknown[]) => restart(...args),
+    watchGatewayRestartOutcome: (...args: unknown[]) => watch(...args)
+  }
+})
+vi.mock('../settings/profile-scope', () => ({ useSettingsOwner: () => undefined }))
+
+const needsPairing = { paired: false, endpoint: '', account_id: '', managed: false, enabled: false, restart_required: false }
+const exampleAddress = '192.0.2.34'
+const exampleToken = 'fake-once-token'
+const paired = { ...needsPairing, paired: true, endpoint: exampleAddress, account_id: 'dummy_account', managed: true, enabled: true }
+const statusPath = '/api/plugins/wechat_native/pairing'
+
+function setOwner(connectionId: string, profile = 'default') {
+  const settings = $settingsScopeProfile as WritableAtom<string>
+  const focus = $focusedAgentOwner as WritableAtom<{ connectionId: string; profile: string } | null>
+  act(() => {
+    settings.set(profile)
+    focus.set({ connectionId, profile })
+    $apiRequestScope.set({ connectionId, profile })
+  })
+}
+
+async function enterForm() {
+  const token = (await screen.findByLabelText('一次性配对 Token')) as HTMLInputElement
+  const address = screen.getByLabelText('手机地址')
+  expect(token.type).toBe('password')
+  fireEvent.change(address, { target: { value: '  ' + exampleAddress + '  ' } })
+  fireEvent.change(token, { target: { value: exampleToken } })
+  return token
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  setOwner('test-a')
+  api.mockResolvedValue(needsPairing)
+  rest.mockResolvedValue({
+    owner_dm_only: true, online: true, admin: '', profile: 'default', profiles: ['default'], bindings: []
+  })
+  restart.mockResolvedValue(true)
+  watch.mockResolvedValue(true)
+})
+afterEach(cleanup)
+
+function Setup({ registered = false }: { registered?: boolean }) {
+  return useWechatNativeSetup(registered ? [{ id: 'wechat_native' }] : [], 'default')
+}
+
+describe('WeChat Native App pairing', () => {
+  it('presents first setup for the default profile before the adapter is registered', async () => {
+    expect(needsWechatNativeSetup([], 'default')).toBe(true)
+    expect(needsWechatNativeSetup([], { profile: 'worker' })).toBe(false)
+    expect(needsWechatNativeSetup([{ id: 'wechat_native' }], 'default')).toBe(false)
+    render(<Setup />)
+    const article = screen.getByText('WeChat Native').closest('details')!
+    article.open = true
+    fireEvent(article, new Event('toggle'))
+    await enterForm()
+    expect(screen.queryByText(/docker compose/)).toBeNull()
+  })
+
+  it('keeps the owner picker open when the gateway publishes its platform during pairing', async () => {
+    let complete: (value: typeof paired) => void = () => {}
+    api.mockResolvedValueOnce(needsPairing).mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    const view = render(<Setup />)
+    const article = screen.getByText('WeChat Native').closest('details')!
+    article.open = true
+    fireEvent(article, new Event('toggle'))
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    view.rerender(<Setup registered />)
+    await act(async () => complete(paired))
+    await screen.findByRole('heading', { name: '选择管理员' })
+    expect(api).toHaveBeenCalledTimes(2)
+    article.open = false
+    fireEvent(article, new Event('toggle'))
+    expect(screen.queryByText('WeChat Native')).toBeNull()
+  })
+
+  it('posts once with a connection pin, clears Token immediately and progresses to choosing the administrator', async () => {
+    let complete: (value: typeof paired) => void = () => {}
+    api.mockResolvedValueOnce(needsPairing).mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    fireEvent.submit(token.form!)
+    expect(token.value).toBe('')
+    expect(api.mock.calls).toHaveLength(2)
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      body: { address: exampleAddress, token: exampleToken }, method: 'POST', path: statusPath + '/connect?profile=default'
+    }))
+    await act(async () => complete(paired))
+    await screen.findByRole('heading', { name: '选择管理员' })
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('offers the native restart only on explicit confirmation and refreshes afterward', async () => {
+    api.mockResolvedValueOnce(needsPairing).mockResolvedValueOnce({ ...paired, restart_required: true }).mockResolvedValueOnce(paired)
+    render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    const button = await screen.findByRole('button', { name: '重启消息网关' })
+    expect(restart).not.toHaveBeenCalled()
+    fireEvent.click(button)
+    await screen.findByRole('heading', { name: '选择管理员' })
+    expect(restart).toHaveBeenCalledWith({ connectionId: 'test-a', profile: 'default' }, { confirm: true })
+  })
+
+  it('observes a backend-started restart without starting it twice', async () => {
+    api.mockResolvedValueOnce(needsPairing)
+      .mockResolvedValueOnce({ ...paired, restart_started: true, restart_required: true })
+      .mockResolvedValueOnce(paired)
+    render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    await screen.findByRole('heading', { name: '选择管理员' })
+    expect(watch).toHaveBeenCalledWith({ connectionId: 'test-a', profile: 'default' })
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('requires confirmation for disconnect and leaves a manual pairing alone', async () => {
+    api.mockResolvedValueOnce({ ...paired, managed: false })
+      .mockResolvedValueOnce(paired).mockResolvedValueOnce(needsPairing)
+    render(<WechatNative />)
+    await screen.findByText('当前为手动配对。该连接仍可继续使用。')
+    expect(screen.queryByRole('button', { name: '解除绑定' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: '启用消息平台' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '刷新配对状态' }))
+    fireEvent.click(await screen.findByRole('button', { name: '解除绑定' }))
+    expect(api).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: '确认解绑' }))
+    await screen.findByLabelText('一次性配对 Token')
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      body: {}, method: 'POST', path: statusPath + '/disconnect?profile=default'
+    }))
+  })
+
+  it('drops the Token when switching connection and never submits for a non-default agent', async () => {
+    render(<WechatNative />)
+    await enterForm()
+    setOwner('test-b')
+    const token = (await screen.findByLabelText('一次性配对 Token')) as HTMLInputElement
+    expect(token.value).toBe('')
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-b', profile: 'default' }, expect.objectContaining({ method: 'GET' }))
+    setOwner('test-b', 'friend')
+    expect(screen.queryByLabelText('一次性配对 Token')).toBeNull()
+    expect(api.mock.calls).toHaveLength(2)
+  })
+
+  it('pauses delivery without unpairing and can enable from the same screen', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce({ ...paired, enabled: false }).mockResolvedValueOnce(paired)
+    render(<WechatNative />)
+    const button = await screen.findByRole('switch', { name: '启用消息平台' })
+    expect(button.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(button)
+    await screen.findByText('微信消息平台已暂停，绑定和管理员设置已保留。')
+    expect(button.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByRole('button', { name: '重新配对' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '解除绑定' })).toBeTruthy()
+    expect(screen.getByText('dummy_account')).toBeTruthy()
+    fireEvent.click(button)
+    await screen.findByText('微信消息平台已启用。')
+    expect(button.getAttribute('aria-checked')).toBe('true')
+    expect(api.mock.calls.filter(([, req]) => req.method === 'POST').map(([, req]) => [req.path, req.body])).toEqual([
+      [statusPath + '/switch?profile=default', { enabled: false }],
+      [statusPath + '/switch?profile=default', { enabled: true }]
+    ])
+  })
+
+  it('warns about replacement and drops unsent credentials when cancelled', async () => {
+    api.mockResolvedValueOnce({ ...paired, enabled: false })
+    render(<WechatNative />)
+    fireEvent.click(await screen.findByRole('button', { name: '重新配对' }))
+    const token = await enterForm()
+    expect(screen.getByText(/新连接会替换此 Hermes 的现有绑定/)).toBeTruthy()
+    expect(token.value).toBe(exampleToken)
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByLabelText('一次性配对 Token')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '重新配对' }))
+    expect((screen.getByLabelText('一次性配对 Token') as HTMLInputElement).value).toBe('')
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows what to do when another Hermes is consuming events', async () => {
+    const paused = { ...paired, enabled: false }
+    api.mockResolvedValueOnce(paused)
+      .mockRejectedValueOnce(Object.assign(new Error(), { body: JSON.stringify({ detail: 'other_active' }) }))
+      .mockResolvedValueOnce(paused)
+    render(<WechatNative />)
+    fireEvent.click(await screen.findByRole('switch', { name: '启用消息平台' }))
+    await screen.findByText('另一台 Hermes 正在接收消息，请先在那里关闭消息平台。')
+    expect(screen.getByRole('switch', { name: '启用消息平台' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('reports a storage failure on initial load without exposing the response body', async () => {
+    api.mockRejectedValueOnce(Object.assign(new Error(exampleToken), {
+      body: JSON.stringify({ detail: 'unsafe_storage', message: exampleToken })
+    }))
+    render(<WechatNative setup />)
+    expect((await screen.findByRole('alert')).textContent).toBe('无法安全保存或读取配对凭据。请检查 Hermes 数据目录的属主和权限。')
+    expect(screen.queryByText(/请确认 Hermes 已安装/)).toBeNull()
+    expect(api.mock.calls.map(([, req]) => req.method)).toEqual(['GET'])
+  })
+
+  it.each([
+    ['unsafe_storage', '无法安全保存或读取配对凭据。请检查 Hermes 数据目录的属主和权限。'],
+    ['busy', '已有配对操作正在处理。请稍等片刻，再刷新配对状态。'],
+    ['dependency_missing', '当前 Hermes 镜像缺少配对组件。请升级 Docker-Hermes。'],
+    ['invalid_response', '无法验证手机返回的配对信息。请先刷新并核对两端的绑定状态。'],
+    ['pairing_unavailable', 'Hermes 暂时无法完成配对。请先刷新配对状态。若仍异常，请检查 Hermes 服务。'],
+    ['invalid_request', 'Hermes 无法处理这次配对请求。请刷新页面并核对 WebUI 和服务的版本。']
+  ])('shows only the local message for %s and refreshes without repeating the POST', async (detail, message) => {
+    const privateDetail = 'fixture-private-server-value'
+    api.mockResolvedValueOnce(needsPairing).mockRejectedValueOnce(Object.assign(new Error(exampleToken), {
+      body: JSON.stringify({ detail, message: privateDetail, token: exampleToken })
+    }))
+    const { container } = render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect(container.textContent).not.toContain(privateDetail)
+    expect(container.textContent).not.toContain(exampleToken)
+    await waitFor(() => expect(api.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST', 'GET']))
+    expect(token.value).toBe('')
+  })
+
+  it('does not display a secret echoed in an error or resubmit after a lost response', async () => {
+    api.mockResolvedValueOnce(needsPairing).mockRejectedValueOnce(Object.assign(new Error(exampleToken), { body: JSON.stringify({ detail: exampleToken }) }))
+    const { container } = render(<WechatNative />)
+    const token = await enterForm()
+    fireEvent.submit(token.form!)
+    await screen.findByRole('alert')
+    expect(screen.getByRole('alert').textContent).toBe('暂时无法确认结果。请核对手机状态和局域网连接。')
+    expect(container.textContent).not.toContain(exampleToken)
+    await waitFor(() => expect(api.mock.calls).toHaveLength(3))
+    expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(1)
+    expect(token.value).toBe('')
+  })
+})

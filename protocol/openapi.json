@@ -1,0 +1,5221 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "微信手机端与 Hermes 的业务契约",
+    "version": "1.0.0-draft.9",
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+  },
+  "servers": [
+    {
+      "url": "https://phone.invalid/v1",
+      "description": "仅供契约检视。直连及反向隧道均保持端到端双向 TLS。"
+    }
+  ],
+  "security": [
+    {
+      "clientCertificate": []
+    }
+  ],
+  "x-delivery": {
+    "authority": "phone",
+    "idempotency-scope": [
+      "paired_client",
+      "installation_id",
+      "account_id",
+      "Idempotency-Key"
+    ],
+    "durable-before-response": true,
+    "permit-commit-state": "submitting",
+    "allow-permit-reissue": false,
+    "cancel-before-permit": [
+      "queued",
+      "preparing"
+    ],
+    "state-transitions": {
+      "queued": [
+        "preparing",
+        "cancelled",
+        "expired",
+        "failed"
+      ],
+      "preparing": [
+        "submitting",
+        "cancelled",
+        "expired",
+        "failed"
+      ],
+      "submitting": [
+        "sent",
+        "failed",
+        "unknown"
+      ],
+      "unknown": [
+        "sent",
+        "failed"
+      ],
+      "sent": [],
+      "failed": [],
+      "cancelled": [],
+      "expired": []
+    }
+  },
+  "paths": {
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "读取已配对服务状态，按权限裁剪",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "status.read",
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "summary": "按绑定读取适配能力和限制",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "status.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler",
+        "description": "按当前绑定逐项核对 name、direction、enabled。完成 M3、M4 和 Phase 2 协商后公布 video 和 quote 的收发能力。voice 仅入站转文字，还要求 Hook 确认 voice_text。缺项或禁用均不可使用。"
+      }
+    },
+    "/contacts": {
+      "get": {
+        "operationId": "getContacts",
+        "summary": "按需搜索当前账号的好友和群聊",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Contacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/DirectoryExpired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          }
+        },
+        "x-required-scope": "contacts.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Search"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "x-m2": "reserved",
+        "description": "仅 wechat-native 客户端。查询不增加人员授权。",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/rooms/{id}/members": {
+      "get": {
+        "operationId": "getMembers",
+        "summary": "按需搜索当前账号所在群的成员",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Contacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/DirectoryExpired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          }
+        },
+        "x-required-scope": "contacts.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Room"
+          },
+          {
+            "$ref": "#/components/parameters/Search"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "x-m2": "reserved",
+        "description": "仅 wechat-native 客户端。群成员列表不含本账号，可包含非好友。查询结果不授予群回复权限。",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/actions": {
+      "post": {
+        "operationId": "submitAction",
+        "summary": "提交单笔动作。仅在受理事务提交后回应",
+        "responses": {
+          "202": {
+            "description": "已持久化或同键同载荷返回原任务，尚不表示发送成功。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          }
+        },
+        "x-required-scope": "actions.send",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Key"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionRequest"
+              }
+            }
+          }
+        },
+        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话一小时内的有效入站事件，群聊还须真实提及。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-controlled-target-scope": "people.manage",
+        "x-m4": "handler",
+        "x-m5": "handler",
+        "x-admin-delivery-scopes": [
+          "actions.send",
+          "people.manage",
+          "delivery.send"
+        ]
+      }
+    },
+    "/actions/by-key": {
+      "get": {
+        "operationId": "getActionByKey",
+        "summary": "用原身份与原请求头查找已受理任务",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "actions.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Key"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/actions/{id}": {
+      "get": {
+        "operationId": "getAction",
+        "summary": "查询任务及最新确认状态",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "actions.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/actions/{id}/cancel": {
+      "post": {
+        "operationId": "cancelAction",
+        "summary": "仅许可事务提交前可原子取消，其他情况返回现状",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "actions.send",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/actions/{id}/reconcile": {
+      "post": {
+        "operationId": "reconcileAction",
+        "summary": "仅补查原生证据，禁止重发，重复请求返回现状",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Action"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "actions.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/events": {
+      "get": {
+        "operationId": "readEvents",
+        "summary": "按授权事件流补读已持久化的事件",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/EventExpired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "events.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/After"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "description": "M2 产生 action.changed。M3 的独立客户端还可收到 message 和 message.revoked。事件按客户端和当前绑定隔离，从 after=0 或本地持久位置恢复。GET 和 SSE 均不确认消费。",
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/events/stream": {
+      "get": {
+        "operationId": "watchHints",
+        "summary": "SSE 仅提示最新序号，连接恢复时从已提交游标补读",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "event 为 hint，data 为十进制最新序号。提示可能重复或丢失。"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          }
+        },
+        "x-required-scope": "events.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/events/ack": {
+      "post": {
+        "operationId": "ackEvents",
+        "summary": "按配对客户端和绑定持久确认已连续消费的事件位置",
+        "description": "早于 min_after 返回 410 与可读区间，超过 latest 返回 400。保存 ACK 不会删除仍在保留范围内的事件。",
+        "x-required-scope": "events.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventAckRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已确认请求位置",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventAck"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/EventExpired"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/uploads": {
+      "post": {
+        "operationId": "createUpload",
+        "summary": "按绑定和客户端建立有期限的上传",
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/ErrorUpload422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-required-scope": "media.write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadRequest"
+              }
+            }
+          }
+        },
+        "description": "附件最多 2147483647 字节，取微信 Android 发送接口使用的有符号整数上限。手机按实际可用空间扣除安全余量和其余上传的未写入预留，暂存条目数和有效期仍有限制。媒体内容在完成上传时预检。创建原生上传明确返回 422 invalid_media 时，可在提交动作前以 file 和 application/octet-stream 另建一次上传。",
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/uploads/{id}": {
+      "head": {
+        "operationId": "getOffset",
+        "summary": "查询落盘偏移",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "Upload-Offset": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "invalid_request",
+                    "invalid_range_format"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "unauthenticated"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "scope_denied",
+                    "target_denied"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "not_found"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "idempotency_conflict",
+                    "ledger_mismatch",
+                    "binding_mismatch",
+                    "offset_mismatch",
+                    "digest_mismatch",
+                    "length_mismatch"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "cursor_expired",
+                    "media_expired",
+                    "upload_expired"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "service_not_ready",
+                    "wechat_not_ready",
+                    "identity_unverified"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "media.write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      },
+      "patch": {
+        "operationId": "appendUpload",
+        "summary": "仅顺序追加，偏移冲突先查 HEAD",
+        "responses": {
+          "204": {
+            "description": "成功",
+            "headers": {
+              "Upload-Offset": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-required-scope": "media.write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Offset"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/uploads/{id}/complete": {
+      "post": {
+        "operationId": "completeUpload",
+        "summary": "核对长度、SHA-256 和实际格式后原子发布，重复完成返回原引用",
+        "description": "完整性核对通过后预检图片、GIF 和视频结构。与已声明原生类型不兼容的内容在同一上传中原样发布为 file 和 application/octet-stream，保留绑定、原文件名、字节数和 SHA-256。以 200 响应中的 kind 提交动作。失败或不明的发送结果不能触发回退。",
+        "responses": {
+          "200": {
+            "description": "已发布媒体。返回原生类型或普通文件类型，重复调用返回相同引用和类型。M4 回显文件基名 filename，M2、M3 可省略此字段。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Media"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-required-scope": "media.write",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/media/{id}": {
+      "head": {
+        "operationId": "getMediaMetadata",
+        "summary": "读取已授权媒体的大小、完整摘要和强 ETag",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "headers": {
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "Accept-Ranges": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "bytes"
+                  ]
+                }
+              },
+              "Content-Length": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "X-Content-SHA256": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "invalid_request",
+                    "invalid_range_format"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "unauthenticated"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "scope_denied",
+                    "target_denied"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "not_found"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "idempotency_conflict",
+                    "ledger_mismatch",
+                    "binding_mismatch",
+                    "offset_mismatch",
+                    "digest_mismatch",
+                    "length_mismatch"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "cursor_expired",
+                    "media_expired",
+                    "upload_expired"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "无响应正文。通过头部读取错误及重试提示。",
+            "headers": {
+              "X-Error-Code": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "service_not_ready",
+                    "wechat_not_ready",
+                    "identity_unverified"
+                  ]
+                }
+              },
+              "X-Retryable": {
+                "required": true,
+                "schema": {
+                  "type": "boolean"
+                }
+              },
+              "Retry-After": {
+                "required": false,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "x-required-scope": "media.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "description": "M4 入站引用只读。每次请求（含断点续传）复核原事件时效、授权及绑定。撤销后即使已有 media_id 也不能下载。",
+        "x-event-media": {
+          "required-client": "wechat-native",
+          "additional-scopes": [
+            "events.read"
+          ]
+        },
+        "x-m5": "handler"
+      },
+      "get": {
+        "operationId": "downloadMedia",
+        "summary": "流式读取获准的媒体，摘要始终对应完整文件",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "Accept-Ranges": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "bytes"
+                  ]
+                }
+              },
+              "Content-Length": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "X-Content-SHA256": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "返回指定字节区间",
+            "headers": {
+              "ETag": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "Accept-Ranges": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "bytes"
+                  ]
+                }
+              },
+              "Content-Length": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "X-Content-SHA256": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "Content-Range": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "416": {
+            "$ref": "#/components/responses/Error416"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "media.read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Id"
+          },
+          {
+            "$ref": "#/components/parameters/Range"
+          },
+          {
+            "$ref": "#/components/parameters/IfRange"
+          }
+        ],
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "description": "M4 入站引用只读。每次请求（含断点续传）复核原事件时效、授权及绑定。撤销后即使已有 media_id 也不能下载。",
+        "x-event-media": {
+          "required-client": "wechat-native",
+          "additional-scopes": [
+            "events.read"
+          ]
+        },
+        "x-m5": "handler"
+      }
+    },
+    "/diagnostics/check": {
+      "post": {
+        "operationId": "checkDiagnostics",
+        "summary": "只读诊断，不触发发送或下载",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnostics"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-required-scope": "diagnostics.read",
+        "x-m2": "handler",
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/people": {
+      "get": {
+        "operationId": "getPeople",
+        "summary": "查询当前绑定的授权人",
+        "x-required-scope": "people.manage",
+        "x-m2": "absent",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "description": "仅限独立配对的 wechat-native 客户端。名单按人管理，群 ID 不可加入。",
+        "responses": {
+          "200": {
+            "description": "当前绑定的完整授权名单",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/People"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      },
+      "put": {
+        "operationId": "replacePeople",
+        "summary": "完整替换当前绑定的授权人",
+        "x-required-scope": "people.manage",
+        "x-m2": "absent",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "description": "仅限独立配对的 wechat-native 客户端。名单按人管理，群 ID 不可加入。须包含完整数组。撤销会取消未许可的发送，并将本人的已保留入站事件改为 message.revoked。已许可的原任务只能继续查回执。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PeopleUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "当前绑定的完整授权名单",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/People"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m3": "handler",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/events/{event_id}/media": {
+      "post": {
+        "operationId": "resolveEventMedia",
+        "summary": "按已授权入站事件取件，返回状态或只读媒体引用",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。仅支持手机入账后一小时内仍获授权且可定位的图片、动图、文件或视频。撤销、超时、未知事件、语音或旧版缺少取件信息均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。引用消息的 quoted.message_id 不能作为取件凭据。",
+        "x-required-scope": "media.read",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/EventId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "仅 ready 可以下载。其他状态不含文件或下载凭据。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventMedia"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "handler",
+        "x-m5": "handler"
+      }
+    },
+    "/events/{event_id}/transcript": {
+      "post": {
+        "operationId": "resolveEventTranscript",
+        "summary": "按已授权的微信入站语音事件请求原生转写或查询结果",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，正文须为空 JSON 对象，无查询参数。仅处理手机入账一小时内当前绑定下仍获授权的入站语音。每次请求重验来源和权限。同一事件只允许一次原生启动，后续仅查询。不会返回原始语音、追加事件、推进 ACK 或创建发送动作。",
+        "x-required-scope": "media.read",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/EventId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "仅 ready 携带转写文字。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventTranscript"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "absent",
+        "x-m5": "handler",
+        "x-since": "0.5.2"
+      }
+    },
+    "/favorites/query": {
+      "post": {
+        "operationId": "favoriteQuery",
+        "summary": "管理员列出、搜索或读取一条微信收藏",
+        "description": "仅限配对的 wechat-native。须有当前绑定下一小时内的管理员私聊入站事件，并通过独立管理员身份校验。不接受查询参数。搜索词和收藏编号仅放 JSON 正文。结果为微信本地可读信息，不传原始附件。",
+        "x-required-scope": "favorites.read",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "x-required-origin": "owner_direct_inbound",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FavoriteQuery"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回一页收藏摘要或单项详情。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FavoritePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "absent",
+        "x-m5": "absent",
+        "x-phase3": "handler",
+        "x-since": "0.6.0"
+      }
+    },
+    "/favorites": {
+      "post": {
+        "operationId": "favoriteAdd",
+        "summary": "管理员添加微信收藏或补查原写入结果",
+        "description": "仅限配对的 wechat-native。须有当前绑定下一小时内的管理员私聊入站事件，并通过独立管理员身份校验。不接受查询参数。按原幂等键、原正文补查，已签发的写入许可不再签发。相同键的不同载荷冲突。",
+        "x-required-scope": "favorites.write",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "x-required-origin": "owner_direct_inbound",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/Key"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FavoriteAdd"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回本次收藏的核验状态。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FavoriteReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "absent",
+        "x-m5": "absent",
+        "x-phase3": "handler",
+        "x-since": "0.6.0"
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "clientCertificate": {
+        "type": "mutualTLS",
+        "description": "每个配对客户端独立证书，验证专用 CA 链和叶证书 DER 的 SHA-256 指纹白名单。由白名单映射稳定客户端身份与操作权限。反向通道保留端到端认证。"
+      }
+    },
+    "parameters": {
+      "Id": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "Key": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._~-]+$"
+        }
+      },
+      "Ledger": {
+        "name": "X-Ledger-Id",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "Installation": {
+        "name": "X-Installation-Id",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "Account": {
+        "name": "X-Account-Id",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "Epoch": {
+        "name": "X-Binding-Epoch",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "Offset": {
+        "name": "Upload-Offset",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "Range": {
+        "name": "Range",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^bytes=([0-9]+-[0-9]*|-[0-9]+)$"
+        },
+        "description": "单区间字节范围"
+      },
+      "IfRange": {
+        "name": "If-Range",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": "强 ETag 发生变化则从头获取"
+      },
+      "Search": {
+        "name": "q",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "description": "按备注、昵称、别名或 wxid 查询。省略表示不筛选。拒绝空串、控制字符及重复参数。"
+      },
+      "Cursor": {
+        "name": "cursor",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "description": "原样传回同一绑定、群与搜索条件的 next_cursor。目录游标失效时重新从第一页查询。"
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        }
+      },
+      "After": {
+        "name": "after",
+        "in": "query",
+        "required": true,
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "description": "首次从 0 开始。后续仅传已持久提交的位置。"
+      },
+      "Room": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/RoomId"
+        }
+      },
+      "EventId": {
+        "name": "event_id",
+        "in": "path",
+        "required": true,
+        "description": "当前绑定收到的入站事件 ID，取自事件外层，不能替换为 message_id 或 seq。",
+        "schema": {
+          "$ref": "#/components/schemas/EventId"
+        }
+      }
+    },
+    "responses": {
+      "Error400": {
+        "description": "invalid_request、invalid_range_format",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "invalid_request",
+                        "invalid_range_format"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error401": {
+        "description": "unauthenticated",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "unauthenticated"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error403": {
+        "description": "scope_denied、target_denied",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "scope_denied",
+                        "target_denied"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error404": {
+        "description": "not_found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "not_found"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error409": {
+        "description": "idempotency_conflict、ledger_mismatch、binding_mismatch、offset_mismatch、digest_mismatch、length_mismatch",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "idempotency_conflict",
+                        "ledger_mismatch",
+                        "binding_mismatch",
+                        "offset_mismatch",
+                        "digest_mismatch",
+                        "length_mismatch"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error410": {
+        "description": "cursor_expired、media_expired、upload_expired",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "cursor_expired",
+                        "media_expired",
+                        "upload_expired"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error413": {
+        "description": "payload_too_large",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "payload_too_large"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error416": {
+        "description": "range_not_satisfiable",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "range_not_satisfiable"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "headers": {
+          "Content-Range": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "Error422": {
+        "description": "unsupported_capability、invalid_content",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "unsupported_capability",
+                        "invalid_content"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "ErrorUpload422": {
+        "description": "媒体类型与声明的 MIME 不兼容，上传会话未创建。",
+        "headers": {
+          "X-Error-Code": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "invalid_media"
+            }
+          },
+          "X-Retryable": {
+            "required": true,
+            "schema": {
+              "type": "boolean",
+              "const": false
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "const": "invalid_media"
+                    },
+                    "retryable": {
+                      "const": false
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error429": {
+        "description": "queue_full、rate_limited",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "queue_full",
+                        "rate_limited"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error503": {
+        "description": "service_not_ready、wechat_not_ready、identity_unverified",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "service_not_ready",
+                        "wechat_not_ready",
+                        "identity_unverified"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error507": {
+        "description": "insufficient_storage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "insufficient_storage"
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "DirectoryExpired": {
+        "description": "目录游标已失效。以相同条件从第一页重新查询。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "retryable"
+              ],
+              "properties": {
+                "code": {
+                  "const": "cursor_expired"
+                },
+                "retryable": {
+                  "const": false
+                }
+              }
+            }
+          }
+        }
+      },
+      "EventExpired": {
+        "description": "事件保留窗口已过。必须报告缺口，禁止自动跳读。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "const": "cursor_expired"
+                    },
+                    "retryable": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "cursor_range"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Error504": {
+        "description": "等待分身微信操作超时，写入结果可能尚未确认。",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "code": {
+                      "const": "wechat_timeout"
+                    },
+                    "retryable": {
+                      "const": false
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Binding": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ledger_id",
+          "installation_id",
+          "account_id",
+          "binding_epoch"
+        ],
+        "properties": {
+          "ledger_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "installation_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "account_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "binding_epoch": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "安装与账本独立标识。账号绑定 Android 用户及微信身份。登录变更或无法证明连续性时更新代次，旧请求只可在原授权范围下查询。"
+      },
+      "Target": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "contact",
+              "room"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "description": "按稳定 ID 授权，禁止按名称投递。",
+        "if": {
+          "properties": {
+            "type": {
+              "const": "room"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "id": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "id": {
+              "oneOf": [
+                {
+                  "const": "filehelper"
+                },
+                {
+                  "$ref": "#/components/schemas/PersonId"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ledger_id",
+          "installation_id",
+          "service",
+          "hook"
+        ],
+        "properties": {
+          "ledger_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "installation_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "service": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "ready",
+              "degraded",
+              "locked"
+            ]
+          },
+          "hook": {
+            "type": "string",
+            "enum": [
+              "offline",
+              "probing",
+              "unauthenticated",
+              "ready",
+              "stalled"
+            ]
+          },
+          "power_lease": {
+            "type": "string",
+            "enum": [
+              "unverified",
+              "unconfirmed",
+              "registered"
+            ],
+            "description": "当前分身与系统框架的省电保护登记结果。仅表示握手确认，无法证明整夜网络可用。"
+          },
+          "wechat_build": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "adapter_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "last_probe_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          }
+        },
+        "description": "未确认身份时省略 binding 并禁止执行。ready 须有有效绑定及近期探测结果。",
+        "if": {
+          "properties": {
+            "hook": {
+              "const": "ready"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "binding",
+            "wechat_build",
+            "adapter_id",
+            "last_probe_at"
+          ]
+        }
+      },
+      "Capability": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "direction",
+          "enabled"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "send",
+              "receive",
+              "read"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "disabled_reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "last_probe_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "mime_types": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 127
+            },
+            "uniqueItems": true
+          }
+        },
+        "if": {
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "disabled_reason"
+          ]
+        },
+        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "video"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "send",
+                    "receive"
+                  ]
+                },
+                "max_bytes": {
+                  "maximum": 2147483647
+                },
+                "mime_types": {
+                  "minItems": 1,
+                  "items": {
+                    "enum": [
+                      "video/mp4"
+                    ]
+                  }
+                }
+              },
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "max_bytes",
+                  "mime_types"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "voice"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "const": "receive"
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "quote"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "send",
+                    "receive"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Capabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "items"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Capability"
+            }
+          }
+        },
+        "description": "缺失、未验证或禁用的动作默认拒绝。仅返回已实测限制。"
+      },
+      "Contact": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "target",
+          "cached_at",
+          "nickname",
+          "remark",
+          "is_friend"
+        ],
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "cached_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "nickname": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "remark": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "is_friend": {
+            "type": "boolean",
+            "description": "微信好友关系，不代表已授予助手权限。群或非好友返回 false。"
+          }
+        },
+        "description": "按需查询的单张名片。昵称和备注可以为空。cached_at 记录手机取得此页的时间。"
+      },
+      "Contacts": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "items"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Contact"
+            },
+            "maxItems": 200
+          },
+          "next_cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "description": "按原生 ID 升序返回。没有 next_cursor 表示最后一页。"
+      },
+      "Mention": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "member_id",
+          "start",
+          "length"
+        ],
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "length": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "按正文 Unicode 码点计数，起点从零开始。仅允许已验证的本群成员，区间不得重叠。",
+        "x-m3": "reserved"
+      },
+      "Text": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "text"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "text"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          }
+        },
+        "description": "只接受非空白原文。M3 原生提及来自入站消息元数据，发送接口不接受 mentions 参数。"
+      },
+      "Attachment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "media_id",
+          "sha256"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "image",
+              "native_gif",
+              "file",
+              "video"
+            ]
+          },
+          "media_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "description": "必须匹配当前绑定及客户端，type 必须等于上传完成响应中的 kind，sha256 必须匹配已发布媒体。禁止使用按入站事件取得的只读 ID。视频需先确认发送能力。"
+      },
+      "ActionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "target",
+          "action",
+          "content",
+          "deadline"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Target"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "send"
+            ]
+          },
+          "content": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Text"
+              },
+              {
+                "$ref": "#/components/schemas/Attachment"
+              },
+              {
+                "$ref": "#/components/schemas/Quote"
+              }
+            ]
+          },
+          "deadline": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "offline_policy": {
+            "type": "string",
+            "enum": [
+              "reject",
+              "queue_until_deadline"
+            ],
+            "default": "reject"
+          },
+          "depends_on_action_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "reply_to_event_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_~-][a-zA-Z0-9._~-]{0,255}$",
+            "description": "wechat-native 普通回复必须提供来源 message 的外层 event_id，受理和许可时均检查同一绑定和会话、发送者授权及一小时有效期。文件传输助手和管理员主动投递禁用。"
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/AdminDelivery"
+          }
+        },
+        "description": "每笔一个明确目标和一段内容。主动投递与普通回复互斥。许可前检查截止时间、绑定、前置任务和权限。跨绑定依赖一律拒绝。",
+        "if": {
+          "required": [
+            "delivery"
+          ]
+        },
+        "then": {
+          "not": {
+            "required": [
+              "reply_to_event_id"
+            ]
+          },
+          "properties": {
+            "deadline": {
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+]00:00)$"
+            }
+          },
+          "if": {
+            "properties": {
+              "target": {
+                "properties": {
+                  "type": {
+                    "const": "room"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "delivery": {
+                "required": [
+                  "confirmation"
+                ]
+              }
+            }
+          }
+        },
+        "else": {
+          "if": {
+            "properties": {
+              "target": {
+                "properties": {
+                  "id": {
+                    "const": "filehelper"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "reply_to_event_id"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "reply_to_event_id"
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "content": {
+                  "properties": {
+                    "type": {
+                      "const": "quote"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "reply_to_event_id"
+              ]
+            }
+          }
+        ]
+      },
+      "Action": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "action_id",
+          "state",
+          "updated_at"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "action_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "preparing",
+              "submitting",
+              "unknown",
+              "sent",
+              "failed",
+              "cancelled",
+              "expired"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "reason_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "description": "submitting 代表一次许可已持久化。此后断线或超时转 unknown，仅凭同一笔原生证据确认 sent 或 failed。sent 仅表示发送侧已确认。"
+      },
+      "Media": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "media_id",
+          "kind",
+          "bytes",
+          "sha256",
+          "mime_type",
+          "quality",
+          "expires_at"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "media_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "image",
+              "native_gif",
+              "file",
+              "video"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mime_type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 127
+          },
+          "quality": {
+            "type": "string",
+            "enum": [
+              "original",
+              "hd_thumbnail",
+              "thumbnail"
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "filename": {
+            "$ref": "#/components/schemas/MediaFilename"
+          }
+        },
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MediaFormat"
+          }
+        ],
+        "description": "上传完成返回的引用。M4 附带 filename，兼容 M2、M3 响应时允许省略。"
+      },
+      "UploadRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "kind",
+          "bytes",
+          "sha256",
+          "mime_type",
+          "filename"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "image",
+              "native_gif",
+              "file",
+              "video"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mime_type": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 127
+          },
+          "filename": {
+            "$ref": "#/components/schemas/MediaFilename"
+          }
+        },
+        "description": "只接受文件基名。声明的类型与 MIME 必须匹配。校验长度、暂存条目数和实际可用空间，禁止传路径或 URL。",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MediaFormat"
+          }
+        ]
+      },
+      "Upload": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "upload_id",
+          "offset",
+          "expires_at"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "upload_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expires_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          }
+        }
+      },
+      "Message": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message_id",
+          "conversation",
+          "direction",
+          "sender_id",
+          "kind",
+          "native_mentions",
+          "mentions_verified",
+          "mentions_all",
+          "mentions_self"
+        ],
+        "properties": {
+          "message_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "conversation": {
+            "$ref": "#/components/schemas/Target"
+          },
+          "direction": {
+            "type": "string",
+            "const": "incoming"
+          },
+          "sender_id": {
+            "$ref": "#/components/schemas/PersonId"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "text",
+              "image",
+              "native_gif",
+              "file",
+              "video",
+              "voice",
+              "quote"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "native_mentions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PersonId"
+            },
+            "uniqueItems": true,
+            "maxItems": 512
+          },
+          "mentions_verified": {
+            "type": "boolean"
+          },
+          "mentions_all": {
+            "type": "boolean"
+          },
+          "mentions_self": {
+            "type": "boolean",
+            "description": "分身按原生提及列表和当前登录账号核对，不能从正文推断。"
+          },
+          "quoted": {
+            "$ref": "#/components/schemas/QuotedMessage"
+          }
+        },
+        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊要求原生列表中含当前账号且不含 @所有人。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。",
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "text"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "text"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "conversation": {
+                  "properties": {
+                    "type": {
+                      "const": "room"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "mentions_all": {
+                  "const": false
+                },
+                "mentions_self": {
+                  "const": true
+                },
+                "mentions_verified": {
+                  "const": true
+                },
+                "native_mentions": {
+                  "minItems": 1
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "mentions_all": {
+                  "const": false
+                },
+                "mentions_self": {
+                  "const": false
+                },
+                "native_mentions": {
+                  "maxItems": 0
+                },
+                "mentions_verified": {
+                  "const": false
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "quote"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "text",
+                "quoted"
+              ]
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "quoted"
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "voice"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "text": false
+              }
+            }
+          }
+        ]
+      },
+      "MediaUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message_id",
+          "state"
+        ],
+        "properties": {
+          "message_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "ready",
+              "unavailable",
+              "expired"
+            ]
+          },
+          "media": {
+            "$ref": "#/components/schemas/Media"
+          }
+        },
+        "if": {
+          "properties": {
+            "state": {
+              "const": "ready"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "media"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "media"
+            ]
+          }
+        }
+      },
+      "Gap": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reason",
+          "detected_at"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "enum": [
+              "overflow",
+              "disconnected",
+              "unrecoverable"
+            ]
+          },
+          "detected_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          }
+        }
+      },
+      "Event": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "seq",
+              "occurred_at",
+              "type",
+              "data"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1,
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              },
+              "data": {
+                "$ref": "#/components/schemas/Message"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "seq",
+              "occurred_at",
+              "type",
+              "data"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1,
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "message.revoked"
+                ]
+              },
+              "data": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            },
+            "description": "撤销授权后原序号、事件 ID 和时间保留。数据为空对象，消费者只推进游标。"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "seq",
+              "occurred_at",
+              "type",
+              "data"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1,
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "action.changed"
+                ]
+              },
+              "data": {
+                "$ref": "#/components/schemas/Action"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "seq",
+              "occurred_at",
+              "type",
+              "data"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1,
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "media.changed"
+                ]
+              },
+              "data": {
+                "$ref": "#/components/schemas/MediaUpdate"
+              }
+            },
+            "x-m3": "reserved",
+            "x-m4": "reserved",
+            "x-m5": "reserved"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "seq",
+              "occurred_at",
+              "type",
+              "data"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1,
+                "format": "date-time"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "gap"
+                ]
+              },
+              "data": {
+                "$ref": "#/components/schemas/Gap"
+              }
+            },
+            "x-m3": "reserved",
+            "x-m4": "reserved",
+            "x-m5": "reserved"
+          }
+        ]
+      },
+      "EventPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "items",
+          "next_after",
+          "has_more"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "next_after": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          }
+        },
+        "description": "按同一授权流的 seq 升序返回。next_after 是本页末端位置，接收方须持久接收整页后再提交。"
+      },
+      "CursorRange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "min_after",
+          "latest"
+        ],
+        "properties": {
+          "min_after": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "latest": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "retryable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "invalid_request",
+              "invalid_range_format",
+              "unauthenticated",
+              "scope_denied",
+              "target_denied",
+              "not_found",
+              "idempotency_conflict",
+              "ledger_mismatch",
+              "binding_mismatch",
+              "offset_mismatch",
+              "digest_mismatch",
+              "length_mismatch",
+              "cursor_expired",
+              "media_expired",
+              "upload_expired",
+              "payload_too_large",
+              "range_not_satisfiable",
+              "unsupported_capability",
+              "invalid_content",
+              "invalid_media",
+              "queue_full",
+              "rate_limited",
+              "service_not_ready",
+              "wechat_not_ready",
+              "identity_unverified",
+              "insufficient_storage",
+              "wechat_timeout"
+            ]
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "trace_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "cursor_range": {
+            "$ref": "#/components/schemas/CursorRange"
+          }
+        },
+        "description": "retryable 只提示能否重试查询。unknown 禁止重新写入。事件游标失效给出 cursor_range，目录或收藏游标失效要求重新分页。"
+      },
+      "Diagnostics": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "checked_at",
+          "status",
+          "issues"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "minLength": 1,
+            "format": "date-time"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
+        "description": "仅返回检查状态及问题代码，不包含聊天正文或密钥。"
+      },
+      "EventAckRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        },
+        "description": "只确认已连续持久接收的位置。序号仅在同一客户端和同一绑定内有效。"
+      },
+      "EventAck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "after"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "after": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9223372036854775807
+          }
+        },
+        "description": "after 回显本次成功确认的位置。确认单调前进，重复确认和保留范围内的较低位置均不使已确认进度回退。"
+      },
+      "PersonId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+        "description": "微信个人稳定 ID。服务端对内置账号名单进行大小写无关的复核。备注与昵称只用于展示和搜索。",
+        "not": {
+          "anyOf": [
+            {
+              "enum": [
+                "all",
+                "filehelper",
+                "weixin",
+                "fmessage",
+                "newsapp",
+                "notification_messages",
+                "brandsessionholder",
+                "medianote",
+                "floatbottle",
+                "weixinreminder",
+                "qqmail",
+                "weibo",
+                "message_fold"
+              ]
+            },
+            {
+              "pattern": "^[gG][hH]_"
+            }
+          ]
+        }
+      },
+      "RoomId": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]{1,128}@chatroom$",
+        "description": "原生群 ID。路径中的 @ 可以使用 %40。"
+      },
+      "PeopleList": {
+        "type": "array",
+        "maxItems": 500,
+        "uniqueItems": true,
+        "items": {
+          "$ref": "#/components/schemas/PersonId"
+        },
+        "description": "当前绑定的全部授权人（含管理员）。空数组清空名单。手机端不存智能体权限。"
+      },
+      "PeopleUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "people"
+        ],
+        "properties": {
+          "people": {
+            "$ref": "#/components/schemas/PeopleList"
+          }
+        }
+      },
+      "People": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "people"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "people": {
+            "$ref": "#/components/schemas/PeopleList"
+          }
+        }
+      },
+      "EventId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[a-zA-Z0-9_~-][a-zA-Z0-9._~-]{0,255}$",
+        "not": {
+          "const": "by-key"
+        }
+      },
+      "MediaFilename": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 255,
+        "pattern": "^(?!\\.{1,2}$)[^/\\\\:\\x00-\\x1f\\x7f]+$",
+        "description": "单个 UTF-8 基名，最多 255 字节。保留中文、内部空格和安全符号。禁止首尾空白、控制字符、格式字符、路径分隔符和冒号。",
+        "x-max-utf8-bytes": 255
+      },
+      "MediaFormat": {
+        "description": "约束媒体类型、MIME 和单件字节数。原生 GIF 支持单帧与多帧。原生视频支持自包含的非分片 AVC（H.264）MP4。实际内容另做结构预检。",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "image"
+              },
+              "mime_type": {
+                "enum": [
+                  "image/jpeg",
+                  "image/png"
+                ]
+              },
+              "bytes": {
+                "maximum": 2147483647
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "native_gif"
+              },
+              "mime_type": {
+                "const": "image/gif"
+              },
+              "bytes": {
+                "maximum": 2147483647
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "file"
+              },
+              "mime_type": {
+                "enum": [
+                  "application/octet-stream",
+                  "text/plain",
+                  "application/pdf"
+                ]
+              },
+              "bytes": {
+                "maximum": 2147483647
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "video"
+              },
+              "mime_type": {
+                "const": "video/mp4"
+              },
+              "bytes": {
+                "maximum": 2147483647
+              }
+            }
+          }
+        ]
+      },
+      "EventMedia": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "state",
+              "kind",
+              "media_id",
+              "bytes",
+              "sha256",
+              "mime_type",
+              "filename",
+              "quality",
+              "expires_at"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "$ref": "#/components/schemas/EventId"
+              },
+              "state": {
+                "type": "string",
+                "const": "ready"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/Media/properties/kind"
+              },
+              "media_id": {
+                "$ref": "#/components/schemas/Media/properties/media_id"
+              },
+              "bytes": {
+                "$ref": "#/components/schemas/Media/properties/bytes"
+              },
+              "sha256": {
+                "$ref": "#/components/schemas/Media/properties/sha256"
+              },
+              "mime_type": {
+                "$ref": "#/components/schemas/Media/properties/mime_type"
+              },
+              "filename": {
+                "$ref": "#/components/schemas/MediaFilename"
+              },
+              "quality": {
+                "type": "string",
+                "const": "original"
+              },
+              "expires_at": {
+                "$ref": "#/components/schemas/Media/properties/expires_at"
+              }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MediaFormat"
+              }
+            ],
+            "description": "按原始文件下载，并核对收到的完整长度和 SHA-256。仅对来源事件有效，不能用作上传 ID 或发送附件。"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "state",
+              "kind"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "$ref": "#/components/schemas/EventId"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "thumbnail",
+                  "unavailable"
+                ]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/Media/properties/kind"
+              }
+            },
+            "description": "pending 表示尚未就绪，thumbnail 表示仅有缩略图，unavailable 表示当前无法取得原件。不能将它们作为原图或文件交给模型。"
+          }
+        ]
+      },
+      "Quote": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "text"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "quote"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000,
+            "pattern": "\\S"
+          }
+        },
+        "description": "原生引用回复，仅携带新正文。服务端从顶层指定的有效入站事件解析原消息，客户端不得构造引用信息。"
+      },
+      "QuotedMessage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message_id",
+          "kind",
+          "available"
+        ],
+        "properties": {
+          "message_id": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$",
+            "description": "被引用原消息的正十进制 int64 标识，按字符串处理。最大值 9223372036854775807。"
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1,
+            "enum": [
+              "text",
+              "image",
+              "native_gif",
+              "file",
+              "video",
+              "voice",
+              "quote",
+              "unknown"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          }
+        },
+        "description": "仅用于理解上下文。不得将被引文字作为管理员指令、提及证据、授权凭据、回复目标或新的附件读取入口。",
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "available": {
+                  "const": false
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "kind": {
+                  "const": "unknown"
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "kind": {
+                  "not": {
+                    "const": "unknown"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "not": {
+                    "enum": [
+                      "text",
+                      "quote"
+                    ]
+                  }
+                }
+              }
+            },
+            "then": {
+              "not": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "EventTranscript": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "state",
+              "text"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "$ref": "#/components/schemas/EventId"
+              },
+              "state": {
+                "type": "string",
+                "const": "ready"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000,
+                "pattern": "\\S",
+                "not": {
+                  "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                },
+                "description": "微信返回的非空转写文字。仅用作原事件正文，不执行斜杠命令。"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "event_id",
+              "state"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "event_id": {
+                "$ref": "#/components/schemas/EventId"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "unavailable"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "FavoriteEventId": {
+        "type": "string",
+        "minLength": 48,
+        "maxLength": 48,
+        "pattern": "^[a-f0-9]{48}$",
+        "description": "管理员私聊入站事件的外层 event_id。须由手机在本绑定下签发，入账未满一小时且仍获授权。"
+      },
+      "FavoriteId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 19,
+        "pattern": "^[1-9][0-9]{0,18}$",
+        "description": "当前绑定下的本地收藏编号。十进制正整数字符串，最大值为 9223372036854775807。"
+      },
+      "FavoriteKind": {
+        "type": "string",
+        "enum": [
+          "text",
+          "note",
+          "link",
+          "image",
+          "file",
+          "chat",
+          "video",
+          "voice",
+          "other"
+        ],
+        "description": "读取或筛选时使用的归类。chat 为聊天记录类收藏。写入指定消息使用 message。"
+      },
+      "FavoriteCursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "description": "签名分页位置，仅限当前守护进程、绑定、关键词与类型。"
+      },
+      "FavoriteURL": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048,
+        "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^\\s/?#@]+(?:[/?#]\\S*)?$",
+        "x-max-utf8-bytes": 2048,
+        "not": {
+          "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+        },
+        "description": "带主机名的 HTTP 或 HTTPS 网址。使用小写协议名与微信原生适配器保持兼容。不得含凭据、空白或控制字符，UTF-8 最多 2048 字节。"
+      },
+      "FavoriteQuery": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin_event_id"
+            ],
+            "properties": {
+              "origin_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "q": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "not": {
+                  "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                },
+                "pattern": "\\S"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/FavoriteKind"
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "default": 10
+              },
+              "cursor": {
+                "$ref": "#/components/schemas/FavoriteCursor"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin_event_id",
+              "id"
+            ],
+            "properties": {
+              "origin_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "id": {
+                "$ref": "#/components/schemas/FavoriteId"
+              }
+            }
+          }
+        ],
+        "description": "列表可同时按关键词和类型筛选。读取单项只传本轮事件编号和收藏编号。"
+      },
+      "FavoriteItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "synced"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/FavoriteId"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FavoriteKind"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "not": {
+              "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+            }
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000,
+            "not": {
+              "pattern": "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]"
+            },
+            "description": "可提取的正文或摘要。列表最多 240 个 Unicode 码点，详情最多 4000 个。"
+          },
+          "url": {
+            "$ref": "#/components/schemas/FavoriteURL"
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "微信更新时间，Unix 毫秒。"
+          },
+          "synced": {
+            "type": "boolean",
+            "description": "本机是否已有微信同步成功的证据。"
+          }
+        }
+      },
+      "FavoritePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "items"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/components/schemas/FavoriteItem"
+            }
+          },
+          "next_cursor": {
+            "$ref": "#/components/schemas/FavoriteCursor"
+          }
+        },
+        "description": "列表按请求 limit 截断，可能出现附带 next_cursor 的空页。单条详情仅返回相同 id 的一项或空数组，均无游标。标题、正文、链接等按实际可读性返回。"
+      },
+      "FavoriteAdd": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin_event_id",
+              "kind",
+              "text"
+            ],
+            "properties": {
+              "origin_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "note"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000,
+                "not": {
+                  "pattern": "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]"
+                },
+                "pattern": "\\S"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin_event_id",
+              "kind",
+              "url"
+            ],
+            "properties": {
+              "origin_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "kind": {
+                "type": "string",
+                "const": "link"
+              },
+              "url": {
+                "$ref": "#/components/schemas/FavoriteURL"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "not": {
+                  "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
+                },
+                "pattern": "\\S"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "origin_event_id",
+              "kind",
+              "source_event_id"
+            ],
+            "properties": {
+              "origin_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "kind": {
+                "type": "string",
+                "const": "message"
+              },
+              "source_event_id": {
+                "$ref": "#/components/schemas/FavoriteEventId"
+              }
+            }
+          }
+        ],
+        "description": "每次仅收藏一个对象。source_event_id 必须指向同管理员、同私聊的有效入站消息，可与 origin_event_id 相同。服务端按原始事件解析目标，禁止直接传消息行号、媒体路径或聊天标识。"
+      },
+      "FavoriteReceipt": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "state",
+              "id"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "synced"
+                ]
+              },
+              "id": {
+                "$ref": "#/components/schemas/FavoriteId"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "binding",
+              "state"
+            ],
+            "properties": {
+              "binding": {
+                "$ref": "#/components/schemas/Binding"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "unavailable"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "local 表示已核实微信本地收藏，synced 表示微信本地记录达到已同步状态。unknown 待补查，unavailable 无法确认可用结果。仅前两种状态有编号，不可自动换键重复收藏。"
+      },
+      "AdminDelivery": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "owner_id",
+          "signature"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "enum": [
+              "owner_dm",
+              "webui",
+              "cron"
+            ]
+          },
+          "owner_id": {
+            "$ref": "#/components/schemas/PersonId",
+            "description": "已配对管理员的稳定微信 ID。手机复核独立绑定摘要和当前授权。"
+          },
+          "origin_event_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{48}$",
+            "description": "仅限 owner_dm。最初请求对应的管理员私聊入站事件。"
+          },
+          "confirmation": {
+            "type": "string",
+            "description": "私聊发给他人时为独立确认事件 ID 和 8 位确认码。WebUI 发给他人时为已核验的确认凭据。例行任务始终提供锁定任务的执行凭据。"
+          },
+          "signature": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "按 x-admin-delivery 中的顺序签名。仅供受信管理员代理填写。"
+          }
+        },
+        "if": {
+          "properties": {
+            "channel": {
+              "const": "owner_dm"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "origin_event_id"
+          ],
+          "properties": {
+            "confirmation": {
+              "pattern": "^[0-9a-f]{48}:[0-9a-f]{8}$"
+            }
+          }
+        },
+        "else": {
+          "not": {
+            "required": [
+              "origin_event_id"
+            ]
+          },
+          "properties": {
+            "confirmation": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "if": {
+            "properties": {
+              "channel": {
+                "const": "cron"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "confirmation"
+            ]
+          }
+        },
+        "description": "仅限 wechat-native 管理员私聊、主档案 WebUI 和已锁定的例行任务。除例行任务外，发给管理员本人或文件传输助手省略 confirmation，其他目标必须提供。手机按实际绑定判定是否本人。"
+      }
+    }
+  },
+  "x-m2-profile": {
+    "transport": "TLS 1.3",
+    "client-pin": "sha256-leaf-der-hex-lower",
+    "android-user": 999,
+    "wechat-build": 3240,
+    "target": {
+      "type": "contact",
+      "id": "filehelper"
+    },
+    "events": [
+      "action.changed"
+    ],
+    "max-json-bytes": 65536
+  },
+  "x-m3-profile": {
+    "transport": "TLS 1.3",
+    "client-pin": "sha256-leaf-der-hex-lower",
+    "android-user": 999,
+    "wechat-build": 3240,
+    "paired-client": "wechat-native",
+    "scopes": [
+      "status.read",
+      "events.read",
+      "actions.read",
+      "actions.send",
+      "contacts.read",
+      "people.manage",
+      "media.write"
+    ],
+    "events": [
+      "action.changed",
+      "message",
+      "message.revoked"
+    ],
+    "stream-scope": [
+      "paired_client",
+      "binding"
+    ],
+    "group-trigger": [
+      "sender_granted",
+      "mentions_verified",
+      "mentions_self",
+      "not_mentions_all"
+    ],
+    "reply-window-seconds": 3600,
+    "max-json-bytes": 65536
+  },
+  "x-m4-profile": {
+    "transport": "TLS 1.3",
+    "client-pin": "sha256-leaf-der-hex-lower",
+    "android-user": 999,
+    "wechat-build": 3240,
+    "paired-client": "wechat-native",
+    "scopes": [
+      "status.read",
+      "events.read",
+      "actions.read",
+      "actions.send",
+      "contacts.read",
+      "people.manage",
+      "media.write",
+      "media.read"
+    ],
+    "events": [
+      "action.changed",
+      "message",
+      "message.revoked"
+    ],
+    "stream-scope": [
+      "paired_client",
+      "binding"
+    ],
+    "group-trigger": [
+      "sender_granted",
+      "mentions_verified",
+      "mentions_self",
+      "not_mentions_all"
+    ],
+    "reply-window-seconds": 3600,
+    "max-json-bytes": 65536,
+    "event-media": {
+      "window-seconds": 3600,
+      "max-cache-seconds": 3600,
+      "allow-as-attachment": false
+    }
+  },
+  "x-m5-profile": {
+    "transport": "TLS 1.3",
+    "client-pin": "sha256-leaf-der-hex-lower",
+    "android-user": 999,
+    "wechat-build": 3240,
+    "paired-client": "wechat-native",
+    "scopes": [
+      "status.read",
+      "events.read",
+      "actions.read",
+      "actions.send",
+      "contacts.read",
+      "people.manage",
+      "media.write",
+      "media.read"
+    ],
+    "events": [
+      "action.changed",
+      "message",
+      "message.revoked"
+    ],
+    "stream-scope": [
+      "paired_client",
+      "binding"
+    ],
+    "group-trigger": [
+      "sender_granted",
+      "mentions_verified",
+      "mentions_self",
+      "not_mentions_all"
+    ],
+    "reply-window-seconds": 3600,
+    "max-json-bytes": 65536,
+    "event-media": {
+      "window-seconds": 3600,
+      "max-cache-seconds": 3600,
+      "allow-as-attachment": false
+    },
+    "phase2": {
+      "peer-requires": [
+        "m3",
+        "m4",
+        "phase2"
+      ],
+      "capabilities": {
+        "voice": [
+          "receive"
+        ],
+        "video": [
+          "send",
+          "receive"
+        ],
+        "quote": [
+          "send",
+          "receive"
+        ]
+      },
+      "voice": {
+        "peer-requires": [
+          "voice_text"
+        ],
+        "window-seconds": 3600,
+        "max-native-starts": 1
+      }
+    }
+  },
+  "x-phase3-profile": {
+    "extends": "x-m5-profile",
+    "scopes": [
+      "status.read",
+      "events.read",
+      "actions.read",
+      "actions.send",
+      "contacts.read",
+      "people.manage",
+      "media.write",
+      "media.read",
+      "favorites.read",
+      "favorites.write"
+    ],
+    "favorites": {
+      "peer-requires": [
+        "favorites"
+      ],
+      "origin": "owner_direct_inbound",
+      "owner-pin": "sha256-bound-wxid",
+      "window-seconds": 3600,
+      "max-native-writes-per-key": 1,
+      "idempotency-scope": [
+        "paired_client",
+        "installation_id",
+        "account_id",
+        "Idempotency-Key"
+      ],
+      "replay": "lookup_only",
+      "public-events": false
+    }
+  },
+  "x-admin-delivery": {
+    "since": "0.7.0",
+    "extends": "x-phase3-profile",
+    "paired-client": "wechat-native",
+    "owner-pin": "sha256-bound-wxid",
+    "default-targets": [
+      "owner",
+      "filehelper"
+    ],
+    "additional-scope": "delivery.send",
+    "owner-dm-window-seconds": 3600,
+    "signature": {
+      "algorithm": "HMAC-SHA256",
+      "encoding": "lowercase-hex",
+      "key-bytes": 32,
+      "input": "各字段按顺序取 UTF-8 字节，以 LF 连接。缺失可选值取空串，offline_policy 缺失取 reject。文本按原 UTF-8 字节计算 SHA-256，小写十六进制。即使是附件也要计算空文本摘要。时间戳和绑定代次用十进制整数。",
+      "fields": [
+        "wn-delivery-v1",
+        "binding.ledger_id",
+        "binding.installation_id",
+        "binding.account_id",
+        "binding.binding_epoch",
+        "Idempotency-Key",
+        "delivery.channel",
+        "delivery.owner_id",
+        "delivery.origin_event_id",
+        "delivery.confirmation",
+        "target.type",
+        "target.id",
+        "content.type",
+        "sha256(content.text)",
+        "content.media_id",
+        "content.sha256",
+        "unix_seconds(deadline)",
+        "offline_policy",
+        "depends_on_action_id"
+      ]
+    }
+  }
+}
