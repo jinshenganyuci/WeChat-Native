@@ -50,7 +50,15 @@ case $mode in
         "${run[@]}" --user "$(id -u):$(id -g)" -v "$work:/output" "$image" -ec '
             python3 -B /extension/runtime/cron_patch.py /opt/hermes /output
             node --test /extension/ui/wechat-routes.test.mjs'
-        for path in cron/jobs.py cron/job_definition.py cron/scheduler_delivery.py hermes_cli/web_server_cron.py; do
+        runtime_paths=(
+            cron/jobs.py
+            cron/job_definition.py
+            cron/scheduler_delivery.py
+            hermes_cli/web_server_cron.py
+            gateway/session_recovery.py
+            tui_gateway/methods_projects.py
+        )
+        for path in "${runtime_paths[@]}"; do
             run+=(-v "$work/$path:/opt/hermes/$path:ro")
         done
         pythonpath=/extension/plugin:/opt/hermes

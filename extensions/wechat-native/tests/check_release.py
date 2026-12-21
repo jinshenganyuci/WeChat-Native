@@ -40,8 +40,13 @@ for target, row in mounts.items():
     assert path.is_relative_to(root / 'wechat-native-private')
     if target not in ('/opt/wn-device', '/opt/wn-state'):
         assert path.is_relative_to(bundle) and path.exists()
-assert {'/opt/wn-device', '/opt/wn-state', '/opt/data/plugins/wechat_native',
-        '/opt/hermes/apps/desktop/dist-webapp'} <= mounts.keys()
+assert set(mounts) == {
+    '/opt/wn-device', '/opt/wn-state', '/opt/data/plugins/wechat_native',
+    '/opt/hermes/apps/desktop/dist-webapp',
+    '/opt/hermes/cron/jobs.py', '/opt/hermes/cron/job_definition.py',
+    '/opt/hermes/cron/scheduler_delivery.py', '/opt/hermes/hermes_cli/web_server_cron.py',
+    '/opt/hermes/gateway/session_recovery.py', '/opt/hermes/tui_gateway/methods_projects.py',
+}
 for path in (extension / 'plugin/wechat_native').rglob('*'):
     if path.is_file() and '__pycache__' not in path.parts:
         assert path.read_bytes() == (bundle / 'plugin' / path.relative_to(extension / 'plugin/wechat_native')).read_bytes()

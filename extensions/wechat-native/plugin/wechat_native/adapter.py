@@ -13,7 +13,7 @@ from gateway.platforms.base import (BasePlatformAdapter, MessageEvent, SendResul
                                     _ExtractedResponse)
 from gateway.profile_routing import ProfileRoute
 
-from . import activation, favorites, proactive, routines, webctx
+from . import activation, favorites, proactive, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from .service import Service, AccessError
@@ -50,6 +50,7 @@ class NativeAdapter(BasePlatformAdapter):
     SUPPORTS_MESSAGE_EDITING = False
     SUPPORTS_NATIVE_STREAMING = False
     supports_async_delivery = False
+    file_new_session = staticmethod(projects.file_new_session)
 
     def __init__(self, config):
         super().__init__(config=config, platform=Platform("wechat_native"))

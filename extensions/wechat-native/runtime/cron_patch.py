@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a digest-pinned Hermes cron overlay without editing the input tree."""
+"""Stage digest-pinned Hermes runtime overlays without editing the input tree."""
 from __future__ import annotations
 
 import hashlib
@@ -207,6 +207,41 @@ def _insert(anchor: str, content: str) -> tuple[str, str]:
     return anchor, content + anchor
 
 
+_NEW_ROW = '''            self._persistence_for_key(session_key).sessions.create(
+                NewSession(**spec, origin=None if origin_json is None else json.loads(origin_json)))
+'''
+_FILE_NEW_ROW = '''            store = self._persistence_for_key(session_key)
+            # create() is an upsert. Only a genuinely new WeChat conversation
+            # gets a default project, never a restored or manually moved row.
+            file_session = None
+            if spec.get("source") == "wechat_native" and spec.get("chat_type") in ("dm", "group"):
+                try:
+                    # The owner adapter also serves routed friends. Only use the
+                    # loaded implementation, keeping the target store local.
+                    from gateway.platform_registry import registered_trait
+                    if store.sessions.get(spec["session_id"]) is None:
+                        factory = registered_trait("wechat_native", "adapter_factory")
+                        file_session = getattr(factory, "file_new_session", None)
+                except Exception as exc:
+                    logger.warning("WeChat project lookup failed (%s)", type(exc).__name__)
+            store.sessions.create(
+                NewSession(**spec, origin=None if origin_json is None else json.loads(origin_json)))
+            if file_session is not None:
+                try:
+                    file_session(store, spec["session_id"])
+                except Exception as exc:
+                    logger.warning("WeChat project assignment failed (%s)", type(exc).__name__)
+'''
+_PROJECT_ROW = _insert(
+    '        "source": s.source, "archived": bool(s.archived), "pinned": bool(s.pinned),',
+    '        **({"chat_type": "group"} if s.source == "wechat_native" and s.chat_type == "group" else {}),\n',
+)
+_PROJECT_EDITS = {
+    "gateway/session_recovery.py": (_NEW_ROW, _FILE_NEW_ROW),
+    "tui_gateway/methods_projects.py": _PROJECT_ROW,
+}
+
+
 _CREATE = "    with _jobs_lock():\n        save_jobs(load_jobs() + [job])"
 _JOBS_COMMON = (
     _insert("def create_job(\n", _BIND),
@@ -263,6 +298,13 @@ _FILES = {
             "399864fb26943d8527b3e0a9ea8413f3e44d70db430fdc962b1ad84a91aec61f",
             ((_WEB_LEGACY_CALL, _WEB_LEGACY),),
         ),
+        "gateway/session_recovery.py": (
+            "42e2356a46f330e58915402dd934ad889e52411809b91e6083884f8091f88a4f",
+            (_PROJECT_EDITS["gateway/session_recovery.py"],),
+        ),
+        "tui_gateway/methods_projects.py": (
+            "f8d8bcb72154320927b825a11231b1a1618e1c1bdf1f93c8f109c55977f0ec08", (_PROJECT_ROW,),
+        ),
     },
     "v1.0.8": {
         "cron/jobs.py": (
@@ -278,20 +320,38 @@ _FILES = {
         "hermes_cli/web_server_cron.py": (
             "53488fd7d6af66baa987f54e4d167ea8639f44447490618be61e369b4fe8608b", ((_WEB_CALL, _WEB),),
         ),
+        "gateway/session_recovery.py": (
+            "37d1dcdc2879d8c02035efd33df20a85fe5d514b4d36a5cea2ed8344071e13da",
+            (_PROJECT_EDITS["gateway/session_recovery.py"],),
+        ),
+        "tui_gateway/methods_projects.py": (
+            "6b4590cb9c09e478fb5faba77f193309a66e41862bf0f7e242cec833deace183", (_PROJECT_ROW,),
+        ),
     },
 }
+
+
+def _read_source(source: Path, name: str) -> bytes:
+    path = source / name
+    if source == Path("/opt/wn-upstream") and name in _PROJECT_EDITS and not path.exists():
+        # Older built-in images back up only the four cron files. Undo our
+        # exact project edit, if present, before checking the pristine digest.
+        data = (Path("/opt/hermes") / name).read_bytes()
+        before, after = _PROJECT_EDITS[name]
+        return data.replace(after.encode(), before.encode(), 1)
+    return path.read_bytes()
 
 
 def stage(source: Path, output: Path) -> None:
     source, output = source.resolve(strict=True), output.resolve()
     if source == output or source in output.parents:
         raise ValueError("A separate output directory is required")
-    files = {name: (source / name).read_bytes() for name in next(iter(_FILES.values()))}
+    files = {name: _read_source(source, name) for name in next(iter(_FILES.values()))}
     hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     matrix = next((entries for entries in _FILES.values()
                    if all(hashes[name] == digest for name, (digest, _) in entries.items())), None)
     if matrix is None:
-        raise ValueError("Unsupported Hermes cron files. Refusing mixed versions or changed source.")
+        raise ValueError("Unsupported Hermes runtime files. Refusing mixed versions or changed source.")
     ready = {}
     for name, (_, changes) in matrix.items():
         target = output / name

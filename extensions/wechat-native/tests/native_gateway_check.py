@@ -638,6 +638,72 @@ def check_room_badges(service, friend_profile):
             assert lookup.call_count == 1
 
 
+@contextmanager
+def open_projects(home):
+    from hermes_cli import projects_db
+
+    shared_root = getattr(projects_db, 'shared_projects_root', None)
+    if shared_root is None:
+        path, scope = home / 'projects.db', {}
+    else:
+        root, profile = shared_root(home)
+        path, scope = root / 'projects.db', {'profile': profile}
+    with projects_db.connect_closing(path, **scope) as conn:
+        yield projects_db, conn, scope
+
+
+def wechat_project(home):
+    with open_projects(home) as (projects, conn, scope):
+        matching = [p for p in projects.list_projects(conn, **scope) if p.name == 'WeChat-Native']
+    assert len(matching) <= 1, matching
+    if matching:
+        project = matching[0]
+        assert not project.folders and not project.primary_path, project
+        return project.id
+    return None
+
+
+def session_marker_id(path, marker):
+    hit, = rows(path / 'state.db', "SELECT session_id FROM messages WHERE role='user' AND content=?", (marker,))
+    return hit[0]
+
+
+def check_project_sidebar(home, store, project_id, direct_id, room_id):
+    from persistence.conversation.sessions import SessionQuery, SessionWindow
+    from tui_gateway.methods_projects import _PROJECT_TREE_EXCLUDED_SOURCES, _project_tree_row
+    from tui_gateway.project_tree import build_tree
+
+    entries = store.sessions.list_sessions(
+        SessionQuery(min_message_count=1, include_children=False,
+                     exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES)),
+        SessionWindow(limit=100, offset=0), compact_rows=True, include_preview=False)
+    with open_projects(home) as (projects, conn, scope):
+        available = [p.to_dict() for p in projects.list_projects(conn, **scope)]
+    members = {}
+    build_tree(available, [_project_tree_row(entry) for entry in entries], [],
+               only_project_id=project_id, collect_sessions=members)
+    by_id = {row['id']: row for row in members[project_id]}
+    assert by_id[room_id]['chat_type'] == 'group'
+    assert by_id[direct_id].get('chat_type') != 'group'
+    assert 'chat_id' not in by_id[room_id]
+
+
+def edit_project_membership(authority, session_id, membership):
+    """Commit the same sidebar metadata operation a native project move uses."""
+    from gateway.session_persistence import owner_rule
+    from persistence.authority.runtime import parse_mutation
+
+    store = authority.persistence
+    row = store.sessions.get(session_id)
+    store.runtime.mutate(
+        authority.epoch, principal_id='fixture-sidebar', session_id=session_id,
+        request_id=secrets.token_hex(16), expected_revision=row.runtime_revision,
+        command=parse_mutation('sidebar', {'project_membership': membership}), owner=owner_rule(),
+    )
+    expected = '' if membership['state'] == 'detached' else membership.get('project_id')
+    assert store.sessions.get(session_id).project_id == expected, membership
+
+
 async def exercise(runner, phone, service, home, state, url, key, calls):
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
@@ -721,7 +787,19 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     await turn("alice", "WXCHECK_DENIED_1", ignored=True)
     await turn("alice", "jpeg", attachment=True, ignored=True)
     await turn("alice", "voice", attachment=True, ignored=True)
+    assert wechat_project(home) is None
+    with open_projects(home) as (projects, conn, scope):
+        manual_project = projects.create_project(conn, name='Fixture project', **scope)
+        projects.set_active(conn, manual_project, **scope)
     await chat("admin", "WXCHECK_ADMIN_1")
+    owner_store = runner.session_authorities.launch.persistence
+    owner_project = wechat_project(home)
+    owner_sid = session_marker_id(home, 'WXCHECK_ADMIN_1')
+    assert owner_project and owner_store.sessions.get(owner_sid).project_id == owner_project
+    with open_projects(home) as (projects, conn, scope):
+        assert projects.get_active_id(conn, **scope) == manual_project
+    edit_project_membership(runner.session_authorities.launch, owner_sid,
+                            {'state': 'assigned', 'project_id': manual_project})
     result = await turn("admin", "/授权 alice")
     bindings = service.access.state()["bindings"]
     assert len(bindings) == 1 and bindings[0]["wxid"] == "alice", result
@@ -734,13 +812,29 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     assert name in runner.served_profile_names()
     authority = runner.session_authorities.for_home(friend)
     assert authority is not None and authority is not runner.session_authorities.launch
+    friend_project = wechat_project(friend)
+    friend_sid = session_marker_id(friend, 'WXCHECK_ALICE_1')
+    assert friend_project and authority.persistence.sessions.get(friend_sid).project_id == friend_project
     await turn("alice", "WXCHECK_FORGED_1", room=True, ignored=True)
     await chat("alice", "WXCHECK_ROOM_1", room=True)
+    room_sid = session_marker_id(friend, 'WXCHECK_ROOM_1')
+    assert wechat_project(friend) == friend_project
+    assert authority.persistence.sessions.get(room_sid).project_id == friend_project
+    check_project_sidebar(friend, authority.persistence, friend_project, friend_sid, room_sid)
+    edit_project_membership(authority, room_sid, {'state': 'detached'})
+    await chat("alice", "WXCHECK_ROOM_2", ["WXCHECK_ROOM_1"], room=True)
+    assert authority.persistence.sessions.get(room_sid).project_id == ''
+    # Automatic membership is stored as NULL, just as it is for an old unfiled chat.
+    edit_project_membership(authority, friend_sid, {'state': 'auto'})
     # A friend's slash-shaped text must reach their model as ordinary input.
     before = len(calls)
     await turn("alice", "/new")
     assert len(calls) == before + 1 and calls[-1][1] == "alice" and "/new" in calls[-1][3]
     await chat("admin", "WXCHECK_ADMIN_2", ["WXCHECK_ADMIN_1"])
+    assert owner_store.sessions.get(owner_sid).project_id == manual_project
+    with open_projects(home) as (projects, conn, scope):
+        assert projects.delete_project(conn, owner_project, **scope)
+    assert wechat_project(home) is None
 
     before = len(calls)
     listing = await turn("admin", "/model")
@@ -750,12 +844,20 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     confirmation = await turn("admin", "/approve")
     assert confirmation and len(calls) == before, "A gateway command was forwarded to inference"
     await chat("admin", "WXCHECK_ADMIN_3")
+    recreated_project = wechat_project(home)
+    reset_sid = session_marker_id(home, 'WXCHECK_ADMIN_3')
+    assert recreated_project and recreated_project != owner_project
+    assert owner_store.sessions.get(reset_sid).project_id == recreated_project
+    assert owner_store.sessions.get(owner_sid).project_id == manual_project
+    with open_projects(home) as (projects, conn, scope):
+        assert projects.get_active_id(conn, **scope) == manual_project
     ordinary_tools = calls[-1][4]
     first = len(calls)
     reply = await turn("admin", ROUTINE_LIST)
     assert reply == MCP_RESULT, (reply, sorted(ordinary_tools))
     owner_tool_turn(calls, first, ROUTINE_LIST, ordinary_tools)
     await chat("alice", "WXCHECK_ALICE_2", ["WXCHECK_ALICE_1"])
+    assert authority.persistence.sessions.get(friend_sid).project_id is None
     from hermes_cli.config import atomic_config_write, read_user_config_raw
     cfg = read_user_config_raw(friend / "config.yaml")
     for enabled in (True, False):
@@ -789,7 +891,8 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
         assert prompt in stored, prompt
     assert not any(hint in str(row) for hint in OLD_HINTS for row in stored)
     assert set(owner_rows) == {"WXCHECK_ADMIN_1", "WXCHECK_ADMIN_2", "WXCHECK_ADMIN_3"}, owner_rows
-    assert set(friend_rows) == {"WXCHECK_ALICE_1", "WXCHECK_ALICE_2", "WXCHECK_ROOM_1"}, friend_rows
+    assert set(friend_rows) == {"WXCHECK_ALICE_1", "WXCHECK_ALICE_2", "WXCHECK_ROOM_1", "WXCHECK_ROOM_2"}, friend_rows
+    assert friend_rows["WXCHECK_ROOM_1"] == friend_rows["WXCHECK_ROOM_2"]
     assert owner_rows["WXCHECK_ADMIN_1"] == owner_rows["WXCHECK_ADMIN_2"] != owner_rows["WXCHECK_ADMIN_3"]
     assert friend_rows["WXCHECK_ALICE_1"] == friend_rows["WXCHECK_ALICE_2"] != friend_rows["WXCHECK_ROOM_1"]
     assert not (home / "state.db").samefile(friend / "state.db")
@@ -1012,7 +1115,7 @@ def main():
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
           "native WeChat transcripts with text replies, quote, H.264, private favorites, "
           "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
-          "confirmation isolation and profile boundaries")
+          "confirmation isolation, native project filing and profile boundaries")
 
 
 if __name__ == "__main__":

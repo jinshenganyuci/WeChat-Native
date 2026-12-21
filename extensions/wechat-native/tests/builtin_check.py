@@ -14,6 +14,8 @@ EXTENSION = Path(__file__).resolve().parents[1]
 CRON_FILES = {
     'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py', 'hermes_cli/web_server_cron.py',
 }
+PROJECT_FILES = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
+RUNTIME_FILES = CRON_FILES | PROJECT_FILES
 
 
 def installed_file(path):
@@ -49,18 +51,24 @@ def check_plugin():
     print(f'PASS built-in WeChat Native plugin ({len(expected)} files)')
 
 
-def check_cron():
+def check_runtime():
     upstream = Path('/opt/wn-upstream')
     for name in CRON_FILES:
         installed_file(upstream / name)
-    with tempfile.TemporaryDirectory(prefix='wn-builtin-cron-') as tmp:
+    # The image's pristine backup need only contain the cron files. The
+    # patcher also recognizes exact, digest-checked project files in place.
+    for name in PROJECT_FILES:
+        candidate = upstream / name
+        if candidate.exists() or candidate.is_symlink():
+            installed_file(candidate)
+    with tempfile.TemporaryDirectory(prefix='wn-builtin-runtime-') as tmp:
         expected = Path(tmp)
         subprocess.run([sys.executable, '-B', str(EXTENSION / 'runtime/cron_patch.py'),
                         str(upstream), str(expected)], check=True)
-        assert {str(path.relative_to(expected)) for path in expected.rglob('*.py')} == CRON_FILES
-        for name in sorted(CRON_FILES):
+        assert {str(path.relative_to(expected)) for path in expected.rglob('*.py')} == RUNTIME_FILES
+        for name in sorted(RUNTIME_FILES):
             assert installed_file(HERMES / name) == (expected / name).read_bytes(), name
-    print('PASS built-in WeChat Native cron files match the locked baseline patch')
+    print('PASS built-in WeChat Native runtime files match the locked baseline patch')
 
 
 class WebappIndex(HTMLParser):
@@ -99,5 +107,5 @@ if __name__ == '__main__':
     if not __debug__ or os.geteuid() == 0 or {name for _, name in socket.if_nameindex()} != {'lo'}:
         raise SystemExit('Run as Hermes in an isolated container')
     check_plugin()
-    check_cron()
+    check_runtime()
     check_webapp()
