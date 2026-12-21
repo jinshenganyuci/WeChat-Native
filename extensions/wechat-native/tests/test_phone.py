@@ -225,6 +225,74 @@ class PhoneTests(unittest.TestCase):
         self.assertEqual(err.exception.status, 503)
         self.request("GET", "status", bound=False)
 
+    def test_typing_negotiation_does_not_post(self):
+        ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
+        active = {"name": "typing", "direction": "send", "enabled": True}
+        self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [active]}),
+                                            Reply(ready), Reply({"binding": BINDING, "items": []})]
+        self.assertEqual(self.phone.require_capability("typing", "send", timeout=2), active)
+        with self.assertRaises(PhoneError) as err:
+            self.phone.require_capability("typing", "send", timeout=2)
+        self.assertEqual(err.exception.code, "unsupported_capability")
+        self.assertEqual([call.args for call in self.conn.request.call_args_list],
+                         [("GET", "/v1/status"), ("GET", "/v1/capabilities")] * 2)
+        self.assertTrue(all(call.kwargs["timeout"] == 2 for call in self.client.call_args_list))
+
+    def typing_event(self):
+        return {**EVENT, "data": {"direction": "incoming", "sender_id": "friend",
+                                  "conversation": {"type": "contact", "id": "friend"}}}
+
+    def test_typing_start_and_stop_only_post_bound_origin_and_boolean(self):
+        for active in (True, False):
+            with self.subTest(active=active):
+                self.reply({"binding": BINDING, "event_id": EVENT["event_id"], "active": active})
+                self.assertIsNone(self.phone.typing(self.typing_event(), active))
+                fields, body = self.request("POST", "events/evt_1/typing")
+                self.assertEqual(fields["Content-Type"], "application/json")
+                self.assertNotIn("Idempotency-Key", fields)
+                payload = json.loads(body)
+                self.assertEqual(set(payload), {"active"})
+                self.assertIs(payload["active"], active)
+        self.assertEqual(self.conn.request.call_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == 2.5 for call in self.client.call_args_list))
+
+    def test_typing_rejects_wrong_origin_before_network(self):
+        event = self.typing_event()
+        data = event["data"]
+        cases = ((dict(event, binding=OTHER), True, "binding_mismatch"),
+                 (dict(event, event_id="../other"), True, "invalid_event"),
+                 (dict(event, type="action.changed"), True, "invalid_event"),
+                 (dict(event, data=dict(data, direction="outgoing")), True, "invalid_event"),
+                 (dict(event, data=dict(data, conversation={"type": "room", "id": "g@chatroom"})),
+                  True, "invalid_event"),
+                 (dict(event, data=dict(data, conversation={"type": "contact", "id": "other"})),
+                  False, "invalid_event"),
+                 (event, 1, "invalid_event"))
+        for origin, active, expected in cases:
+            with self.subTest(origin=origin, active=active):
+                with self.assertRaises(PhoneError) as err:
+                    self.phone.typing(origin, active)
+                self.assertEqual(err.exception.code, expected)
+        self.client.assert_not_called()
+
+    def test_typing_checks_receipt_and_never_reposts_on_failure(self):
+        receipt = {"binding": BINDING, "event_id": EVENT["event_id"], "active": True}
+        cases = ((Reply(dict(receipt, binding=OTHER)), 409, "binding_mismatch"),
+                 (Reply(dict(receipt, event_id="other")), 0, "invalid_response"),
+                 (Reply(dict(receipt, active=1)), 0, "invalid_response"),
+                 (Reply(dict(receipt, active=False)), 0, "invalid_response"),
+                 (Reply({}, status=422), 422, "http"),
+                 (TimeoutError("sensitive"), 0, "transport"))
+        for response, status, code in cases:
+            with self.subTest(status=status, code=code):
+                self.conn.getresponse.side_effect = [response]
+                self.conn.request.reset_mock()
+                with self.assertRaises(PhoneError) as err:
+                    self.phone.typing(self.typing_event(), True)
+                self.assertEqual((err.exception.status, err.exception.code), (status, code))
+                self.assertNotIn("sensitive", str(err.exception))
+                self.conn.request.assert_called_once()
+
     def voice_event(self):
         return {**EVENT, "data": {"direction": "incoming", "kind": "voice"}}
 

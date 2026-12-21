@@ -11,6 +11,7 @@ from .favorites import is_command as is_favorite_command
 from .phone import PhoneError
 from .outbound import Spool
 from .profiles import Profiles
+from .progress_store import ProgressStore
 from .pump import Pump
 
 logger = logging.getLogger("wechat_native")
@@ -33,6 +34,8 @@ class Service:
         home, self.root, self.phone = config()
         self.profiles = Profiles(home, binding=self.phone.binding, state=self.root)
         self.spool = Spool(self.root)
+        self.progress = ProgressStore(self.root, self.phone.binding)
+        self.typing_supported = False
         self.access = Access(self.root / "grants.sqlite", self.phone, self.profiles)
         self.owner_dm_only = os.environ.get("WN_LIVE_SCOPE") != "authorized"
         self.pump = None
@@ -92,6 +95,18 @@ class Service:
                     reconcile_pending(self)
                 except Exception as exc:
                     logger.warning("delivery_reconcile_pending (%s)", type(exc).__name__)
+                try:
+                    # Capability discovery never sends a typing indication. Old
+                    # phones continue to serve text/quote notices without it.
+                    self.phone.require_capability("typing", "send", timeout=2)
+                    supported = True
+                except Exception:
+                    supported = False
+                self.typing_supported = supported
+                try:
+                    self.progress.available(supported)
+                except Exception:
+                    pass
                 stop.wait(30)
 
         if rec:

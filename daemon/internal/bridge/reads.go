@@ -133,6 +133,8 @@ func (p *peer) wait(ctx context.Context) (reply, error) {
 		if call.ctx.Err() == nil {
 			return p.directoryRequest(call), nil
 		}
+	case call := <-p.typings:
+		return p.requestTyping(call), nil
 	case <-time.After(delay):
 	}
 	return reply{"op": "idle"}, nil

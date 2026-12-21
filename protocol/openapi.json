@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
-    "version": "1.0.0-draft.9",
-    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+    "version": "1.0.0-draft.10",
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
     {
@@ -1996,6 +1996,93 @@
         "x-since": "0.5.2"
       }
     },
+    "/events/{event_id}/typing": {
+      "post": {
+        "operationId": "sendEventTyping",
+        "summary": "在当前入站微信私聊尝试发送短时输入提示",
+        "description": "仅限具备 actions.send 和 events.read 的 wechat-native。四个绑定头必传，JSON 正文仅接收 active 布尔值，无查询参数。手机按可信入站事件解析目标，重验当前绑定、授权与授权水位。只接受 10 秒内的事件开始提示，每个事件最多一次。只允许为最近一次提示停止，事件最长期限为 120 秒。必须由在线 Hook 协商支持。最多等待 2 秒，仅发送实时状态；不创建消息、发送动作或离线队列。不补发，200 仅代表微信原生请求获受理。",
+        "x-required-scope": "actions.send",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          },
+          {
+            "$ref": "#/components/parameters/EventId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventTypingRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已提交给手机微信，远端是否显示由微信客户端决定。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventTyping"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        },
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "absent",
+        "x-m5": "absent",
+        "x-since": "0.9.0",
+        "x-required-origin": "direct_inbound"
+      }
+    },
     "/favorites/query": {
       "post": {
         "operationId": "favoriteQuery",
@@ -3065,6 +3152,24 @@
                     "receive"
                   ]
                 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "typing"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "const": "send"
+                },
+                "max_bytes": false,
+                "mime_types": false
               }
             }
           }
@@ -4545,6 +4650,38 @@
             }
           }
         ]
+      },
+      "EventTypingRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          }
+        }
+      },
+      "EventTyping": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "binding",
+          "event_id",
+          "active"
+        ],
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/Binding"
+          },
+          "event_id": {
+            "$ref": "#/components/schemas/EventId"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        }
       },
       "EventTranscript": {
         "oneOf": [

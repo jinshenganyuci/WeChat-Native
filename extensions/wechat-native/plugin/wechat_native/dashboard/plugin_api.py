@@ -20,9 +20,10 @@ if package not in sys.modules:
     spec.loader.exec_module(module)
 from _wn_dashboard.service import Service, AccessError, PhoneError
 from _wn_dashboard.access import _person, _label
-from _wn_dashboard.activation import enabled, configured
+from _wn_dashboard.activation import enabled, configured, pairing
 from _wn_dashboard.dispatch import owner_id
 from _wn_dashboard import pairing_manager as manager
+from _wn_dashboard.progress_store import ProgressStore, validate_settings
 
 
 def scope(request: Request, response: Response):
@@ -215,6 +216,51 @@ async def _fields(request, **types):
         return obj
     except (ValueError, TypeError, RecursionError):
         raise HTTPException(400, 'invalid_request', headers=_PRIVATE) from None
+
+
+def _progress_owner(request: Request):
+    sites = request.headers.getlist('sec-fetch-site')
+    origins = request.headers.getlist('origin')
+    base = request.base_url
+    if (list(request.query_params.multi_items()) != [('profile', 'default')]
+            or sites not in ([], ['none'], ['same-origin']) or len(origins) > 1
+            or (origins and sites != ['same-origin'] and origins != [f'{base.scheme}://{base.netloc}'])):
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+
+
+def _progress_snapshot(settings=None):
+    try:
+        # Pairing is local validation only. Polling progress never queries
+        # phone status, opens the inbox or touches another agent's profile.
+        _, state_dir, phone = pairing()
+        if not phone._active():
+            raise ValueError('inactive_binding')
+        store = ProgressStore(state_dir, phone.binding)
+        if settings is not None:
+            store.save(settings)
+        result = store.snapshot()
+        if not phone._active():
+            raise ValueError('inactive_binding')
+        return result
+    except (KeyError, OSError, PhoneError, RuntimeError, TypeError, ValueError,
+            manager.client.PairingError):
+        raise HTTPException(503, 'progress_unavailable', headers=_PRIVATE) from None
+
+
+@business.get('/progress', dependencies=[Depends(_progress_owner)])
+def get_progress():
+    return _progress_snapshot()
+
+
+@business.post('/progress', dependencies=[Depends(_progress_owner)])
+async def save_progress(request: Request):
+    fields = await _fields(request, dm_mode=str, group_mode=str, delay_seconds=int,
+                           interval_seconds=int, show_stage=bool, quote_groups=bool, typing=bool)
+    try:
+        settings = validate_settings(fields)
+    except ValueError:
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE) from None
+    return await run_in_threadpool(_progress_snapshot, settings)
 
 
 def _room_session(agent, session_id, identity):

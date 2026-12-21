@@ -7,6 +7,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 EVENT_MEDIA = "/events/{event_id}/media"
 EVENT_TRANSCRIPT = "/events/{event_id}/transcript"
+EVENT_TYPING = "/events/{event_id}/typing"
 FAVORITE_QUERY = "/favorites/query"
 FAVORITE_ADD = "/favorites"
 M4_MEDIA = {"image", "native_gif", "file"}
@@ -64,7 +65,7 @@ def check_operations(doc):
         "/actions": "post", "/actions/by-key": "get", "/actions/{id}": "get",
         "/actions/{id}/cancel": "post", "/actions/{id}/reconcile": "post",
         "/events": "get", "/events/stream": "get", "/events/ack": "post",
-        EVENT_MEDIA: "post", EVENT_TRANSCRIPT: "post", "/uploads": "post",
+        EVENT_MEDIA: "post", EVENT_TRANSCRIPT: "post", EVENT_TYPING: "post", "/uploads": "post",
         "/uploads/{id}": "head patch", "/uploads/{id}/complete": "post",
         "/media/{id}": "get head", "/diagnostics/check": "post",
         FAVORITE_QUERY: "post", FAVORITE_ADD: "post",
@@ -79,15 +80,16 @@ def check_operations(doc):
                     "security override or missing scope at " + path)
             reserved = path in ("/contacts", "/rooms/{id}/members")
             favorite = path in (FAVORITE_QUERY, FAVORITE_ADD)
-            expected_m2 = ("absent" if favorite or path in ("/people", EVENT_MEDIA, EVENT_TRANSCRIPT)
+            future = favorite or path == EVENT_TYPING
+            expected_m2 = ("absent" if future or path in ("/people", EVENT_MEDIA, EVENT_TRANSCRIPT)
                            else "reserved" if reserved else "handler")
             require(op["x-m2"] == expected_m2,
                     "M2 operation availability at " + path)
-            require(op["x-m3"] == ("absent" if favorite or path in (EVENT_MEDIA, EVENT_TRANSCRIPT) else "handler"),
+            require(op["x-m3"] == ("absent" if future or path in (EVENT_MEDIA, EVENT_TRANSCRIPT) else "handler"),
                     "M3 operation availability at " + path)
-            require(op["x-m4"] == ("absent" if favorite or path == EVENT_TRANSCRIPT else "handler"),
+            require(op["x-m4"] == ("absent" if future or path == EVENT_TRANSCRIPT else "handler"),
                     "M4 operation availability at " + path)
-            require(op["x-m5"] == ("absent" if favorite else "handler"),
+            require(op["x-m5"] == ("absent" if future else "handler"),
                     "M5 operation availability at " + path)
             require(op["operationId"] not in ids, "duplicate operationId")
             ids.add(op["operationId"])
@@ -411,7 +413,7 @@ def check_m5(doc):
     capability = doc["components"]["schemas"]["Capability"]
     rules = capability["allOf"]
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
-    require(names.keys() == directions.keys() and len(rules) == len(directions)
+    require(names.keys() == directions.keys() | {"typing"} and len(rules) == len(directions) + 1
             and names["voice"]["properties"] == {"direction": {"const": "receive"},
                                                   "max_bytes": False, "mime_types": False}
             and all(names[k]["properties"]["direction"]["enum"] == directions[k]
@@ -423,6 +425,31 @@ def check_m5(doc):
     check_phase2_media(doc)
     check_phase2_quote(doc)
     check_transcript(doc)
+
+
+def check_typing(doc):
+    op = doc["paths"][EVENT_TYPING]["post"]
+    require(op["x-required-client"] == "wechat-native"
+            and op["x-required-scope"] == "actions.send"
+            and op["x-required-additional-scopes"] == ["events.read"]
+            and op["x-required-origin"] == "direct_inbound" and op["x-since"] == "0.9.0",
+            "typing bound to an authorized private event")
+    schemas = doc["components"]["schemas"]
+    request = resolve(doc, op["requestBody"]["content"]["application/json"]["schema"])
+    response = resolve(doc, op["responses"]["200"]["content"]["application/json"]["schema"])
+    require(op["requestBody"]["required"] and request == {
+        "type": "object", "additionalProperties": False, "required": ["active"],
+        "properties": {"active": {"type": "boolean"}},
+    }, "closed typing request without a caller-supplied target")
+    require(response["additionalProperties"] is False
+            and set(response["required"]) == {"binding", "event_id", "active"}
+            and response["properties"] == {"binding": {"$ref": "#/components/schemas/Binding"},
+                                          "event_id": {"$ref": "#/components/schemas/EventId"},
+                                          "active": {"type": "boolean"}}, "bound typing acknowledgement")
+    typing, = [rule["then"]["properties"] for rule in schemas["Capability"]["allOf"]
+               if rule["if"]["properties"]["name"]["const"] == "typing"]
+    require(typing == {"direction": {"const": "send"}, "max_bytes": False, "mime_types": False},
+            "typing is a transient send capability without media")
 
 
 def check_favorites(doc):
@@ -650,9 +677,10 @@ def main():
     check_m5(doc)
     check_uploads(doc)
     check_favorites(doc)
+    check_typing(doc)
     check_admin_delivery(doc)
     check_fixture(doc, read("fixtures/m1.json"))
-    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, admin delivery)")
+    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, admin delivery, typing)")
 
 
 if __name__ == "__main__":

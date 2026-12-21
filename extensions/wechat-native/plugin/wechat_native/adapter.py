@@ -13,9 +13,10 @@ from gateway.platforms.base import (BasePlatformAdapter, MessageEvent, SendResul
                                     _ExtractedResponse)
 from gateway.profile_routing import ProfileRoute
 
-from . import activation, favorites, proactive, projects, routines, webctx
+from . import activation, favorites, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
+from .progress import ProgressTurn
 from .service import Service, AccessError
 
 log = logging.getLogger("wechat_native")
@@ -30,6 +31,7 @@ class Delivery:
     owner: bool
     thread: str
     favorite_read: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
+    progress: ProgressTurn | None = field(default=None, compare=False, repr=False)
 
     @property
     def chat(self):
@@ -151,17 +153,19 @@ class NativeAdapter(BasePlatformAdapter):
         # Queue consecutive attachments in the same chat. Hermes' text
         # interruption/coalescing would otherwise discard one origin ticket.
         dialog = (event["data"]["sender_id"], event["data"]["conversation"]["id"])
+        progress = ProgressTurn(service, event, token, stop)
         queue = self._conversations.setdefault(dialog, [asyncio.Lock(), 0])
         queue[1] += 1
         try:
             async with queue[0]:
-                await self._handle_turn(event, token, service, stop)
+                await self._handle_turn(event, token, service, stop, progress)
         finally:
             queue[1] -= 1
             if not queue[1]:
                 self._conversations.pop(dialog, None)
+            await progress.close()
 
-    async def _handle_turn(self, event, token, service, stop):
+    async def _handle_turn(self, event, token, service, stop, progress):
         while not stop.is_set():
             runner = self.gateway_runner
             if (runner and runner.adapters.get(self.platform) is self and self._message_handler
@@ -176,7 +180,8 @@ class NativeAdapter(BasePlatformAdapter):
             # A new grant gets a new native session even if the same person
             # later reuses the same profile. No credential goes in the event.
             thread = hashlib.sha256(token.partition(".")[0].encode()).hexdigest()[:24]
-            ticket = Delivery(event, token, profile, owner, thread)
+            ticket = Delivery(event, token, profile, owner, thread, progress=progress)
+            progress.set_stage("processing")
 
             def allowed():
                 return not stop.is_set() and self.service is service and service.route(event) == token
@@ -191,6 +196,7 @@ class NativeAdapter(BasePlatformAdapter):
                     async with self._fetches:
                         reply = await asyncio.to_thread(direct.command, service, event, token, live=allowed)
                     if reply and service.pump and await asyncio.to_thread(allowed):
+                        progress.sending()
                         await asyncio.to_thread(service.pump.stage, event, token, reply)
                 return
             source = await self._source(ticket)
@@ -201,10 +207,14 @@ class NativeAdapter(BasePlatformAdapter):
                 async with self._fetches:
                     if not await asyncio.to_thread(allowed):
                         return
+                    kind = event["data"]["kind"]
+                    if kind not in ("text", "quote"):
+                        progress.set_stage("voice" if kind == "voice" else "receiving")
                     fields = await asyncio.to_thread(prepare_inbound, service.phone, event,
                                                      service.profiles.path(profile), allowed=allowed)
             except InboundError as exc:
                 if service.pump and await asyncio.to_thread(allowed):
+                    progress.sending()
                     await asyncio.to_thread(service.pump.stage, event, token, str(exc))
                 return
             if stop.is_set() or await asyncio.to_thread(service.route, event) != token:
@@ -221,6 +231,7 @@ class NativeAdapter(BasePlatformAdapter):
                                timestamp=datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00")))
             self._tickets[key] = ticket
             marker = favorites.begin_turn(self, ticket, fields.get('text'))
+            observer = progress_signals.begin(self, ticket, progress.set_stage)
             try:
                 session = self._event_session_key(msg)
                 # The normal platform entry invokes auth, slash commands, the
@@ -230,12 +241,25 @@ class NativeAdapter(BasePlatformAdapter):
                 if task is not None:
                     await asyncio.shield(task)
             finally:
+                progress_signals.end(observer)
                 if marker is not None:
                     favorites.end_turn(marker)
                 self._tickets.pop(key, None)
         except Exception as exc:
             log.warning("gateway dispatch failed (%s)", type(exc).__name__)
             raise
+
+    async def on_processing_start(self, event):
+        ticket = self._tickets.get(event.message_id)
+        if ticket and ticket.progress and ticket.matches(event.source):
+            ticket.progress.set_stage("thinking")
+
+    async def on_processing_complete(self, event, outcome):
+        ticket = self._tickets.get(event.message_id)
+        if ticket and ticket.progress and ticket.matches(event.source):
+            if outcome.value == "failure" and not ticket.progress.final:
+                await ticket.progress.failed()
+            ticket.progress.sending()
 
     async def reauthorize_native_roles(self, source):
         ticket = self._tickets.get(source.message_id)
@@ -279,6 +303,8 @@ class NativeAdapter(BasePlatformAdapter):
         ticket = self._tickets.get(event.message_id)
         if not ticket or not ticket.matches(event.source):
             return self._refuse(), self
+        if ticket.progress:
+            ticket.progress.sending()
         marker = _final.set((ticket, event))
         try:
             return await super().send_final_ledgered(event, session_key, text_content, metadata, **kwargs)
@@ -356,6 +382,8 @@ class NativeAdapter(BasePlatformAdapter):
         if (not ticket or not ticket.matches(event.source) or self.halt.is_set()
                 or self._tickets.get(event.message_id) is not ticket):
             return False
+        if ticket.progress:
+            ticket.progress.sending()
         with self._media_delivery_scope(event.source):
             return await stage_response(self.service, ticket, event, extracted, content, quote=quote)
 
@@ -380,6 +408,7 @@ def register(ctx):
     favorites.register_tool(ctx)
     proactive.register_tool(ctx)
     webctx.register(ctx)
+    progress_signals.register(ctx)
     ctx.register_platform(name="wechat_native", label="WeChat Native", dashboard_label="WeChat Native",
         dashboard_description="通过已配对的微信分身收发。按好友授权，群内仅响应真实提及。",
         adapter_factory=NativeAdapter, check_fn=lambda: True, validate_config=activation.configured,

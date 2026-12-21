@@ -76,6 +76,8 @@ func match(r *http.Request) (route, string) {
 			return route{"writeMedia", "media.write"}, id
 		case "events/transcript":
 			return route{"transcript", "media.read"}, id
+		case "events/typing":
+			return route{"typing", "actions.send"}, id
 		case "events/media":
 			return route{"eventMedia", "media.read"}, id
 		}
@@ -105,13 +107,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	readEvents := client.ID == model.NativeClient && client.allows("events.read")
 	favorite := op.name == "favoriteQuery" || op.name == "favoriteAdd"
-	if !client.allows(op.scope) || ((favorite || op.name == "eventMedia" || op.name == "transcript") && !readEvents) {
+	if !client.allows(op.scope) || ((favorite || op.name == "eventMedia" || op.name == "transcript" || op.name == "typing") && !readEvents) {
 		fail(w, 403, "scope_denied")
 		return
 	}
 	if (r.URL.RawQuery != "" && op.name != "events" && op.name != "directory") ||
 		(r.ContentLength != 0 && !favorite && op.name != "submit" && op.name != "ack" &&
-			op.name != "createUpload" && op.name != "replacePeople" && op.name != "transcript" && r.Method != http.MethodPatch) {
+			op.name != "createUpload" && op.name != "replacePeople" && op.name != "transcript" &&
+			op.name != "typing" && r.Method != http.MethodPatch) {
 		fail(w, 400, "invalid_request")
 		return
 	}
@@ -178,6 +181,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.stream(w, r, client.ID, b)
 	case "transcript":
 		h.transcript(w, r, client.ID, b, id)
+	case "typing":
+		h.typing(w, r, client.ID, b, id)
 	case "favoriteQuery", "favoriteAdd":
 		h.favorite(w, r, client.ID, b, op.name == "favoriteAdd")
 	case "readMedia", "writeMedia", "createUpload", "eventMedia":

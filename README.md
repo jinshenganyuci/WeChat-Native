@@ -2,7 +2,7 @@
 
 把原生微信接入 Hermes 的个人助手通道。手机保留微信登录态并执行原生收发，Hermes 继续管理模型、工具、记忆、会话和例行任务。两端通过局域网直连，手机服务使用 SQLite 持久化事件、任务和回执。
 
-**当前基线**为手机 Hook `0.8.3`、守护进程 `0.8.4`、微信 `8.0.81 / 3240`、协议 `1.0.0-draft.9` 和 [Hermes 配套插件](extensions/wechat-native/)。验证设备为一加 13 的分身用户 `999`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
+**当前源码版本**为手机 Hook `0.9.0`、守护进程 `0.9.0`、协议 `1.0.0-draft.10` 和 [Hermes 配套插件 `0.9.0`](extensions/wechat-native/)。手机端适配一加 13 的分身用户 `999`、微信 `8.0.81 / 3240`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
 
 [使用与权限](docs/features.md) · [手机配对](docs/pairing-080.md) · [构建与部署](docs/DEPLOY.md) · [接口协议](protocol/README.md) · [架构评审稿](docs/baseline/wechat-mobile-architecture-8081.md)
 
@@ -12,6 +12,7 @@
 
 - 支持文字、原生图片、GIF、视频、文件、引用和微信语音转文字。发送前确认媒体格式不兼容时保留原文件。微信已经接手的动作只补查回执，避免重复发送。
 - 管理员可在微信私聊中查找和添加收藏。好友授权按人管理，使用独立智能体。管理员可[单独启用原群回复](docs/DEPLOY.md#管理员原群回复)，仅在群内真实 @ 机器人时触发，主动外发权限保持关闭。
+- [工作状态提示](docs/features.md#工作状态提示)在 WebUI 显示当前任务。私聊支持短暂的原生「正在输入」，长任务可发文字提示。群聊默认等 10 秒后引用原消息提示一次。
 - 管理员给其他好友或群代发时，先核对确认单中的名称、ID、正文和附件，在原会话另发确认指令。例行任务按创建时确认的目标投递。
 
 ## 目录
@@ -28,6 +29,6 @@
 
 ## 版本对应
 
-配套插件随本项目保存完整源码，取自 [Docker-Hermes 的 1522402](https://github.com/jinshenganyuci/Docker-Hermes/tree/15224022bd1b6a01f5886dd8ab021241a7337caa/extensions/wechat-native)。首次导入的插件 Git 树为 `5c4f44fcad096537ec16ddaaa3b48e8879af988a`。两边可按相同路径比较，后续改动需单独同步。Docker 镜像与发布流程由 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 维护。更换镜像或回滚前请查阅[部署说明](docs/DEPLOY.md)。
+配套插件的完整源码维护在本项目的 [extensions/wechat-native](extensions/wechat-native/)，供 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 集成。镜像构建与发布由 Docker-Hermes 维护。请确认所用镜像已集成需要的版本。更换镜像或回滚前请查阅[部署说明](docs/DEPLOY.md)。
 
 构建不需要真实微信账号、个人证书、配对令牌或聊天数据。上述内容、设备专属模块包、调试输出和历史联调资料均不入库。有关上游授权请参阅 [Hermes 上游声明](LICENSE.upstream)和[电源模块声明](android/power/src/main/assets/NOTICE.txt)。

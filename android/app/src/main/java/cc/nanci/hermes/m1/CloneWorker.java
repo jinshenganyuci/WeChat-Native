@@ -10,6 +10,7 @@ import cc.nanci.hermes.m1.adapter.NativeJob;
 import cc.nanci.hermes.m1.adapter.NativeTarget;
 import cc.nanci.hermes.m1.adapter.NativeDirectory;
 import cc.nanci.hermes.m1.adapter.NativeInbox;
+import cc.nanci.hermes.m1.adapter.NativeTyping;
 import cc.nanci.hermes.m1.adapter.NativeFavorites;
 import cc.nanci.hermes.m1.adapter.IncomingMedia;
 import java.util.HashSet;
@@ -33,7 +34,8 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, voiceText, favorites, preSubmitFailure;
+    private boolean phase2, voiceText, favorites, preSubmitFailure, typing;
+    private final NativeTyping typingState = new NativeTyping();
     private HookChannel link;
 
     CloneWorker(Context context,File pair,byte[] data) {
@@ -58,14 +60,17 @@ final class CloneWorker {
                     stage="connect";
                     try(HookChannel c=new HookChannel(pin,secret)) {
                         link=c;
+                        boolean typingAvailable=NativeTyping.available(ctx.getClassLoader());
                         JSONObject result=c.call(new JSONObject().put("op","hello").put("uid",Process.myUid())
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
-                                .put("favorites",true).put("build",3240).put("account",account));
+                                .put("favorites",true).put("typing",typingAvailable)
+                                .put("build",3240).put("account",account));
                         require("bound".equals(result.getString("op")));
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
                         voiceText=phase2 && Boolean.TRUE.equals(result.opt("voice_text"));
                         favorites=Boolean.TRUE.equals(result.opt("favorites"));
                         preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
+                        typing=typingAvailable && Boolean.TRUE.equals(result.opt("typing"));
                         binding=result.getJSONObject("binding");
                         require(account.equals(binding.getString("account_id")) && binding.getLong("binding_epoch")>0);
                         PowerLease.update(ctx,true);
@@ -85,6 +90,10 @@ final class CloneWorker {
                                 fetch(task);
                                 continue;
                             }
+                            if("typing".equals(op)) {
+                                typing(task);
+                                continue;
+                            }
                             if("directory".equals(op)||"inbox".equals(op)) {
                                 read(task,"directory".equals(op));
                                 continue;
@@ -93,6 +102,7 @@ final class CloneWorker {
                             handle(task,"query".equals(op));
                         }
                     } finally {
+                        typingState.disconnect();
                         PowerLease.update(ctx,false);
                         link=null;
                     }
@@ -227,6 +237,25 @@ final class CloneWorker {
         accepted(link.call(message("attachment").put("id",id).put("state",state)));
     }
 
+    private void typing(JSONObject task) throws Exception {
+        stage="typing";
+        checkBinding(task);
+        Object id=task.opt("id");
+        require(id instanceof String key && key.matches("[a-f0-9]{32}"));
+        identity();
+        String state="unavailable";
+        try {
+            if(typing && config.isFile() && typingState.submit(ctx,user,task,config::isFile)) state="queued";
+        } catch(InterruptedException stop) {
+            throw stop;
+        } catch(Exception | LinkageError failure) {
+            // This optional signal must not interrupt normal messaging. No identifiers or inputs in logs.
+            Log.d(TAG,"typing unavailable "+failure.getClass().getSimpleName());
+        }
+        identity();
+        accepted(link.call(message("typing").put("id",id).put("state",state)));
+    }
+
     private void fetchTranscript(JSONObject task,String id) throws Exception {
         stage="transcript";
         long start=SystemClock.elapsedRealtime();
@@ -279,7 +308,9 @@ final class CloneWorker {
         final String permit;
         long until=task.getLong("until");
         if(!query) {
-            require(System.currentTimeMillis()<until);
+            // A short-lived progress notice may expire in transit. Poll again
+            // so the daemon can expire it without disconnecting the worker.
+            if(System.currentTimeMillis()>=until)return;
             if(controlled && !NativeTarget.room(target)) {
                 boolean friend=false;
                 try { friend=NativeDirectory.friend(ctx.getClassLoader(),user,target); }

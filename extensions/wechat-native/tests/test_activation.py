@@ -76,4 +76,5 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual({call.kwargs['name'] for call in ctx.register_tool.call_args_list},
                          {'wechat_favorites', 'wechat_send'})
         self.assertEqual({call.args[0] for call in ctx.register_hook.call_args_list},
-                         {'transform_llm_output'})
+                         {'transform_llm_output', 'on_tool_start', 'post_tool_call',
+                          'on_human_input_request', 'on_human_input_resolved'})

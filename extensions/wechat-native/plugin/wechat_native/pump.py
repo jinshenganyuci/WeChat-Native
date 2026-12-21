@@ -276,6 +276,18 @@ class Pump:
     def stage(self, event: dict, token: str, text: str) -> bool:
         return self.stage_parts(event, token, [{"type": "text", "text": text}])
 
+    def live_turn(self, event: dict, token: str) -> bool:
+        """Authorize ephemeral feedback without ever consuming the final batch."""
+        with self._guard:
+            pending = self._pending.get(event["seq"])
+            if (self._writer is None or self._stopping() or pending is None or pending.done()
+                    or self.phone.binding != self.binding or event["binding"] != self.binding):
+                return False
+            row = self.db.execute("""SELECT raw,grant,expires FROM wn_inbox WHERE scope=? AND seq=?
+                AND state='reply_unknown' AND raw IS NOT NULL""", (self.scope, event["seq"])).fetchone()
+            return bool(row and row["expires"] > time.time() and row["grant"] == token
+                        and json.loads(row["raw"]) == event and self.route(event) == token)
+
     def stage_parts(self, event: dict, token: str, parts: list[dict]) -> bool:
         """Accept one final response from a live turn. Only the pump posts it."""
         seq = event.get("seq") if isinstance(event, dict) else None

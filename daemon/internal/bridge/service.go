@@ -25,6 +25,7 @@ type Service struct {
 	power             string
 	cursorKey         [32]byte
 	favoriteOwner     func() string
+	typingLeases      map[string]typingLease // current binding only, under mu
 }
 
 var _ model.Backend = (*Service)(nil)
@@ -99,6 +100,9 @@ func (s *Service) Capabilities() []model.Capability {
 		}
 		if s.current.voiceText {
 			list = append(list, model.Capability{Name: "voice", Direction: "receive"})
+		}
+		if s.current.typings != nil {
+			list = append(list, model.Capability{Name: "typing", Direction: "send"})
 		}
 	}
 	s.mu.Unlock()

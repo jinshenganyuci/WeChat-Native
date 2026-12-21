@@ -229,7 +229,7 @@ class Phone:
 
     def require_capability(self, kind: str, direction: str, **limits) -> dict:
         """Never reuse Phase 2 negotiation across Hook disconnects or account changes."""
-        _require(kind in ("voice", "video", "quote") and direction in ("send", "receive"), "invalid_request")
+        _require(kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"), "invalid_request")
         if kind == "voice" and direction == "send":
             raise PhoneError(422, "unsupported_capability")
         state = self.status(**limits)
@@ -255,6 +255,18 @@ class Phone:
             _require(type(size) is int and size > 0 and isinstance(mimes, list) and mimes
                      and all(mime in _MIME[kind] for mime in mimes) and len(set(mimes)) == len(mimes))
         return result
+
+    def typing(self, event: dict, active: bool) -> None:
+        """A transient indication bound only to a specific incoming DM. Never retry."""
+        data = event.get("data")
+        event_id = event.get("event_id")
+        _require(type(active) is bool and event.get("type") == "message" and _action_id(event_id)
+                 and isinstance(data, dict) and data.get("direction") == "incoming"
+                 and isinstance(data.get("sender_id"), str) and bool(data["sender_id"])
+                 and data.get("conversation") == {"type": "contact", "id": data["sender_id"]}, "invalid_event")
+        self._check(event.get("binding"))
+        result = self._json("POST", f"events/{event_id}/typing", body={"active": active}, timeout=2.5)
+        _require(result.get("event_id") == event_id and result.get("active") is active)
 
     def transcript(self, event: dict, *, allowed: Callable[[], bool] | None = None) -> str:
         """Ask the paired WeChat for this event's native transcript. No audio is retrieved."""
@@ -417,8 +429,10 @@ class Phone:
                      and request.get("target") != {"type": "contact", "id": "filehelper"}
                      and content.keys() == {"type", "text"} and isinstance(content["text"], str)
                      and content["text"].strip() and len(content["text"]) <= 8000, "invalid_request")
-        return self._action(self._json("POST", "actions", expected=202, headers=_key(key),
-                                      body={**request, "binding": self._binding}))
+        headers = _key(key)
+        limits = {"timeout": 2} if key.startswith("wn-progress-") else {}
+        return self._action(self._json("POST", "actions", expected=202, headers=headers,
+                                      body={**request, "binding": self._binding}, **limits))
 
     def submit_delivery(self, key: str, request: dict, *, channel: str, owner_id: str,
                         origin_event_id: str, confirmation: str, secret: bytes) -> dict:

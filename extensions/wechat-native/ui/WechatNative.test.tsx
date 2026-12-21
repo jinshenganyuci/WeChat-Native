@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { WritableAtom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -274,5 +274,97 @@ describe('WeChat Native App pairing', () => {
     await waitFor(() => expect(api.mock.calls).toHaveLength(3))
     expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(1)
     expect(token.value).toBe('')
+  })
+})
+
+const progressPath = '/api/plugins/wechat_native/progress?profile=default'
+const progressSettings = {
+  dm_mode: 'smart', group_mode: 'simple', delay_seconds: 10, interval_seconds: 30,
+  show_stage: true, quote_groups: true, typing: true
+}
+const progress = {
+  settings: progressSettings, typing_available: false,
+  active: [{ chat_type: 'group', stage: '正在查询资料', elapsed_seconds: 11, chat_id: 'fixture-private-chat' }]
+}
+
+function toggleProgress(open: boolean) {
+  const panel = screen.getByText('工作状态提示').closest('details')!
+  panel.open = open
+  fireEvent(panel, new Event('toggle'))
+}
+
+describe('WeChat Native work status', () => {
+  it('loads only on expansion and saves one set of settings to the active connection', async () => {
+    const settings = { ...progressSettings, dm_mode: 'off', group_mode: 'detailed', delay_seconds: 12, quote_groups: false }
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(progress).mockResolvedValueOnce({ ...progress, settings })
+    const { container } = render(<WechatNative />)
+    await screen.findByText('工作状态提示')
+    expect(api.mock.calls).toHaveLength(1)
+    toggleProgress(true)
+    expect((await screen.findByRole('combobox', { name: '私聊文字提示' }) as HTMLSelectElement).value).toBe('smart')
+    expect((screen.getByRole('combobox', { name: '群聊文字提示' }) as HTMLSelectElement).value).toBe('simple')
+    expect(screen.getByText(/当前手机暂未提供原生输入提示/)).toBeTruthy()
+    const tasks = within(screen.getByRole('region', { name: '当前微信任务' }))
+    expect(tasks.getByText('群聊')).toBeTruthy()
+    expect(tasks.getByText('正在查询资料')).toBeTruthy()
+    expect(tasks.getByText('11 秒')).toBeTruthy()
+    expect(container.textContent).not.toContain('fixture-private-chat')
+
+    fireEvent.change(screen.getByRole('combobox', { name: '私聊文字提示' }), { target: { value: 'off' } })
+    fireEvent.change(screen.getByRole('combobox', { name: '群聊文字提示' }), { target: { value: 'detailed' } })
+    const delay = screen.getByRole('spinbutton', { name: '首次提示延迟（秒）' })
+    fireEvent.change(delay, { target: { value: '2' } })
+    const save = screen.getByRole('button', { name: '保存设置' }) as HTMLButtonElement
+    expect(save.disabled).toBe(true)
+    fireEvent.change(delay, { target: { value: '12' } })
+    fireEvent.click(screen.getByRole('switch', { name: '群聊引用原消息' }))
+    fireEvent.click(save)
+    await screen.findByText('设置已保存。')
+    expect(api.mock.calls.filter(([, req]) => req.path === progressPath)).toEqual([
+      [{ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({ method: 'GET' })],
+      [{ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({ method: 'POST', body: settings })]
+    ])
+  })
+
+  it('updates the tasks without replacing edits and stops polling when collapsed', async () => {
+    vi.useFakeTimers()
+    try {
+      const next = { ...progress, settings: { ...progressSettings, group_mode: 'off' },
+        active: [{ chat_type: 'dm', stage: '正在发回微信', elapsed_seconds: 17 }] }
+      api.mockResolvedValueOnce(paired).mockResolvedValueOnce(progress).mockResolvedValue(next)
+      render(<WechatNative />)
+      await act(async () => {})
+      toggleProgress(true)
+      await act(async () => {})
+      const group = screen.getByRole('combobox', { name: '群聊文字提示' }) as HTMLSelectElement
+      fireEvent.change(group, { target: { value: 'smart' } })
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(screen.getByText('正在发回微信')).toBeTruthy()
+      expect(group.value).toBe('smart')
+      fireEvent.click(screen.getByRole('button', { name: '还原' }))
+      expect(group.value).toBe('off')
+      toggleProgress(false)
+      await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
+      expect(api.mock.calls.filter(([, req]) => req.path === progressPath)).toHaveLength(2)
+      expect(screen.queryByRole('region', { name: '当前微信任务' })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards an in-flight response after changing connections', async () => {
+    let finish: (snapshot: typeof progress) => void = () => {}
+    api.mockResolvedValueOnce(paired).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(paired)
+    render(<WechatNative />)
+    await screen.findByText('工作状态提示')
+    toggleProgress(true)
+    setOwner('test-b')
+    await act(async () => finish(progress))
+    const collapsed = (await screen.findByText('工作状态提示')).closest('details')!
+    expect(collapsed.open).toBe(false)
+    expect(screen.queryByText('正在查询资料')).toBeNull()
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-b', profile: 'default' }, expect.objectContaining({ path: statusPath + '?profile=default' }))
   })
 })

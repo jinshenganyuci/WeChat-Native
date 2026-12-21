@@ -59,6 +59,8 @@ MCP_DESCRIPTION = "Return the fixed offline test response."
 MCP_RESULT = "NATIVE_MCP_PONG"
 ROUTINE_LIST = "定时任务有哪些"
 OLD_HINTS = ("本轮微信通讯录和主动发送使用", "用户当前明确提出微信收藏请求时")
+PROGRESS_PREFIX = "wn-progress-"
+PROGRESS_RESPONSE = "Fixture reply for "
 
 
 class Attachment(NamedTuple):
@@ -146,7 +148,7 @@ def fixtures(home):
 
 
 @contextmanager
-def model_endpoint(key, media):
+def model_endpoint(key, media, model_holds):
     calls = []
     replies = {
         "NATIVE_VIDEO": f"MEDIA:{media['video'].path}",
@@ -220,11 +222,19 @@ def model_endpoint(key, media):
             reply = f"{model} received {markers[-1]}" if markers else "auxiliary response"
             if primary:
                 reply = next((value for trigger, value in replies.items() if trigger in str(users[-1])), reply)
+                last = str(users[-1])
+                progress_prompt = next((prompt for prompt in tuple(model_holds) if last.endswith(prompt)), None)
+                if progress_prompt is not None:
+                    if not model_holds[progress_prompt].wait(timeout=40):
+                        return self.send_error(503, "Fixture timed out waiting for progress assertion")
+                    reply = PROGRESS_RESPONSE + progress_prompt
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
             if primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
                                               if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments, expected, success = favorite
-                call_id = "call_favorites_" + operation
+                # A later progress probe repeats the same query in the same
+                # session. Hermes deduplicates tool IDs across its history.
+                call_id = f"call_favorites_{operation}_{len(users)}"
                 if (result := tool_result(messages, call_id)) is not None:
                     valid = expected in result and (operation != "write" or "synced" in result)
                     choice["message"]["content"] = (success + f"\nMEDIA:{media['file'].path}"
@@ -704,11 +714,106 @@ def edit_project_membership(authority, session_id, membership):
     assert store.sessions.get(session_id).project_id == expected, membership
 
 
-async def exercise(runner, phone, service, home, state, url, key, calls):
+async def exercise_progress(turn, phone, progress, model_holds):
+    """Exercise wait notices with an actual Hermes turn blocked on the fixture model."""
+    disabled = progress.read()
+    enabled = {**disabled, "dm_mode": "simple", "group_mode": "simple", "delay_seconds": 3,
+               "show_stage": True, "quote_groups": True}
+
+    # Leave ample room for a cold or loaded CI runner. A finished turn must
+    # not enqueue a progress notice scheduled for later.
+    progress.save({**enabled, "delay_seconds": 120})
+    fast = "WNPROGRESS_FAST"
+    done = threading.Event()
+    done.set()
+    model_holds[fast] = done
+    attempts = len(phone.progress_attempts)
+    assert await turn("admin", fast) == PROGRESS_RESPONSE + fast
+    assert len(phone.progress_attempts) == attempts
+
+    progress.save(enabled)
+    case = "WNPROGRESS_FORGED_MENTION"
+    await turn("admin", case, room=True, ignored=True)
+    assert len(phone.progress_attempts) == attempts, case
+
+    async def slow(prompt, *, room=False, reject=False, tool=False):
+        release = threading.Event()
+        if tool:
+            phone.progress_favorite_hold = release
+        else:
+            model_holds[prompt] = release
+        attempt_index, post_index = len(phone.progress_attempts), len(phone.posts)
+        phone.reject_progress = reject
+        work = asyncio.create_task(turn("admin", prompt, room=room, mention=room, expect_progress=True))
+        try:
+            # The model cannot answer until we have verified the notice.
+            deadline = time.monotonic() + 25
+            while len(phone.progress_attempts) == attempt_index:
+                assert not work.done(), "The test turn ended while still waiting for a progress attempt"
+                assert time.monotonic() < deadline, f"No progress for {prompt}"
+                await asyncio.sleep(0.05)
+            progress_key, request = phone.progress_attempts[attempt_index]
+            event = phone.events[-1]
+            assert request["content"]["type"] == ("quote" if room else "text"), request
+            assert request["content"]["text"].strip() and prompt not in request["content"]["text"]
+            assert request["offline_policy"] == "reject" and "delivery" not in request
+            assert request["action"] == "send" and request["binding"] == phone.binding
+            assert request["target"] == event["data"]["conversation"]
+            assert request["reply_to_event_id"] == event["event_id"]
+            assert all(key == progress_key for key, _ in phone.posts[post_index:])
+            snapshot = progress.snapshot()
+            active, = snapshot["active"]
+            assert active["chat_type"] == ("group" if room else "dm"), snapshot
+            assert active["elapsed_seconds"] >= enabled["delay_seconds"], snapshot
+            assert prompt not in str(snapshot)
+            if tool:
+                # In a loaded CI runner the first notice might precede tool
+                # execution. The UI must still pick up the real live phase.
+                while "正在执行任务" not in active["stage"]:
+                    assert not work.done(), "The tool turn ended before its actual phase was observed"
+                    assert time.monotonic() < deadline, active
+                    await asyncio.sleep(0.05)
+                    active, = progress.snapshot()["active"]
+            elif reject:
+                assert "正在处理" in request["content"]["text"], request
+            else:
+                assert "正在思考" in request["content"]["text"], request
+        finally:
+            release.set()
+            try:
+                answer = await work
+            finally:
+                phone.reject_progress = False
+                phone.progress_favorite_hold = None
+        assert (answer.startswith("FAVORITES_QUERY_OK\nMEDIA:") if tool else answer == PROGRESS_RESPONSE + prompt), answer
+        assert len(phone.progress_attempts) == attempt_index + 1
+        sent = phone.posts[post_index:]
+        assert len(sent) == (1 if reject else 2), sent
+        if not reject:
+            assert sent[0][0] == progress_key
+        assert not sent[-1][0].startswith(PROGRESS_PREFIX)
+
+    try:
+        await slow("WNPROGRESS_SLOW_DM")
+        await slow("WNPROGRESS_SLOW_GROUP", room=True)
+        await slow(FAVORITES_QUERY, tool=True)
+        progress.save({**enabled, "show_stage": False})
+        await slow("WNPROGRESS_REJECTED", reject=True)
+        # The adapter clears active progress on terminal completion. Do not
+        # rely on the progress lease timing out to make this assertion pass.
+        deadline = time.monotonic() + 3
+        while progress.snapshot()["active"] and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not progress.snapshot()["active"], progress.snapshot()
+    finally:
+        progress.save(disabled)
+
+
+async def exercise(runner, phone, service, home, state, url, key, calls, progress, model_holds):
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
     async def turn(sender, text, *, room=False, mention=False, ignored=False, attachment=False, quoted=None,
-                   replay=False):
+                   replay=False, expect_progress=False):
         start = len(phone.posts)
         before = len(calls), len(phone.fetches), len(phone.uploads), len(phone.transcripts)
         if quoted is not None:
@@ -755,6 +860,10 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
         assert sent and all(req["action"] == "send" and req["reply_to_event_id"] == event["event_id"]
                             and req["target"] == event["data"]["conversation"]
                             and req["binding"] == phone.binding for _, req in sent)
+        progress_posts = [req for key, req in sent if key.startswith(PROGRESS_PREFIX)]
+        assert expect_progress or not progress_posts, (text, progress_posts)
+        sent = [(key, req) for key, req in sent if not key.startswith(PROGRESS_PREFIX)]
+        assert sent, "A progress update does not count as a final response"
         label = "<confirmation control>" if re.match(r"(?:选择|确认|取消)发送 ", text) else text
         print(f"Delivered {sender} {label} in {len(sent)} part(s)", flush=True)
         return "".join(req["content"]["text"] for _, req in sent if req["content"]["type"] in ("text", "quote"))
@@ -871,6 +980,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
+    await exercise_progress(turn, phone, progress, model_holds)
     assert "已撤销" in await turn("admin", "/撤销 alice")
     await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
     await turn("alice", "gif", attachment=True, ignored=True)
@@ -898,16 +1008,18 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     assert not (home / "state.db").samefile(friend / "state.db")
 
 
-async def run(home, state, url, key, calls, media):
+async def run(home, state, url, key, calls, media, model_holds):
     from test_hermes import Synthetic
     from wechat_native import register
     from wechat_native.phone import Phone, PhoneError, _delivery_signature
+    from wechat_native.progress_store import ProgressStore
     from wechat_native.service import Service
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platform_registry import PlatformEntry, platform_registry
     from gateway.run import GatewayRunner
     from gateway.run_runtime import initialize_gateway_runtime
     from gateway.runtime_ownership import process_ownership
+    from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager
     from tools.registry import registry
 
     class TranscriptLink(Phone):
@@ -952,6 +1064,9 @@ async def run(home, state, url, key, calls, media):
             self.favorite_queries = []
             self.favorite_adds = []
             self.deliveries = []
+            self.progress_attempts = []
+            self.reject_progress = False
+            self.progress_favorite_hold = None
             self.transcript = TranscriptLink(self).transcript
 
         def add(self, *args, **kwargs):
@@ -975,6 +1090,10 @@ async def run(home, state, url, key, calls, media):
             assert binding == self.binding
 
         def submit(self, key, request):
+            if key.startswith(PROGRESS_PREFIX):
+                self.progress_attempts.append((key, request))
+                if self.reject_progress:
+                    raise PhoneError(403, "http")
             if "delivery" not in request:
                 return super().submit(key, request)
             assert request["target"] in ({"type": "contact", "id": "admin"},
@@ -1038,6 +1157,9 @@ async def run(home, state, url, key, calls, media):
         def favorites_query(self, body):
             self.favorite_queries.append(dict(body))
             assert body["origin_event_id"] == self.events[-1]["event_id"]
+            hold = self.progress_favorite_hold
+            if hold is not None and not hold.wait(timeout=40):
+                raise AssertionError("Fixture timed out waiting to complete a favorites query")
             return {"binding": self.binding, "items": [
                 {"id": "321", "kind": "text", "text": "FAVORITES_RESULT", "synced": True},
             ]}
@@ -1053,10 +1175,13 @@ async def run(home, state, url, key, calls, media):
     def register_tool(**kwargs):
         registry.register(**kwargs, scope=registry.current_scope_key())
 
+    hooks = []
     register(SimpleNamespace(register_platform=register_platform, register_tool=register_tool,
-                             register_hook=lambda *args, **kwargs: None))
+                             register_hook=lambda *args, **kwargs: hooks.append((args, kwargs))))
     platform = Platform(PLATFORM)
     phone = Handset()
+    progress = ProgressStore(state, phone.binding)
+    progress.save({**progress.read(), "dm_mode": "off", "group_mode": "off", "typing": False})
     with patch("wechat_native.service.config", return_value=(home, state, phone)):
         service = Service()
         service.access.owner("admin", "default")
@@ -1077,7 +1202,12 @@ async def run(home, state, url, key, calls, media):
             runner.session_control_server.ticket_store = runner.session_ticket_store
             try:
                 assert await runner.start() and platform in runner.adapters, "Native adapter did not start"
-                await exercise(runner, phone, service, home, state, url, key, calls)
+                manager = get_plugin_manager()
+                manager.discover_and_load()
+                context = PluginContext(PluginManifest(name=PLATFORM), manager)
+                for args, kwargs in hooks:
+                    context.register_hook(*args, **kwargs)
+                await exercise(runner, phone, service, home, state, url, key, calls, progress, model_holds)
             finally:
                 await runner.stop()
         finally:
@@ -1107,15 +1237,17 @@ def main():
                    NO_PROXY="127.0.0.1,localhost")
         key = secrets.token_hex(24)
         media = fixtures(home)
-        with (chdir(root), patch.dict(os.environ, env, clear=True), model_endpoint(key, media) as (url, calls),
+        model_holds = {}
+        with (chdir(root), patch.dict(os.environ, env, clear=True),
+              model_endpoint(key, media, model_holds) as (url, calls),
               patch("wechat_native.activation.configured", return_value=True)):
             configure(home, url, "admin", key)
-            asyncio.run(run(home, state, url, key, calls, media))
+            asyncio.run(run(home, state, url, key, calls, media, model_holds))
     print("PASS: real gateway, isolated profiles and memory, native credential sharing, /model, /new, revocation, "
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
           "native WeChat transcripts with text replies, quote, H.264, private favorites, "
           "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
-          "confirmation isolation, native project filing and profile boundaries")
+          "confirmation isolation, native project filing, slow-turn progress and profile boundaries")
 
 
 if __name__ == "__main__":

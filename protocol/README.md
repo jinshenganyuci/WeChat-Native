@@ -1,6 +1,6 @@
 # 手机端 /v1 契约与各阶段能力
 
-[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.9` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)，共 25 个操作。`https://phone.invalid/v1` 仅作占位。
+[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.10` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)。0.9.0 新增[私聊输入状态](#私聊输入状态)，共 26 个操作。`https://phone.invalid/v1` 仅作占位。
 
 M5 的浏览器控制台单独监听 HTTPS 端口 `38444`。控制台页面及其登录接口不属于 `/v1`，本契约不提供浏览器登录或管理路由。Hermes 仍须使用配对证书。
 
@@ -17,6 +17,7 @@ M5 的浏览器控制台单独监听 HTTPS 端口 `38444`。控制台页面及�
 | `POST /uploads`、`HEAD/PATCH /uploads/{id}`、`POST /uploads/{id}/complete` | `media.write` | 上传、续传、校验、发布媒体引用 |
 | `POST /events/{event_id}/media` | `media.read` 和 `events.read` | 仅限 `wechat-native`，按入站事件取得状态或只读媒体引用 |
 | `POST /events/{event_id}/transcript` | `media.read` 和 `events.read` | 仅限 `wechat-native`，按入站语音事件请求微信转写或查询同一结果 |
+| `POST /events/{event_id}/typing` | `actions.send` 和 `events.read` | 仅限 `wechat-native`，按授权私聊入站事件请求短暂的微信输入提示 |
 | `GET/HEAD /media/{id}` | `media.read` | 支持区间下载。取入站文件时还需 `wechat-native` 和 `events.read`，每次重验事件授权 |
 | `POST /diagnostics/check` | `diagnostics.read` | 只读状态检查，不触发实发或下载 |
 | `GET /contacts`、`GET /rooms/{id}/members` | `contacts.read` | 查询当前账号好友、群聊及指定群成员 |
@@ -165,6 +166,14 @@ M5 继承 M4 的客户端权限、绑定和事件类型。守护进程与分身 
 | `unavailable` | 停止查询。原生转写超时或不可用时同样终止等待，按原事件去重，并给一次改用文字的提示 |
 
 转写只返回文字。手机不提供原始语音，插件不调用第二套语音识别。超时后抵达的转写不会重新进入模型或再次发出提示。机器人回复沿用普通文本，无语音气泡和语音回复开关。
+
+## 私聊输入状态
+
+当前连接需在 `GET /capabilities` 公布启用的 `typing/send`。仅接受配对的 `wechat-native`，每次需传四个绑定头和外层 `event_id`。手机按当前绑定和授权查找真实的私聊入站消息，客户端不能指定目标。群聊不可调用。
+
+`POST /v1/events/{event_id}/typing` 的 JSON 正文只含布尔字段 `active`。用 `{"active":true}` 请求一次短提示，用 `{"active":false}` 尝试结束同一事件的提示。开始请求须在手机入账后 10 秒内。每个来源仅允许一次开始和一次结束，无续期、重试或离线排队。两次请求均须在手机入账后两分钟内，等待分身响应最多两秒。新版分身仍可因微信状态或设置而拒绝请求。
+
+200 回显 `binding`、`event_id`、`active`，表示分身已受理原生调用。微信客户端是否显示由微信决定。请求失败时继续等待正式回复。输入状态不创建聊天消息，不推进事件游标。
 
 ## 微信收藏
 

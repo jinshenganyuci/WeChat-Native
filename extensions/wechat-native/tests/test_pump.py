@@ -56,7 +56,7 @@ class Device:
         if self.outcome:
             return dict(action_id="a" + str(len(self.posts)), binding=self.binding, state=self.outcome)
 
-    def require_capability(self, kind, direction):
+    def require_capability(self, kind, direction, **limits):
         return dict(name=kind, direction=direction, enabled=True)
 
     def submit(self, key, request):
@@ -535,6 +535,55 @@ class PumpTests(unittest.TestCase):
         self.pump.step()
         self.assertEqual(self.pump.db.execute("SELECT count(*) FROM wn_outbox").fetchone()[0], 0)
         self.assertFalse(self.phone.posts)
+
+    def test_progress_checks_exact_live_turn_without_claiming_final_reply(self):
+        first, second = self.phone.add(), self.phone.add()
+        pending = Future()
+        self.reply.return_value = pending
+        self.assertFalse(self.pump.live_turn(first, "grant-1"))
+        self.pump.step()
+        for wrong in (second, dict(first, event_id="e2"), dict(first, binding=Device(epoch=2).binding),
+                      dict(first, data=dict(first["data"], text="changed"))):
+            self.assertFalse(self.pump.live_turn(wrong, "grant-1"))
+        self.assertFalse(self.pump.live_turn(first, "different-grant"))
+        self.route.return_value = "different-grant"
+        self.assertFalse(self.pump.live_turn(first, "grant-1"))
+        self.route.return_value = "grant-1"
+        self.assertTrue(self.pump.live_turn(first, "grant-1"))
+        self.assertTrue(self.pump.live_turn(first, "grant-1"))
+        self.assertEqual(self.pump.db.execute("SELECT count(*) FROM wn_outbox").fetchone()[0], 0)
+        self.assertFalse(self.phone.posts)
+
+        self.assertTrue(self.pump.stage(first, "grant-1", "final reply"))
+        self.assertFalse(self.pump.live_turn(first, "grant-1"))
+        self.assertFalse(self.pump.stage(first, "grant-1", "duplicate final"))
+        self.reply.return_value = None
+        pending.set_result(None)
+        self.pump.step()
+        self.assertEqual([(req["reply_to_event_id"], req["content"]["text"]) for _, req in self.phone.posts],
+                         [(first["event_id"], "final reply")])
+
+    def test_progress_stops_when_turn_expires_completes_rebinds_or_stops(self):
+        events = [self.phone.add() for _ in range(3)]
+        expired, complete, alive = Future(), Future(), Future()
+        self.reply.side_effect = [expired, complete, alive]
+        stop = threading.Event()
+        for event in events:
+            self.pump.step(stop)
+            self.assertTrue(self.pump.live_turn(event, "grant-1"))
+        with self.pump.db:
+            self.pump.db.execute("UPDATE wn_inbox SET expires=0 WHERE seq=?", (events[0]["seq"],))
+        complete.set_result(None)
+        self.assertFalse(self.pump.live_turn(events[0], "grant-1"))
+        self.assertFalse(self.pump.live_turn(events[1], "grant-1"))
+        self.assertTrue(self.pump.live_turn(events[2], "grant-1"))
+        original = self.phone.binding
+        self.phone.binding = Device(epoch=2).binding
+        self.assertFalse(self.pump.live_turn(events[2], "grant-1"))
+        self.phone.binding = original
+        self.assertTrue(self.pump.live_turn(events[2], "grant-1"))
+        stop.set()
+        self.assertFalse(self.pump.live_turn(events[2], "grant-1"))
 
     def test_stage_is_atomic_and_one_shot_across_restart(self):
         event = self.phone.add()

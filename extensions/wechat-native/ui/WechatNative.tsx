@@ -542,8 +542,234 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
         {error && <p className="mt-3 text-xs text-destructive" role="alert">{error}</p>}
         {notice && <p className="mt-3 text-xs text-primary" role="status">{notice}</p>}
       </section>
-      {showManager && <Manager key={status?.account_id || 'legacy'} />}
+      {showManager && (
+        <>
+          <Manager key={status?.account_id || 'legacy'} />
+          <ProgressPanel key={'progress:' + (status?.account_id || 'legacy')} route={route} stillTargeted={stillTargeted} />
+        </>
+      )}
     </>
+  )
+}
+
+const progressPath = '/api/plugins/wechat_native/progress?profile=default'
+const progressModes = [
+  { value: 'off', label: '关闭', help: '只发送最终回复。' },
+  { value: 'simple', label: '简洁模式', help: '等待超过设定时间时只提示一次。' },
+  { value: 'smart', label: '智能模式', help: '长任务按实际阶段适量提示。' },
+  { value: 'detailed', label: '详细模式', help: '提示主要阶段，相同阶段合并。' }
+] as const
+type ProgressMode = typeof progressModes[number]['value']
+type ProgressSettings = {
+  dm_mode: ProgressMode; group_mode: ProgressMode; delay_seconds: number; interval_seconds: number
+  show_stage: boolean; quote_groups: boolean; typing: boolean
+}
+type ProgressStatus = {
+  settings: ProgressSettings
+  active: { chat_type: 'dm' | 'group'; stage: string; elapsed_seconds: number }[]
+  typing_available: boolean
+}
+type ProgressDraft = Omit<ProgressSettings, 'delay_seconds' | 'interval_seconds'> & {
+  delay_seconds: string; interval_seconds: string
+}
+
+function toProgressDraft(settings: ProgressSettings): ProgressDraft {
+  return { ...settings, delay_seconds: String(settings.delay_seconds), interval_seconds: String(settings.interval_seconds) }
+}
+
+function within(value: number, min: number, max: number) {
+  return Number.isInteger(value) && value >= min && value <= max
+}
+
+function readProgress(value: ProgressStatus): ProgressStatus {
+  const s = value?.settings
+  if (!s || !progressModes.some(mode => mode.value === s.dm_mode) ||
+      !progressModes.some(mode => mode.value === s.group_mode) || !within(s.delay_seconds, 3, 120) ||
+      !within(s.interval_seconds, 10, 300) || [s.show_stage, s.quote_groups, s.typing, value.typing_available]
+        .some(flag => typeof flag !== 'boolean') || !Array.isArray(value.active)) throw new Error()
+  const { dm_mode, group_mode, delay_seconds, interval_seconds, show_stage, quote_groups, typing } = s
+  const active = value.active.filter(item => (item?.chat_type === 'dm' || item?.chat_type === 'group') &&
+    typeof item.stage === 'string' && item.stage.length > 0 && item.stage.length <= 48 &&
+    Number.isSafeInteger(item.elapsed_seconds) && item.elapsed_seconds >= 0)
+  return { settings: { dm_mode, group_mode, delay_seconds, interval_seconds, show_stage, quote_groups, typing },
+    typing_available: value.typing_available, active }
+}
+
+function ProgressPanel({ route, stillTargeted }: { route: string | null; stillTargeted: () => boolean }) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const [view, setView] = useState<{ snapshot: ProgressStatus; draft: ProgressDraft }>()
+  const [readError, setReadError] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const writing = useRef(false)
+  const generation = useRef(0)
+  const mount = useRef(0)
+
+  const request = useCallback(async (body?: ProgressSettings) => {
+    if (!stillTargeted()) throw new Error()
+    return readProgress(await hermesApiAs<ProgressStatus>({ connectionId: route, profile: 'default' }, {
+      path: progressPath, method: body ? 'POST' : 'GET', body, timeoutMs: 6000
+    }))
+  }, [route, stillTargeted])
+
+  const apply = useCallback((snapshot: ProgressStatus, saved = false) => {
+    setView(previous => ({ snapshot, draft: saved || !previous ||
+      JSON.stringify(previous.draft) === JSON.stringify(toProgressDraft(previous.snapshot.settings))
+      ? toProgressDraft(snapshot.settings) : previous.draft }))
+  }, [])
+
+  useEffect(() => () => { mount.current++ }, [])
+
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      if (!active || !stillTargeted()) return
+      const current = generation.current
+      const accepts = () => active && current === generation.current && !writing.current && stillTargeted()
+      if (!writing.current) {
+        try {
+          const next = await request()
+          if (accepts()) { apply(next); setReadError(false) }
+        } catch {
+          if (accepts()) setReadError(true)
+        }
+      }
+      if (active) timer = setTimeout(poll, 5000)
+    }
+    void poll()
+    return () => { active = false; clearTimeout(timer) }
+  }, [apply, open, request, stillTargeted])
+
+  function edit<K extends keyof ProgressDraft>(key: K, value: ProgressDraft[K]) {
+    setView(previous => previous && { ...previous, draft: { ...previous.draft, [key]: value } })
+    setNotice('')
+    setError('')
+  }
+
+  const draft = view?.draft
+  const dirty = view && JSON.stringify(draft) !== JSON.stringify(toProgressDraft(view.snapshot.settings))
+  const valid = draft && within(Number(draft.delay_seconds), 3, 120) && within(Number(draft.interval_seconds), 10, 300)
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!draft || !dirty || !valid || writing.current || !stillTargeted()) return
+    const current = mount.current
+    const accepts = () => current === mount.current && stillTargeted()
+    writing.current = true
+    generation.current++
+    setSaving(true)
+    setNotice('')
+    setError('')
+    try {
+      const next = await request({ ...draft, delay_seconds: Number(draft.delay_seconds), interval_seconds: Number(draft.interval_seconds) })
+      if (!accepts()) return
+      apply(next, true)
+      setReadError(false)
+      setNotice('设置已保存。')
+    } catch {
+      if (accepts()) setError('暂时无法确认是否保存。请核对设置后再试。')
+    } finally {
+      writing.current = false
+      if (accepts()) setSaving(false)
+    }
+  }
+
+  const activeTasks = view?.snapshot.active ?? []
+  return (
+    <details className="mt-5 min-w-0 rounded-xl border border-border bg-background text-sm text-foreground"
+      onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:outline-primary">
+        <span className="ml-1 inline-flex flex-wrap items-center gap-x-2 gap-y-1 align-middle">
+          <span className="font-semibold">工作状态提示</span>
+          <span className={caption}>管理微信等待提示并查看当前任务</span>
+        </span>
+      </summary>
+      {open && (
+        <div className="grid min-w-0 gap-4 border-t border-border p-4">
+          <section aria-label="当前微信任务" className="min-w-0 rounded-lg bg-muted/40 px-3 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h5 className="mr-auto text-xs font-semibold">当前任务</h5>
+              <span aria-live="polite" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                <StatusDot tone={readError ? 'warn' : activeTasks.length ? 'good' : 'muted'} />
+                {readError ? '暂时无法刷新' : !view ? '正在读取…' : activeTasks.length ? activeTasks.length + ' 项进行中' : '暂无进行中的微信任务'}
+              </span>
+            </div>
+            {!readError && activeTasks.length > 0 && (
+              <ul className="mt-1 max-h-44 divide-y divide-border overflow-auto" aria-label="任务列表">
+                {activeTasks.map((task, index) => (
+                  <li className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-2 text-xs" key={index}>
+                    <span className="rounded border border-border bg-background px-1.5 py-0.5 text-muted-foreground">{task.chat_type === 'dm' ? '私聊' : '群聊'}</span>
+                    <span className="min-w-0 flex-1 break-words font-medium">{task.stage}</span>
+                    <span className="tabular-nums text-muted-foreground">{task.elapsed_seconds} 秒</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          {!view && readError && <p className={caption} role="alert">暂时无法读取设置。请确认微信插件和 WebUI 已更新。</p>}
+          {draft && view && (
+            <form className="grid min-w-0 gap-3" onSubmit={save}>
+              <fieldset className="grid min-w-0 gap-3" disabled={saving}>
+                <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                  {(['dm_mode', 'group_mode'] as const).map(field => (
+                    <div className="grid min-w-0 gap-1" key={field}>
+                      <label className="text-xs font-medium" htmlFor={id + '-' + field}>
+                        {field === 'dm_mode' ? '私聊文字提示' : '群聊文字提示'}
+                      </label>
+                      <select aria-describedby={id + '-' + field + '-help'} className={selectClass} id={id + '-' + field}
+                        onChange={e => edit(field, e.currentTarget.value as ProgressMode)} value={draft[field]}>
+                        {progressModes.map(mode => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+                      </select>
+                      <p className={caption} id={id + '-' + field + '-help'}>{progressModes.find(mode => mode.value === draft[field])?.help}</p>
+                    </div>
+                  ))}
+                  {([{ field: 'delay_seconds', label: '首次提示延迟（秒）', min: 3, max: 120 },
+                    { field: 'interval_seconds', label: '后续最小间隔（秒）', min: 10, max: 300 }] as const)
+                    .map(({ field, label, min, max }) => (
+                      <label className="grid min-w-0 gap-1 text-xs font-medium" key={field}>
+                        {label}
+                        <Input className="w-full min-w-0 tabular-nums" min={min} max={max} required step={1} type="number"
+                          onChange={e => edit(field, e.currentTarget.value)} value={draft[field]} />
+                      </label>
+                    ))}
+                </div>
+                <div className="divide-y divide-border rounded-lg border border-border px-3">
+                  {([{ field: 'typing', label: '私聊原生「正在输入」', help: view.snapshot.typing_available
+                    ? '息屏私聊会尝试短暂显示，持续时间由微信决定。' : '当前手机暂未提供原生输入提示，文字提示仍可用。' },
+                  { field: 'show_stage', label: '显示具体任务类型', help: '例如「正在查询资料」。关闭时统一显示「正在处理」。' },
+                  { field: 'quote_groups', label: '群聊引用原消息', help: '让群友知道提示对应哪一条 @。群聊仍遵守现有原群回复授权。' }] as const)
+                    .map(({ field, label, help }) => (
+                      <div className="flex min-w-0 items-center justify-between gap-3 py-2.5" key={field}>
+                        <div className="min-w-0">
+                          <label className="text-xs font-medium" htmlFor={id + '-' + field}>{label}</label>
+                          <p className={caption} id={id + '-' + field + '-help'}>{help}</p>
+                        </div>
+                        <Switch aria-describedby={id + '-' + field + '-help'} checked={draft[field]} disabled={saving}
+                          id={id + '-' + field} onCheckedChange={checked => edit(field, checked)} size="xs" />
+                      </div>
+                    ))}
+                </div>
+              </fieldset>
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <div className="mr-auto text-xs" aria-live="polite">
+                  {error ? <p className="text-destructive" role="alert">{error}</p> : notice ?
+                    <p className="text-primary">{notice}</p> : dirty ? <p className={caption}>有未保存的设置。</p> : null}
+                </div>
+                {dirty && (
+                  <Button disabled={saving} onClick={() => { setView({ ...view, draft: toProgressDraft(view.snapshot.settings) }); setError(''); setNotice('') }}
+                    size="sm" type="button" variant="ghost">还原</Button>
+                )}
+                <Button disabled={saving || !dirty || !valid} loading={saving} size="sm" type="submit">保存设置</Button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+    </details>
   )
 }
 

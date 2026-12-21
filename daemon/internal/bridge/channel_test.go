@@ -158,6 +158,9 @@ type hookResponse struct {
 	VoiceText                             bool                  `json:"voice_text"`
 	QuoteMessageID                        string                `json:"quote_message_id"`
 	Favorites                             bool                  `json:"favorites"`
+	Typing                                bool                  `json:"typing"`
+	Active                                *bool                 `json:"active"`
+	Expires                               int64                 `json:"expires"`
 	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`
 	Request                               nativeFavoriteRequest `json:"request"`
 }

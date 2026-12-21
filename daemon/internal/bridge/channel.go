@@ -35,6 +35,7 @@ type message struct {
 	Text                                           *string         `json:"text"`
 	NextCursor                                     string          `json:"next_cursor"`
 	Favorites                                      bool            `json:"favorites"`
+	Typing                                         bool            `json:"typing"`
 	Result                                         json.RawMessage `json:"result"`
 }
 type reply map[string]any
@@ -60,6 +61,8 @@ type peer struct {
 	favorite  *favoriteCall
 	lastExtra bool
 	nextScan  time.Time
+	typings   chan *typingCall
+	typing    *typingCall
 }
 
 var accountPattern = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -180,6 +183,9 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	if s.current != nil {
 		s.current.c.Close()
 	}
+	if s.bound != b {
+		s.typingLeases = nil
+	}
 	s.current = p
 	s.bound = b
 	s.last = time.Now().UTC()
@@ -188,6 +194,12 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	if p.m3 {
 		p.done = make(chan struct{})
 		p.directory = make(chan *directoryCall, 8)
+		if m.Typing {
+			p.typings = make(chan *typingCall)
+			if s.typingLeases == nil {
+				s.typingLeases = make(map[string]typingLease)
+			}
+		}
 		if m.M4 {
 			p.fetches = make(chan *fetchCall, 4)
 			p.phase2 = m.Phase2
@@ -198,9 +210,9 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 		}
 	}
 	s.power = "unverified"
-	log.Print("hook_bound_3240_999")
+	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
 	return reply{"op": "bound", "binding": b, "phase2": p.phase2, "voice_text": p.voiceText,
-		"favorites": p.favorites != nil, "pre_submit_failure": true}, nil
+		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil}, nil
 }
 
 func (p *peer) handle(ctx context.Context, m message) (reply, error) {
@@ -238,6 +250,15 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 	if p.page != nil || p.scan != nil || m.Op == "page" || m.Op == "incoming" {
 		defer s.mu.Unlock()
 		return p.completeRead(m)
+	}
+	if m.Op == "typing" {
+		defer s.mu.Unlock()
+		return p.completeTyping(m), nil
+	}
+	if p.typing != nil {
+		// A dropped typing reply must never hold up subsequent normal work.
+		p.typing.result <- model.ErrOffline
+		p.typing = nil
 	}
 	s.mu.Unlock()
 	if m.Op == "poll" {
