@@ -82,16 +82,17 @@ func (s *Service) Capabilities() []model.Capability {
 		list = append(list,
 			model.Capability{Name: "text", Direction: "receive"},
 			model.Capability{Name: "contacts", Direction: "read"},
+			model.Capability{Name: "owner_dm_direct", Direction: "send"},
 			model.Capability{Name: "room_members", Direction: "read"})
 		if s.current.fetches != nil {
 			for _, capability := range list {
-				if capability.Direction == "send" && capability.Name != "text" {
+				if capability.Direction == "send" && capability.MaxBytes > 0 {
 					capability.Direction = "receive"
 					list = append(list, capability)
 				}
 			}
 		}
-		if s.current.phase2 {
+		if s.current.support.Phase2 {
 			for _, direction := range []string{"send", "receive"} {
 				list = append(list,
 					model.Capability{Name: "video", Direction: direction, MaxBytes: media.MaxVideoBytes, MIMETypes: []string{"video/mp4"}},
@@ -104,7 +105,11 @@ func (s *Service) Capabilities() []model.Capability {
 		if s.current.typings != nil {
 			list = append(list, model.Capability{Name: "typing", Direction: "send"})
 		}
-		if s.current.roomMention {
+		if s.current.support.RoomMentionBatch {
+			list = append(list, model.Capability{Name: "room_mention_batch", Direction: "send"},
+				model.Capability{Name: "room_mention_cron", Direction: "send"})
+		}
+		if s.current.support.RoomMention {
 			list = append(list, model.Capability{Name: "room_mention", Direction: "send"})
 		}
 	}
@@ -151,11 +156,11 @@ func (s *Service) Submit(client, key string, r model.ActionRequest) (model.Actio
 			if r.Binding != s.bound {
 				return model.Action{}, false, model.ErrBinding
 			}
-			if s.current == nil || !s.current.roomMention {
-				return model.Action{}, false, model.ErrUnsupported
-			}
-			if time.Since(s.last) >= 14*time.Second {
+			if s.current == nil || time.Since(s.last) >= 14*time.Second {
 				return model.Action{}, false, model.ErrOffline
+			}
+			if !s.current.support.Supports(r) {
+				return model.Action{}, false, model.ErrUnsupported
 			}
 			a, replay, err := s.SubmitReady(client, key, r, true)
 			if err == nil && !replay {
@@ -165,7 +170,7 @@ func (s *Service) Submit(client, key string, r model.ActionRequest) (model.Actio
 		}
 		if model.RequiresPhase2(r.Content.Type) {
 			s.mu.Lock()
-			legacy := s.current != nil && !s.current.phase2
+			legacy := s.current != nil && !s.current.support.Phase2
 			s.mu.Unlock()
 			if legacy {
 				return model.Action{}, false, model.ErrUnsupported
@@ -209,7 +214,7 @@ func (s *Service) Reconcile(client string, b model.Binding, id string) (model.Ac
 	}
 	if w.Request.Content.Type == "mention" {
 		s.mu.Lock()
-		recoverable := s.current != nil && s.current.roomMention
+		recoverable := s.current != nil && s.current.support.Supports(w.Request)
 		s.mu.Unlock()
 		if !recoverable {
 			return a, model.ErrUnsupported

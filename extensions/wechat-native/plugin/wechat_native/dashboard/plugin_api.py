@@ -22,7 +22,7 @@ from _wn_dashboard.core.access import _person, _label
 from _wn_dashboard.hermes.activation import enabled, configured, pairing
 from _wn_dashboard.hermes.progress_store import ProgressStore, validate_settings
 from _wn_dashboard.hermes.dispatch import owner_id
-from _wn_dashboard.hermes import delivery_policy, pairing_manager as manager
+from _wn_dashboard.hermes import delivery_policy, mcp_auth, pairing_manager as manager
 
 
 def scope(request: Request, response: Response):
@@ -62,6 +62,7 @@ class FriendLookup(BaseModel):
 
 
 class Lookup(FriendLookup):
+    q: str = Field(default="", max_length=256)
     cursor: str = Field(default="", max_length=256)
 
 
@@ -113,8 +114,6 @@ def contacts(change: FriendLookup):
 
 @business.post("/delivery/targets")
 def delivery_targets(change: Lookup):
-    if not change.q.strip() or any(ord(c) < 32 for c in change.q):
-        raise HTTPException(400, "请提供好友或群聊搜索词")
     service = Service()
     admin = owner_id(service)
     page = service.phone.contacts(change.q.strip(), cursor=change.cursor, limit=50)
@@ -244,6 +243,49 @@ def get_delivery_policy():
 async def save_delivery_policy(request: Request):
     fields = await _fields(request, binding_token=str, enabled=bool)
     return await run_in_threadpool(_delivery_snapshot, **fields)
+
+
+def _mcp_owner(request: Request):
+    from _wn_dashboard.compat import native
+    _progress_owner(request)
+    # Only the signed-in Webapp, Desktop or private plugin-host IPC should
+    # issue a bearer credential, never an agent turn or a delegated process.
+    if not native.admitted_for_sensitive_route(request) or not mcp_auth.standalone_context():
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+    try:
+        manager.owner_home()
+    except manager.Problem:
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE) from None
+
+
+def _mcp_snapshot(**change):
+    try:
+        view = mcp_auth.snapshot(Service(), **change)
+        # The raw credential is shown only on the owner's issuance response.
+        # Never project the stored record, a previous token or arbitrary metadata.
+        result = {'enabled': view['enabled'], 'binding_token': view['binding_token']}
+        if change.get('action') == 'issue':
+            result['token'] = view['token']
+        return result
+    except mcp_auth.PolicyError as exc:
+        if str(exc) == 'mcp_authorization_changed':
+            raise HTTPException(409, 'mcp_authorization_changed', headers=_PRIVATE) from None
+    except (AccessError, PhoneError, KeyError, TypeError, OSError, ValueError, RuntimeError):
+        pass
+    raise HTTPException(503, 'mcp_authorization_unavailable', headers=_PRIVATE)
+
+
+@business.get('/delivery/mcp', dependencies=[Depends(_mcp_owner)])
+def get_owner_mcp():
+    return _mcp_snapshot()
+
+
+@business.post('/delivery/mcp', dependencies=[Depends(_mcp_owner)])
+async def change_owner_mcp(request: Request):
+    fields = await _fields(request, binding_token=str, action=str)
+    if fields['action'] not in ('issue', 'revoke') or not re.fullmatch('[0-9a-f]{64}', fields['binding_token']):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+    return await run_in_threadpool(_mcp_snapshot, **fields)
 
 
 def _progress_snapshot(settings=None):

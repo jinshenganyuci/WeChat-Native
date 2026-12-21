@@ -17,30 +17,77 @@ import wechat_native
 
 
 _MODULE = "wechat_native.hermes.mcp_server"
-_SEND = "wechat_prepare_send"
-_SCHEDULE = "wechat_prepare_schedule"
 _FIXTURE = r"""
+# Isolated child process. Use the installed plugin, a real temporary owner grant,
+# the actual SDK, dispatcher and journal. Only phone I/O is simulated.
+import json
 import os
+from pathlib import Path
 import runpy
-import sys
-from types import ModuleType
+import shutil
+import subprocess
+from unittest.mock import patch
 
-fake = ModuleType('wechat_native.hermes.proactive')
-responses = iter((
-    dict(action='send', target='日报群', text='在', media=['/workspace/test.txt'], member='测试成员'),
-    dict(action='send', target='文件传输助手'),
-    dict(action='schedule', target='日报群', schedule='0 9 * * *', prompt='整理报告'),
-))
+from wechat_native.hermes import mcp_auth
+from wechat_native.hermes.phone import Phone
+from wechat_native.hermes.service import Service
 
-def prepare_draft(args):
-    # Both Python and file-descriptor writes are excluded from the MCP stream.
-    print('not an MCP message', flush=True)
+home = Path(os.environ['HERMES_HOME'])
+device = home / 'device'
+state = home / 'state'
+for path in (device, state):
+    path.mkdir(mode=0o700)
+(home / 'config.yaml').write_text(json.dumps({'plugins': {'enabled': ['wechat_native']},
+    'platforms': {'wechat_native': {'enabled': True}}}))
+(home / 'example.sh').write_text('fixture')
+os.environ.update(WN_ENABLED='1', WN_DEVICE=str(device), WN_STATE=str(state),
+                  WN_ENDPOINT='https://phone.invalid', WN_DELIVERY_SCOPE='confirmed')
+(device / 'binding.json').write_text(json.dumps(dict(ledger_id='test', installation_id='demo',
+                                                  account_id='fixture', binding_epoch=3)))
+(device / 'delivery.key').write_text(os.urandom(32).hex())
+(device / 'delivery.key').chmod(0o600)
+subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+                '-nodes', '-subj', '/CN=fixture.invalid', '-days', '1', '-out', 'client.pem',
+                '-keyout', 'client.key'], cwd=device, check=True, stderr=subprocess.DEVNULL)
+shutil.copyfile(device / 'client.pem', device / 'ca.pem')
+service = Service()
+with (patch.object(service.access, '_sync'), patch.object(service.access, '_replace'),
+      patch.object(service.access, '_contact', return_value=('测试', ''))):
+    service.access.owner('wxid_test')
+view = mcp_auth.snapshot(service)
+issued = mcp_auth.snapshot(service, action='issue', binding_token=view['binding_token'])
+os.environ['WN_MCP_OWNER_TOKEN'] = issued['token']
+
+def entry(uid, name):
+    room = uid.endswith('@chatroom')
+    return dict(target=dict(type='room' if room else 'contact', id=uid), nickname=name, is_friend=not room)
+
+def query(rows, q):
+    return {'items': [r for r in rows if not q or q in (r['target']['id'], r['nickname'])]}
+
+def submit(self, key, request):
+    assert 'WN_MCP_OWNER_TOKEN' not in os.environ
+    assert request['delivery']['channel'] == 'webui' and request['delivery']['owner_id'] == 'wxid_test'
+    assert len(request['delivery']['signature']) == 64
+    # Neither Python prints nor descriptor writes may enter the MCP wire.
+    print('internal service message', flush=True)
     os.write(1, b'not a protocol message either\n')
-    assert args == next(responses)
-    return dict(state='draft', draft_id='d' * 24, message='待 Hermes 确认。')
+    action = 'a_' + os.urandom(16).hex()
+    with (home / 'calls.jsonl').open('a') as stream:
+        print(json.dumps([request['target']['id'],request['content']]), file=stream)
+    return dict(binding=self.binding, action_id=action, state='sent')
 
-fake.prepare_draft = prepare_draft
-sys.modules[fake.__name__] = fake
+def upload(self, path, kind, filename, *, sha256, checkpoint, **kwargs):
+    assert path.read_bytes() == b'fixture'
+    upload_id = os.urandom(16).hex()
+    checkpoint('u_' + upload_id)
+    return dict(type=kind, media_id='m_' + upload_id, sha256=sha256)
+
+Phone.contacts = lambda self, q='', **kw: query([entry('120@chatroom', '星河'), entry('wxid_l', '小李')], q)
+Phone.members = lambda self, room, q='', **kw: query([entry('wxid_a', '小王'), entry('wxid_b', '小吴')], q)
+Phone.require_capability = lambda *a, **kw: True
+Phone.submit = submit
+Phone.upload_media = upload
 runpy.run_module('wechat_native.hermes.mcp_server', run_name='__main__')
 """
 
@@ -57,6 +104,7 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory(prefix="wn-mcp-fixture-") as home, fail_after(90):
             # Hermes may adjust its own PYTHONPATH after plugin discovery.
             plugin = Path(wechat_native.__file__).resolve().parents[1]
+            self.home = Path(home)
             params = StdioServerParameters(command=sys.executable, args=["-B", "-P", *args], env={
                 "PYTHONPATH": os.pathsep.join([str(plugin), "/opt/hermes"]), "HERMES_HOME": home, "WN_OWNER_HOME": home,
                 "WN_MCP_ENABLED": "1" if enabled else "0",
@@ -78,47 +126,65 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.structured_content, payload)
         return payload
 
-    async def test_project_entry_point_lists_only_drafts_and_denies_unconfigured_call(self):
-        async with self.client("-m", _MODULE) as client:
+    async def test_entry_point_requires_a_client_capability_even_with_the_old_flag(self):
+        async with self.client("-m", _MODULE, enabled=True) as client:
             tools = {item.name: item.input_schema for item in (await client.list_tools()).tools}
-            self.assertEqual(set(tools), {_SEND, _SCHEDULE})
-            self.assertEqual(set(tools[_SEND]["properties"]), {"target", "text", "media", "member"})
-            self.assertEqual(set(tools[_SCHEDULE]["properties"]), {"target", "schedule", "prompt", "name"})
+            self.assertEqual(set(tools), {"send", "search", "members", "schedule",
+                                          "wechat_prepare_send", "wechat_prepare_schedule"})
+            self.assertEqual(set(tools["send"]["properties"]), {
+                "target", "targets", "text", "media", "member", "members", "request_id"})
+            self.assertEqual(set(tools["schedule"]["required"]), {"schedule", "prompt"})
             self.assertTrue(all(schema["additionalProperties"] is False for schema in tools.values()))
-
-            result = await client.call_tool(_SEND, {"target": "fixture", "text": "private fixture"})
-            self.assertFalse(result.is_error)
-            self.assertEqual(self.data(result)["state"], "denied")
-            self.assertIn("尚未为主智能体启用", self.data(result)["message"])
-            self.assertNotIn("private fixture", str(result))
-
-    async def test_stdio_rejects_forged_authority_and_passes_only_expected_values(self):
-        async with self.client("-c", _FIXTURE, enabled=True) as client:
-            for name in ("send", "search", "members", "schedule", "mcp__wechat_native__send"):
-                result = await client.call_tool(name, {"target": "日报群", "text": "private fixture"})
+            for action, args in (("send", {"target": "fixture", "text": "private fixture"}),
+                                 ("search", {}), ("members", {"target": "fixture"}),
+                                 ("schedule", {"schedule": "1h", "prompt": "private fixture"}),
+                                 ("wechat_prepare_send", {"target": "fixture", "text": "private fixture"})):
+                result = await client.call_tool(action, args)
                 self.assertTrue(result.is_error)
                 self.assertEqual(self.data(result)["state"], "denied")
+                self.assertIn("凭据", self.data(result)["message"])
                 self.assertNotIn("private fixture", str(result))
-            for key in ("confirmation", "confirmed", "session", "actor", "action"):
-                with self.subTest(key=key):
-                    result = await client.call_tool(_SEND, {"target": "日报群", key: "validation fixture"})
-                    self.assertTrue(result.is_error)
-                    self.assertEqual(self.data(result)["state"], "denied")
-                    self.assertNotIn("validation fixture", str(result))
-            result = await client.call_tool(_SEND, {"target": "日报群", "media": [42]})
-            self.assertTrue(result.is_error)
-            result = await client.call_tool(_SCHEDULE, {"target": "日报群", "schedule": "0 9 * * *"})
-            self.assertTrue(result.is_error)
 
-            for tool, args in (
-                (_SEND, dict(target="日报群", text="在", media=["/workspace/test.txt"], member="测试成员")),
-                (_SEND, dict(target="文件传输助手", media=None, member=None)),
-                (_SCHEDULE, dict(target="日报群", schedule="0 9 * * *", prompt="整理报告")),
-            ):
-                with self.subTest(tool=tool, args=args):
-                    result = await client.call_tool(tool, args)
-                    self.assertFalse(result.is_error)
-                    self.assertEqual(self.data(result), {"state": "draft", "draft_id": "d" * 24, "message": "待 Hermes 确认。"})
+    async def test_stdio_owner_direct_send_directory_mentions_files_retries_and_forgery(self):
+        async with self.client("-c", _FIXTURE) as client:
+            log = self.home / "calls.jsonl"
+
+            async def ok(action, **args):
+                result = await client.call_tool(action, args)
+                data = self.data(result)
+                self.assertFalse(result.is_error, data)
+                return data
+
+            for key in ("confirmation", "confirmed", "session", "actor", "action", "owner", "token", "signature"):
+                with self.subTest(key=key):
+                    result = await client.call_tool("send", {"target": "星河", key: "private fixture"})
+                    self.assertTrue(result.is_error)
+                    self.assertEqual(self.data(result)["code"], "invalid_argument")
+                    self.assertNotIn("private fixture", str(result))
+            for kwargs in ({"target": "星河", "media": [42]}, {"target": "星河", "members": [None]},
+                           {"target": {"owner": True}}, {"targets": [1]}, {"text": "no target"}):
+                self.assertTrue((await client.call_tool("send", kwargs)).is_error)
+            self.assertTrue((await client.call_tool("schedule", {"target": "星河", "schedule": "1h"})).is_error)
+            self.assertEqual(len((await ok("search"))["items"]), 2)
+            self.assertEqual(len((await ok("members", target="星河"))["items"]), 2)
+            bad_file = await client.call_tool('send', {'target': '星河', 'media': [str(self.home / 'gone.sh')]})
+            self.assertTrue(bad_file.is_error)
+            self.assertEqual(self.data(bad_file)['state'], 'failed')
+            self.assertIn('附件', self.data(bad_file)['message'])
+            self.assertFalse(log.exists())
+            # A real .sh attachment reaches the phone stub as an ordinary file.
+            args = dict(target="星河", media=[str(self.home / "example.sh")], request_id="download")
+            for _ in range(2):
+                self.assertEqual((await ok("send", **args))["state"], "sent")
+            for _ in range(2):
+                self.assertEqual((await ok("send", target="星河", text="补充说明"))["state"], "sent")
+            self.assertEqual((await ok("send", target=["星河", "小李"], text="通知"))["state"], "sent")
+            self.assertEqual((await ok("send", targets=["星河"], members=["小王", "小吴"], text="更新"))["state"], "sent")
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual([row[0] for row in calls], ["120@chatroom"] * 4 + ["wxid_l", "120@chatroom"])
+            self.assertEqual([row[1]["type"] for row in calls], ["file", "text", "text", "text", "text", "mention"])
+            self.assertEqual(calls[-1][1]["member_ids"], ["wxid_a", "wxid_b"])
+            self.assertFalse((self.home / "state" / "send-approval.sqlite").exists())
 
 
 @unittest.skipUnless(os.getenv("WECHAT_NATIVE_TEST_HERMES") == "1", "requires isolated Hermes with the MCP SDK")
@@ -177,6 +243,23 @@ class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("action", schemas[action]["properties"])
             self.assertEqual(native.call_count, len(cases))
 
+    async def test_wire_accepts_dynamic_jobs_multi_targets_mentions_and_full_payloads(self):
+        from wechat_native.hermes import proactive
+
+        cases = [
+            ('search', {}), ('members', {'target': '星河'}),
+            ('send', dict(target=['星河', '月海'], member=['小王', '小李'], text='文' * 32001,
+                          media=[f'/workspace/{i}.txt' for i in range(11)])),
+            ('send', dict(targets=['星河', '月海'], members=['小王', '小李'], request_id='更新')),
+            ('schedule', dict(schedule='1h', prompt='查看频道，有更新就按内容选人，群里 @ 相关成员')),
+            ('schedule', dict(schedule='0 9 * * *', prompt='汇总', targets=['星河', '小吴'])),
+        ]
+        with patch.object(proactive, '_tool', return_value='{"state":"fixture"}') as native:
+            for action, args in cases:
+                self.assertEqual(self.call(action, args), {'state': 'fixture'})
+                native.assert_called_with(dict(args, action=action))
+            self.assertEqual(native.call_count, len(cases))
+
     async def test_concurrent_gui_and_cron_calls_keep_live_context_separate(self):
         from wechat_native.hermes import proactive
 
@@ -205,9 +288,9 @@ class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(proactive, "_tool") as native:
             for key in ("actor", "action", "confirmation", "session", "job_id", "owner", "signature"):
                 result = self.call("send", {**args, key: "spoof"})
-                self.assertEqual(result["state"], "denied")
+                self.assertEqual(result["code"], "invalid_argument")
                 self.assertNotIn("private fixture", str(result))
-            self.assertEqual(self.call("members", {"target": "群", "member": None})["state"], "denied")
+            self.assertEqual(self.call("members", {"target": "群", "member": 42})["code"], "invalid_argument")
             native.assert_not_called()
         # A caller without a current GUI admission or signed job cannot gain
         # authority via the handler's out-of-band Hermes kwargs either.

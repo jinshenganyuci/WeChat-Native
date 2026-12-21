@@ -261,11 +261,11 @@ class PhoneTests(unittest.TestCase):
                      origin_event_id="", secret=bytes([161]) * 32)
         with self.assertRaises(PhoneError):
             self.phone.submit("key", request)
-        for attempt in ({"channel": "cron"}, {"confirmation": ""}):
+        for attempt in ({"channel": "forged"}, {"confirmation": ""}):
             with self.assertRaises(PhoneError):
                 self.phone.submit_delivery("key", request, **{**proof, **attempt})
         for update in ({"target": {"type": "contact", "id": "wxid_member"}},
-                       {"offline_policy": "queue_until_deadline"}, {"depends_on_action_id": "other"},
+                       {"offline_policy": "queue_until_deadline"}, {"depends_on_action_id": "invalid/id"},
                        {"content": {**request["content"], "type": "text"}},
                        {"content": {**request["content"], "member_id": "all"}}):
             with self.assertRaises(PhoneError):
@@ -278,6 +278,44 @@ class PhoneTests(unittest.TestCase):
         self.assertEqual(sent["content"], request["content"])
         self.assertRegex(sent["delivery"]["signature"], "^[a-f0-9]{64}$")
         self.conn.request.assert_called_once()
+
+    def test_batch_and_cron_mention_preserve_members_and_authenticated_dependency(self):
+        request = {"action": "send", "binding": BINDING, "target": {"type": "room", "id": "123@chatroom"},
+                   "content": {"type": "mention", "member_ids": ["wxid_a", "wxid_b"], "text": "@甲\u2005@乙\u2005"},
+                   "offline_policy": "reject", "deadline": "2027-01-15T08:00:00+00:00", "depends_on_action_id": "act"}
+        proof = dict(channel="cron", owner_id="wxid_owner", confirmation="b" * 64,
+                     origin_event_id="", secret=bytes([161]) * 32)
+        for invalid in ({"member_ids": []}, {"member_ids": ["wxid_a"]}, {"member_ids": ["wxid_a", "wxid_a"]},
+                        {"member_id": "wxid_a"}, {"text": "@乙\u2005"}, {"text": "@甲\u2005@乙\u2005" + "x" * 8000},
+                        {"member_ids": ["wxid_a", "Everyone"]}, {"member_ids": ["wxid_a", "invalid\nid"]},
+                        {"member_ids": ["wxid_a", "all"]}, {"type": "text"}):
+            with self.subTest(change=invalid.keys()), self.assertRaises(PhoneError):
+                self.phone.submit_delivery("key", dict(request, content=dict(request["content"], **invalid)), **proof)
+        self.conn.request.assert_not_called()
+        self.reply(ACTION, status=202)
+        self.assertEqual(self.phone.submit_delivery("key", request, **proof), ACTION)
+        _, body = self.request("POST", "actions", bound=False)
+        sent = json.loads(body)
+        self.assertEqual(sent["content"], request["content"])
+        self.assertEqual(sent["delivery"]["channel"], "cron")
+        self.assertEqual(sent["depends_on_action_id"], "act")
+        self.assertRegex(sent["delivery"]["signature"], "^[a-f0-9]{64}$")
+
+    def test_new_phone_capabilities_are_advertised_individually(self):
+        ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
+        for kind in ("room_mention_batch", "room_mention_cron", "owner_dm_direct"):
+            item = {"name": kind, "direction": "send", "enabled": True}
+            self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [item]})]
+            with self.assertRaises(PhoneError):
+                self.phone.require_capability(kind, "receive")
+            self.assertEqual(self.phone.require_capability(kind, "send"), item)
+
+    def test_only_public_phone_rejection_codes_are_returned_for_delivery(self):
+        for header, expected in (("invalid_content", "invalid_content"), ("secret-raw-detail", "http")):
+            self.reply({}, status=422).headers["X-Error-Code"] = header
+            with self.assertRaises(PhoneError) as err:
+                self.phone.submit("key", {"delivery": {}, "action": "send"})
+            self.assertEqual(err.exception.code, expected)
 
     def typing_event(self):
         return {**EVENT, "data": {"direction": "incoming", "sender_id": "friend",

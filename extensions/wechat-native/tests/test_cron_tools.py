@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wechat_native import dispatch, proactive, routines, service
 from wechat_native.compat import native
@@ -30,8 +30,14 @@ class CronToolsTests(unittest.TestCase):
                                "nickname": name, "is_friend": True}
                               for key, name in self.directory.items() if q in (key, name)]}
 
+        def members(room, q, **_):
+            self.assertEqual(room, "555@chatroom")
+            people = {"wxid_lin": "小林", "wxid_zhou": "小周"}
+            return {"items": [{"target": {"id": key, "type": "contact"}, "nickname": name}
+                              for key, name in people.items() if q in (key, name, "")]}
+
         phone = NS(binding={"installation_id": "test", "account_id": "bound", "binding_epoch": 1},
-                   contacts=contacts, members=lambda *a, **kw: {"items": []})
+                   contacts=contacts, members=members, require_capability=Mock())
         self.service = NS(root=self.home, phone=phone, profiles=NS(root=self.home, path=lambda _: self.home),
                           access=NS(scope="test"), spool=Spool(self.home))
         self.enterContext(patch.object(service, "Service", return_value=self.service))
@@ -100,11 +106,9 @@ class CronToolsTests(unittest.TestCase):
         self.gui.assert_not_called()
         self.send.assert_called_once()
 
-    def test_gateway_context_and_no_updates(self):
+    def test_gateway_context_and_non_owner_profile(self):
         authority = NS(profile_id=str(self.home))
         with patch.dict(vars(native), current_execution=lambda: (authority, "session", self.jid, self.eid)):
-            self.assertEqual(self.call(text="[SILENT]").get("state"), "silent")
-            self.send.assert_not_called()
             self.assertEqual(self.call("小李").get("state"), "sent")
             self.send.assert_called_once()
             authority.profile_id = str(self.home / "other")
@@ -118,6 +122,7 @@ class CronToolsTests(unittest.TestCase):
             {"current_execution": lambda: (object(), "session", "d"*12, self.eid)},
             {"current_execution": lambda: (object(), "session", self.jid, "e"*32)},
             {"in_delegated_child": lambda **_: True}, {"fork_origin": lambda: True},
+            {"is_delegated_child_context": lambda: True},
             {"cancel_requested": lambda *_: True}, {"get_job": lambda *_: None},
             {"get_execution": lambda *_: None},
         ):
@@ -146,10 +151,80 @@ class CronToolsTests(unittest.TestCase):
                 self.assertIn("error", self.call())
         self.send.assert_not_called()
 
-    def test_model_cannot_redirect_to_another_user_or_group_or_former_friend(self):
-        for target in ("555@chatroom", "wxid_admin", "filehelper", "wxid_unknown"):
-            with self.subTest(target=target):
-                self.assertIn("error", self.call(target))
+    def test_one_execution_can_pick_multiple_friends_and_rooms_after_fetching_updates(self):
+        for route in ("local", "telegram:example", "wechat_native:wxid_friend"):
+            with self.subTest(route=route):
+                self.sign("wxid_friend", route=route)
+                self.send.reset_mock()
+                # The saved task directs semantic routing. It contains no WeChat
+                # keyphrase, recipient or literal model tool invocation.
+                self.job["prompt"] = "检查 TG 频道更新，按内容分流给负责同事和对应工作群。"
+                routines.bind(self.job, dashboard=True)
+                self.snapshot = deepcopy(self.job)
+                self.assertTrue(routines.owner_authorized(self.service, self.snapshot))
+                contact = cron_tools.run(dict(action="search", target="小李"))
+                self.assertEqual(contact["items"][0]["id"], "wxid_friend")
+                participants = cron_tools.run(dict(action="members", target="日报群"))
+                self.assertEqual([m["id"] for m in participants["items"]], ["wxid_lin", "wxid_zhou"])
+                self.assertEqual(self.call(["小李", "日报群"], text="有更新")["state"], "sent")
+                self.assertEqual(self.call("日报群", members=["小林", "小周"], text="请查收")["state"], "sent")
+                self.assertEqual(self.call("小李", text="已同步至工作群")["state"], "sent")
+                args = [c.kwargs for c in self.send.call_args_list]
+                self.assertEqual([a["target"] for a in args],
+                                 ["wxid_friend", "555@chatroom", "555@chatroom", "wxid_friend"])
+                self.assertEqual(list(args[2]["member_ids"]), ["wxid_lin", "wxid_zhou"])
+                self.assertEqual(len({a["operation"] for a in args}), 4)
+                self.assertTrue(all(a["source"] == "cron" and a["live"]() for a in args))
+        self.gui.assert_not_called()
+
+    def test_no_keyword_checks_and_unreadable_file_diagnostics(self):
+        self.assertEqual(self.call(text="明天的更新，请继续")['state'], "sent")
+        self.send.reset_mock()
+        result = self.call(media=[str(self.home / "workspace" / "missing.txt")])
+        self.assertNotEqual(result.get("state"), "sent")
+        message = json.dumps(result, ensure_ascii=False)
+        self.assertRegex(message, "文件|附件")
+        self.assertNotIn(cron_tools._DENIED, message)
+        self.send.assert_not_called()
+
+    def test_unknown_and_former_contacts_are_not_sent_or_reported_as_authority_errors(self):
         self.directory.pop("wxid_friend")
-        self.assertIn("error", self.call())
+        for target in ("wxid_unknown", "wxid_friend"):
+            with self.subTest(target=target):
+                result = self.call(target)
+                self.assertNotEqual(result.get("state"), "sent")
+                self.assertNotIn(cron_tools._DENIED, json.dumps(result, ensure_ascii=False))
+        self.send.assert_not_called()
+
+    def test_legacy_grants_keep_provenance_and_do_not_trust_a_forged_scope(self):
+        self.sign("wxid_friend", route="wechat_native:wxid_friend")
+        self.job[routines._AUTH] = routines._tag(self.service, "wxid_admin", "wxid_friend", self.job)
+        self.snapshot = deepcopy(self.job)
+        self.assertTrue(routines.owner_authorized(self.service, self.job))
+        self.assertEqual(routines.authorized_targets(self.service, self.job), {"wxid_friend"})
+        self.assertEqual(self.call("555@chatroom", members=["小林", "小周"])["state"], "sent")
+        self.assertEqual(self.call(["wxid_friend", "555@chatroom"])["state"], "sent")
+        self.assertEqual(self.send.call_count, 3)
+        self.job["prompt"] = "被其他人修改"
+        self.snapshot = deepcopy(self.job)
+        self.assertIn("error", self.call("小李"))
+        self.send.reset_mock()
+        self.sign("wxid_friend")
+        material = [routines._TOOLS, ["wxid_friend"]]
+        tag = routines._tag(self.service, "wxid_admin", material, self.job)
+        self.job[routines._TOOLS] = {"targets": ["wxid_friend"], "tag": tag}
+        self.snapshot = deepcopy(self.job)
+        self.assertTrue(routines.owner_authorized(self.service, self.job))
+        self.assertEqual(self.call("555@chatroom")["state"], "sent")
+        self.job[routines._TOOLS] = {"scope": "owner", "tag": tag}
+        self.snapshot = deepcopy(self.job)
+        self.assertIn("error", self.call("555@chatroom"))
+        self.send.assert_called_once()
+
+    def test_unsigned_tasks_and_schedule_recursion_are_rejected(self):
+        self.assertIn("error", cron_tools.run({"action": "schedule", "prompt": "hello", "schedule": "5m"}))
+        self.job.pop(routines._TOOLS)
+        self.snapshot = deepcopy(self.job)
+        for action in ("send", "search", "members"):
+            self.assertIn("error", cron_tools.run({"action": action, "target": "wxid_friend", "text": "hello"}))
         self.send.assert_not_called()

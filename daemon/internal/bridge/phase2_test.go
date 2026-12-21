@@ -56,7 +56,7 @@ func TestQuoteIPCAndRecovery(t *testing.T) {
 	}
 	poll := hookCommand(l.b, "poll", "")
 	prep := exchange(t, l.c, poll, "prepare")
-	if prep.ID != a.ActionID || prep.Content != r.Content || prep.Target != "alice" || !prep.Controlled || prep.QuoteMessageID != "9223372036854775807" {
+	if prep.ID != a.ActionID || !prep.Content.Equal(r.Content) || prep.Target != "alice" || !prep.Controlled || prep.QuoteMessageID != "9223372036854775807" {
 		t.Fatal("prepare did not use the authorized native source")
 	}
 	permit := exchange(t, l.c, hookCommand(l.b, "permit", a.ActionID), "permit")
@@ -110,7 +110,7 @@ func TestLateMediaQueryNeedsNoUpload(t *testing.T) {
 				t.Fatal(err)
 			}
 			q := exchange(t, l.c, hookCommand(l.b, "poll", ""), "query")
-			if q.Content != r.Content || q.Permit != w.Permit || q.Native != "101" || q.QuoteMessageID != "" {
+			if !q.Content.Equal(r.Content) || q.Permit != w.Permit || q.Native != "101" || q.QuoteMessageID != "" {
 				t.Fatal("expired upload prevented read-only receipt verification")
 			}
 			exchange(t, l.c, hookCommand(l.b, "permit", a.ActionID), "denied")

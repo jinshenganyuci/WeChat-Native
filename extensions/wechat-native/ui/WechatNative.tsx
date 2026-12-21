@@ -547,6 +547,9 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
           <Manager key={status?.account_id || 'legacy'} />
           {!loading && <DeliveryPanel key={JSON.stringify([status?.endpoint, status?.account_id])}
             route={route} stillTargeted={stillTargeted} />}
+          {!loading && status?.paired && !unavailable && (
+            <OwnerMcpPanel key={'owner-mcp:' + status.account_id} route={route} stillTargeted={stillTargeted} />
+          )}
           <ProgressPanel key={'progress:' + (status?.account_id || 'legacy')} route={route} stillTargeted={stillTargeted} />
         </>
       )}
@@ -562,7 +565,6 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
   const [open, setOpen] = useState(false)
   const [snapshot, setSnapshot] = useState<DeliveryPolicy>()
   const [refresh, setRefresh] = useState(0)
-  const [confirm, setConfirm] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const generation = useRef(0)
@@ -598,7 +600,6 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
     const accepts = () => generation.current === current && stillTargeted()
     writing.current = true
     setSaving(true)
-    setConfirm(false)
     setError('')
     try {
       const next = await request({ binding_token: snapshot.binding_token, enabled })
@@ -620,7 +621,7 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
         const next = event.currentTarget.open
         if (!next) {
           generation.current++
-          setSnapshot(undefined); setError(''); setConfirm(false); setSaving(false)
+          setSnapshot(undefined); setError(''); setSaving(false)
         }
         setOpen(next)
       }}>
@@ -632,22 +633,16 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <label className="text-xs font-medium" htmlFor={id}>允许主动投递到好友和群</label>
-              <p className={caption}>开启后，你本人在 Hermes 桌面端或网页版向默认智能体明确指定收件人和内容，即可直接发送消息或文件。</p>
+              <p className={caption}>你本人在 Hermes 桌面端或网页版的默认智能体中可以直接发送消息或文件，也可以沿用对话中提到的收件人。</p>
             </div>
             <Switch checked={snapshot?.enabled === true} disabled={!snapshot?.editable || saving} id={id}
-              onCheckedChange={enabled => enabled ? setConfirm(true) : void save(false)} size="xs" />
+              onCheckedChange={enabled => void save(enabled)} size="xs" />
           </div>
-          <p className={caption}>你在默认智能体创建的一次性或周期定时任务，可自动投递结果，也可在满足条件时调用微信工具或 MCP 发送，无需逐次确认。</p>
-          <p className={caption}>管理员在微信私聊中要求代发时仍需确认。好友、群成员和其他智能体无权代发。</p>
-          <p className={caption}>请在手机 App 的「Hermes 配对」中为当前绑定开启「主动外发授权」。已开启的无需重复操作。</p>
+          <p className={caption}>默认智能体的一次性或周期定时任务可自动投递结果，也可在满足条件时调用微信工具或 MCP 发送给不同好友和群，无需逐次确认。</p>
+          <p className={caption}>管理员微信私聊可直接操作。好友、群成员和其他智能体无权代发。</p>
+          <p className={caption}>手机 App 的「Hermes 配对」管理当前绑定的「主动外发授权」。关闭本页的投递开关后，只能发给管理员或文件传输助手。</p>
           {snapshot?.editable === false && <p className={caption}>此设置由服务环境固定。</p>}
           {!snapshot && !error && <p className={caption} role="status">正在读取…</p>}
-          {confirm && (
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button onClick={() => setConfirm(false)} size="sm" type="button" variant="ghost">取消</Button>
-              <Button onClick={() => void save(true)} size="sm" type="button">确认开启好友和群投递</Button>
-            </div>
-          )}
           {error && (
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-xs text-destructive" role="alert">{error}</p>
@@ -659,6 +654,128 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
         </div>
       )}
     </details>
+  )
+}
+
+const ownerMcpPath = '/api/plugins/wechat_native/delivery/mcp?profile=default'
+type OwnerMcpStatus = { enabled: boolean; binding_token: string }
+type OwnerMcpProps = { route: string | null; stillTargeted: () => boolean }
+
+function OwnerMcpPanel(props: OwnerMcpProps) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details className="mt-5 min-w-0 rounded-xl border border-border bg-background text-sm text-foreground"
+      onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:outline-primary">
+        <span className="ml-1 font-semibold">独立 MCP 客户端</span>
+      </summary>
+      {open && <OwnerMcpSettings {...props} />}
+    </details>
+  )
+}
+
+function OwnerMcpSettings({ route, stillTargeted }: OwnerMcpProps) {
+  const [snapshot, setSnapshot] = useState<OwnerMcpStatus>()
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const [issued, setIssued] = useState(false)
+  const [visible, setVisible] = useState(false)
+  const [notice, setNotice] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  const sequence = useRef(0)
+  const writing = useRef(false)
+
+  const load = useCallback(async (change?: { action: 'issue' | 'revoke'; binding_token: string }) => {
+    if (!stillTargeted() || writing.current) return
+    const current = ++sequence.current
+    const accepts = () => sequence.current === current && stillTargeted()
+    writing.current = Boolean(change)
+    setBusy(true)
+    setError('')
+    setNotice('')
+    setVisible(false)
+    setIssued(false)
+    if (input.current) input.current.value = ''
+    try {
+      const response = await hermesApiAs<OwnerMcpStatus & { token?: string }>({ connectionId: route, profile: 'default' }, {
+        path: ownerMcpPath, method: change ? 'POST' : 'GET', body: change, timeoutMs: 6000
+      })
+      if (!accepts()) return
+      const hex = /^[a-f0-9]{64}$/
+      if (typeof response?.enabled !== 'boolean' || typeof response.binding_token !== 'string' ||
+          !hex.test(response.binding_token) || (change && response.enabled !== (change.action === 'issue'))) throw new Error()
+      if (change?.action === 'issue') {
+        if (!input.current || typeof response.token !== 'string' || !hex.test(response.token)) throw new Error()
+        // Keep this one-time value out of caches, React state, logs and persistent storage.
+        input.current.value = response.token
+        setIssued(true)
+      }
+      setSnapshot({ enabled: response.enabled, binding_token: response.binding_token })
+    } catch {
+      if (accepts()) {
+        setSnapshot(undefined)
+        setError(change ? '未能核实操作结果，请刷新凭据状态。' : '无法读取凭据状态，请检查当前配对与管理员。')
+      }
+    } finally {
+      writing.current = false
+      if (accepts()) setBusy(false)
+    }
+  }, [route, stillTargeted])
+
+  useEffect(() => {
+    const field = input.current
+    void load()
+    return () => {
+      sequence.current++
+      if (field) field.value = ''
+    }
+  }, [load])
+
+  async function copy() {
+    if (!stillTargeted() || !input.current?.value) return
+    const current = sequence.current
+    try {
+      await navigator.clipboard.writeText(input.current.value)
+      if (current === sequence.current && stillTargeted()) setNotice('已复制。请存入本人客户端的凭据库。')
+    } catch {
+      if (current === sequence.current && stillTargeted()) {
+        setVisible(true)
+        input.current?.select()
+        setNotice('无法访问剪贴板，请手动复制。')
+      }
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 gap-3 border-t border-border p-4">
+      <p className={caption}>Hermes 默认智能体已经内置微信工具。仅在你本人使用独立的标准 MCP 客户端时，才需要生成专用凭据。</p>
+      <p className={caption}>持有凭据即可查找联系人、发微信和创建定时任务。仅将它配置给专用 stdio 服务进程的 <code>WN_MCP_OWNER_TOKEN</code>，请勿放入聊天、共享环境或其他智能体配置。</p>
+      {snapshot && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="mr-auto text-xs">{snapshot.enabled ? '已签发凭据' : '未签发凭据'}</span>
+          <Button disabled={busy} onClick={() => void load({ action: 'issue', binding_token: snapshot.binding_token })}
+            size="sm" type="button" variant="outline">{snapshot.enabled ? '更换凭据' : '生成凭据'}</Button>
+          {snapshot.enabled && <Button disabled={busy} onClick={() => void load({ action: 'revoke', binding_token: snapshot.binding_token })}
+            size="sm" type="button" variant="destructiveOutline">撤销凭据</Button>}
+        </div>
+      )}
+      {snapshot?.enabled && <p className={caption}>更换或撤销后，旧凭据立即失效。Hermes 内置工具不受影响。</p>}
+      <div hidden={!issued}>
+        <p className={caption}>凭据只在本次生成后显示，关闭面板后无法再次查看。</p>
+        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
+          <Input aria-label="独立 MCP 凭据" className="min-w-0 flex-1 font-mono" readOnly ref={input}
+            type={visible ? 'text' : 'password'} />
+          <Button onClick={() => setVisible(value => !value)} size="sm" type="button" variant="ghost">{visible ? '隐藏' : '显示'}</Button>
+          <Button onClick={() => void copy()} size="sm" type="button" variant="secondary">复制凭据</Button>
+        </div>
+        {notice && <p className={caption} role="status">{notice}</p>}
+      </div>
+      {busy && <p className={caption} role="status">正在处理…</p>}
+      {error && <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs text-destructive" role="alert">{error}</p>
+        <Button disabled={busy} onClick={() => void load()} size="sm" type="button" variant="outline">刷新凭据状态</Button>
+      </div>}
+    </div>
   )
 }
 

@@ -6,7 +6,7 @@ const all = selector => document.querySelectorAll(selector)
 const compact = matchMedia('(max-width: 760px)')
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const pages = { overview: '总览', contacts: '通讯录', tasks: '任务', settings: '设置' }
-const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员', mention: '群内提及', room_mention: '群内提及' }
+const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员', mention: '群内提及', room_mention: '群内提及', room_mention_batch: '群内多人提及', room_mention_cron: '定时群内提及', owner_dm_direct: '管理员私聊直发' }
 const groups = {
   pending: ['待发送', 'info', 'pending'], unknown: ['待确认', 'warn', 'question'],
   sent: ['已确认', 'good', 'ok'], failed: ['失败', 'bad', 'error']

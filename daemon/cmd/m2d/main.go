@@ -349,7 +349,7 @@ func run(parent context.Context) int {
 				// Each interface address has its own Host/Origin checks and a
 				// separate browser listener. It cannot authorize /v1 calls.
 				panel, err := console.New(service, console.Config{Host: address, DataDir: dataDir,
-					NativePaired: creds.pluginPin != "", Version: "0.10.0", Media: files})
+					NativePaired: creds.pluginPin != "", Version: "0.12.0", Media: files})
 				if err != nil {
 					return nil, err
 				}

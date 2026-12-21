@@ -29,6 +29,13 @@ _BINDING_HEADERS = {
 _STATES = {"queued", "preparing", "submitting", "unknown", "sent", "failed", "cancelled", "expired"}
 _MAX_SEQ = 2**63 - 1
 _MAX_PAGE = 16 << 20
+# Only the daemon's fixed error vocabulary is suitable for the durable receipt log.
+_ACTION_ERRORS = {
+    "unauthenticated", "scope_denied", "target_denied", "invalid_request", "binding_mismatch",
+    "ledger_mismatch", "idempotency_conflict", "wechat_not_ready", "invalid_content",
+    "unsupported_capability", "queue_full", "insufficient_storage", "service_not_ready",
+    "payload_too_large", "identity_unverified",
+}
 _TRANSCRIPT_LIMIT = 15.0
 _TRANSCRIPT_POLLS = (0.35, 0.65, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0)
 _IO_ERRORS = (OSError, http.client.HTTPException, TypeError, ValueError, OverflowError, RecursionError)
@@ -83,19 +90,35 @@ def _people(ids):
     return ids
 
 
-def _valid_mention(room, member, text):
+def _valid_mention(room, member, text, *, assembled=False):
+    """Check the native payload, never the language used to request it."""
     from .access import _person
 
+    ids = [member] if isinstance(member, str) else member
     if (not isinstance(room, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", room)
-            or not _person(member) or not isinstance(text, str) or len(text) > 8000):
+            or not isinstance(ids, list) or not ids
+            or not all(_person(uid) and uid.casefold() != "everyone" for uid in ids) or len(set(ids)) != len(ids)
+            or not isinstance(text, str) or (not assembled and (len(text) > 8000 or len(ids) > 512))):
         return False
-    prefix, separator, body = text.partition("\u2005")
-    label = prefix[1:]
-    return bool(separator and prefix.startswith("@") and 0 < len(label) <= 128
-                and label.strip() == label and label.casefold() not in {"所有人", "全体成员", "everyone", "all"}
-                and not any(c in "@＠\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in label)
-                and body.strip() and "\u2005" not in body
-                and not any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\r\n\t" for c in body))
+    *prefixes, body = text.split("\u2005")
+    if len(prefixes) != len(ids):
+        return False
+    for prefix in prefixes:
+        label = prefix[1:]
+        if (not prefix.startswith("@") or not 0 < len(label) <= 128 or label.strip() != label
+                or label.casefold() in {"所有人", "全体成员", "everyone", "all"}
+                or any(c in "@＠\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in label)):
+            return False
+    return not any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\r\n\t" for c in body)
+
+
+def _mention_ids(content):
+    if content.keys() == {"type", "text", "member_id"} and isinstance(content["member_id"], str):
+        return [content["member_id"]]
+    ids = content.get("member_ids")
+    _require(content.keys() == {"type", "text", "member_ids"} and isinstance(ids, list)
+             and 2 <= len(ids) <= 512, "invalid_mention")
+    return ids
 
 
 def _delivery_signature(secret: bytes, key: str, body: dict) -> str:
@@ -112,8 +135,9 @@ def _delivery_signature(secret: bytes, key: str, body: dict) -> str:
               content.get("media_id", ""), content.get("sha256", ""), str(int(expires.timestamp())),
               body.get("offline_policy", "reject"), body.get("depends_on_action_id", "")]
     if content["type"] == "mention":
-        fields[0] = "wn-delivery-mention-v1"
-        fields.append(content["member_id"])
+        ids = _mention_ids(content)
+        fields[0] = "wn-delivery-mention-v1" if len(ids) == 1 else "wn-delivery-mention-v2"
+        fields.extend(ids)
     _require(all(isinstance(v, str) and "\n" not in v and "\r" not in v for v in fields), "invalid_delivery")
     return hmac.digest(secret, "\n".join(fields).encode(), "sha256").hex()
 
@@ -186,6 +210,7 @@ class Phone:
                   binary=False, timeout=12):
         if not self._active():
             raise PhoneError(403, "disabled")
+        delivery = method == "POST" and path == "actions" and isinstance(body, dict) and "delivery" in body
         mime = "text/event-stream" if stream else "application/json"
         if binary:
             mime = "application/octet-stream"
@@ -210,6 +235,10 @@ class Phone:
                 conn.request(method, "/v1/" + path, body=body, headers=fields)
                 with conn.getresponse() as res:
                     if res.status != expected:
+                        if delivery:
+                            codes = res.headers.get_all("X-Error-Code") or []
+                            if len(codes) == 1 and codes[0] in _ACTION_ERRORS:
+                                raise PhoneError(res.status, codes[0])
                         if (method == "POST" and path == "uploads" and res.status == 422
                                 and res.headers.get_all("X-Error-Code") == ["invalid_media"]):
                             raise PhoneError(422, "invalid_media")
@@ -257,7 +286,9 @@ class Phone:
     def require_capability(self, kind: str, direction: str, **limits) -> dict:
         """Negotiate each action against the current binding and Hook connection."""
         _require((kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"))
-                 or (kind, direction) == ("room_mention", "send"), "invalid_request")
+                 or (kind in ("room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct")
+                     and direction == "send"),
+                 "invalid_request")
         if kind == "voice" and direction == "send":
             raise PhoneError(422, "unsupported_capability")
         state = self.status(**limits)
@@ -452,15 +483,15 @@ class Phone:
             target, proof = request.get("target"), request.get("delivery")
             _require(request.get("action") == "send" and request.get("offline_policy", "reject") == "reject"
                      and request.keys() <= {"action", "binding", "target", "content", "delivery",
-                                            "deadline", "offline_policy"}
+                                            "deadline", "offline_policy", "depends_on_action_id"}
+                     and ("depends_on_action_id" not in request or _action_id(request["depends_on_action_id"]))
                      and isinstance(target, dict) and target.keys() == {"type", "id"} and target["type"] == "room"
-                     and content.keys() == {"type", "text", "member_id"}
-                     and _valid_mention(target["id"], content["member_id"], content["text"])
-                     and isinstance(proof, dict) and proof.get("channel") in ("owner_dm", "webui")
+                     and _valid_mention(target["id"], _mention_ids(content), content["text"])
+                     and isinstance(proof, dict) and proof.get("channel") in ("owner_dm", "webui", "cron")
                      and isinstance(proof.get("confirmation"), str) and bool(proof["confirmation"])
                      and isinstance(proof.get("signature"), str) and re.fullmatch("[a-f0-9]{64}", proof["signature"]),
                      "invalid_mention")
-        elif isinstance(content, dict) and "member_id" in content:
+        elif isinstance(content, dict) and content.keys() & {"member_id", "member_ids"}:
             raise PhoneError(0, "invalid_mention")
         if isinstance(content, dict) and content.get("type") == "quote":
             # Resolve the quoted message only at the paired phone from the

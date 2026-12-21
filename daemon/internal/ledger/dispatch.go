@@ -55,12 +55,12 @@ func markInterrupted(tx *sql.Tx, now time.Time, reason string) error {
 // Prepare can be repeated after a crash. It never exposes a sending permit.
 // Waiting dependencies do not block independent work on the same account.
 func (s *Store) Prepare(b model.Binding) (model.Work, error) {
-	return s.PrepareCompatible(b, true, false)
+	return s.PrepareCompatible(b, model.HookSupport{Phase2: true})
 }
 
 // A hook can be downgraded while a newer action is queued. Leave that
 // action unpermitted and continue serving unrelated supported requests.
-func (s *Store) PrepareCompatible(b model.Binding, phase2, roomMention bool) (model.Work, error) {
+func (s *Store) PrepareCompatible(b model.Binding, support model.HookSupport) (model.Work, error) {
 	policy := s.delivery()
 	work, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (model.Work, error) {
 		if err := moveAll(tx, now, "expired", "deadline", `epoch=? AND state IN ('queued','preparing')
@@ -91,8 +91,7 @@ func (s *Store) PrepareCompatible(b model.Binding, phase2, roomMention bool) (mo
 				}
 				continue
 			}
-			kind := x.Request.Content.Type
-			if (!phase2 && model.RequiresPhase2(kind)) || ((!phase2 || !roomMention) && kind == "mention") {
+			if !support.Supports(x.Request) {
 				skipped++
 				continue
 			}

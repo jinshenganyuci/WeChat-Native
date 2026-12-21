@@ -5,12 +5,10 @@ import sqlite3
 
 from ..compat import native
 from ..core.access import AccessError
-from ..core.pump import _digest
-from ..core.receipts import _journal, _row
 from . import dispatch, favorites, routines
 from .phone import PhoneError
 
-_DENIED = "本次执行没有该微信收件人的定时投递授权。"
+_DENIED = "无法核实本次定时执行的身份，或任务已撤销、停止或变更。"
 
 
 def in_execution():
@@ -26,7 +24,8 @@ def _bound(execution):
     if (not execution or execution.profile != "default"
             or not routines._JOB_ID.fullmatch(execution.job_id)
             or not routines._EXECUTION_ID.fullmatch(execution.execution_id)
-            or native.in_delegated_child(include_subprocesses=True) or native.fork_origin()
+            or native.is_delegated_child_context() or native.in_delegated_child(include_subprocesses=True)
+            or native.fork_origin() or native.bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
             or favorites._SCOPE.get() or native.bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native"):
         return False
     # Direct scheduler runs have no session. A gateway-bound run must agree
@@ -36,11 +35,7 @@ def _bound(execution):
                                and session[0].profile_id == str(native.get_hermes_home()))
 
 
-def _grant(job):
-    return job.get(routines._AUTH) or job.get(routines._TOOLS, {}).get("tag")
-
-
-def _send(args):
+def _invoke(args):
     from . import proactive
     from .service import Service
 
@@ -49,15 +44,13 @@ def _send(args):
         raise AccessError(_DENIED)
     jid, eid = execution.job_id, execution.execution_id
     snapshot = native._current_cron_execution_job()
-    if not snapshot or snapshot.get("id") != jid or snapshot.get("manual_run_prompt"):
+    if not snapshot or snapshot.get("id") != jid:
         raise AccessError(_DENIED)
     service = Service()
     owner = dispatch.owner_id(service)
-    targets = routines.authorized_targets(service, snapshot)
-    if len(targets) != 1:
+    verified = routines.grant(service, snapshot)
+    if not verified:
         raise AccessError(_DENIED)
-    actual, = targets
-    lock = _grant(snapshot)
 
     def live():
         if (native.current_cron_execution() != execution or not _bound(execution)
@@ -67,65 +60,27 @@ def _send(args):
         return bool(row and row.get("status") == "running" and row.get("job_id") == jid
                     and job and job.get("id") == jid and not job.get("paused_at")
                     and job.get("enabled", True) and job.get("state") != "paused"
-                    and lock == _grant(job) and routines.authorized_targets(service, job) == targets)
+                    and routines.grant(service, job) == verified)
 
-    if not live() or not isinstance(args, dict) or args.get("action") not in ("send", "search"):
+    if not live():
         raise AccessError(_DENIED)
-    query = proactive._value(args.get("target"), 128)
-    if ((query != actual and routines._resolve(service, query, owner) != actual)
-            or not routines._address_is_current(service, actual, owner) or not live()):
-        raise AccessError(_DENIED)
-    address = {"id": actual, "type": "room" if actual.endswith("@chatroom") else "contact"}
-    if args["action"] == "search":
-        return {"state": "found", "items": [address]}
-    if "member" in args:
-        return {"error": "手机的定时通道不支持原生群 @，未发送。"}
-    if str(args.get("text", "")).strip().upper() == "[SILENT]":
-        return {"state": "silent"}
-    body = proactive._payload(service, args, [address])
-    try:
-        proof = dispatch.authorization_tag(service, routines._json(["routine-occurrence-v1", lock, eid, actual]))
-        return dispatch.deliver(service, source="cron", target=actual, operation=f"{jid}:{eid}",
-                                text=body["text"], media=body["media"], confirmation=proof,
-                                cron_tool=True, live=live, timeout=160)
-    finally:
-        proactive.pending.discard(service, body)
+    if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members"):
+        return {"error": "定时任务可查询微信好友、群和群成员并发送消息，不能递归创建任务。"}
+    actor = proactive.Actor("cron", owner, jid, eid, service.phone.binding.copy(), live)
+    return proactive._run(service, actor, args)
 
 
 def run(args):
+    from . import proactive
     try:
-        return _send(args)
+        return _invoke(args)
+    except AccessError as exc:
+        return {"error": str(exc) or _DENIED}
+    except proactive.Invalid as exc:
+        return {"error": str(exc)}
     except PhoneError:
-        return {"error": "无法核实手机状态或微信收件人。"}
-    except (AccessError, AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
-        return {"error": _DENIED}
-
-
-def delivery_state(service, job, target):
-    """Suppress the native summary only if a tool claimed this exact occurrence.
-
-    Read the original multipart receipts, including later reconciliation. Never
-    substitute a generated summary for a part whose receipt is still unknown.
-    """
-    try:
-        if not (service.root / "dispatch.sqlite").is_file():
-            return None
-        owner = dispatch.owner_id(service)
-        operation = f"{job['id']}:{job['execution_id']}"
-
-        def key(index):
-            return _digest("wn-delivery-v1", service.phone.binding, "cron", owner, operation, index)
-
-        with _journal(service.root) as db:
-            plan = db.execute("SELECT parts FROM wn_cron_tools WHERE idem=?",
-                              (_digest(key(0), target),)).fetchone()
-            if not plan:
-                return None
-            if not 1 <= plan["parts"] <= 100:
-                return "unknown"
-            states = {r["state"] if (r := _row(db, key(i))) else "unknown" for i in range(plan["parts"])}
-            if states == {"sent"}:
-                return "sent"
-            return "unknown" if states & {"unknown", "ready"} else "failed"
-    except (sqlite3.Error, AccessError, OSError):
-        return "unknown"
+        return {"error": "无法连接手机或核实微信收件人。"}
+    except (sqlite3.Error, OSError):
+        return {"error": "读取定时任务记录、手机配对状态或附件失败。"}
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return {"error": "定时任务或发送参数无效，无法完成微信调用。"}

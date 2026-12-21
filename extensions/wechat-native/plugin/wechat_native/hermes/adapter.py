@@ -13,7 +13,7 @@ from ..compat.native import (BasePlatformAdapter, MessageEvent, SendResult,
                                     _ExtractedResponse)
 from ..compat.native import ProfileRoute
 
-from . import activation, favorites, proactive, progress_signals, projects, routines, webctx
+from . import activation, favorites, proactive, progress_signals, projects, routines
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from ..core.progress import ProgressTurn
@@ -186,15 +186,10 @@ class NativeAdapter(BasePlatformAdapter):
             def allowed():
                 return not stop.is_set() and self.service is service and service.route(event) == token
 
-            if (favorites.owner_ticket(ticket) and event["data"]["kind"] == "text"
-                    and event["data"]["text"].strip().lower().split(maxsplit=1)[:1] in (["/new"], ["/reset"])):
-                await asyncio.to_thread(proactive.invalidate, service, event, token)
-            direct = (favorites if favorites.is_command(event) else
-                      proactive if proactive.is_command(event) else None)
-            if direct:
+            if favorites.is_command(event):
                 if favorites.owner_ticket(ticket):
                     async with self._fetches:
-                        reply = await asyncio.to_thread(direct.command, service, event, token, live=allowed)
+                        reply = await asyncio.to_thread(favorites.command, service, event, token, live=allowed)
                     if reply and service.pump and await asyncio.to_thread(allowed):
                         progress.sending()
                         await asyncio.to_thread(service.pump.stage, event, token, reply)
@@ -367,8 +362,7 @@ class NativeAdapter(BasePlatformAdapter):
         if ticket and ticket.matches(event.source) and favorites.owner_ticket(ticket):
             card = proactive.card(ticket)
             if card is not None or ticket.favorite_read.is_set():
-                # Confirmations use the server-rendered card. Neither it nor text
-                # derived from a private favorites result can trigger an upload.
+                # Delivery receipts and private favorites must not trigger another upload.
                 response = card if card is not None else response
                 event._wn_attachments = None
                 return _ExtractedResponse(text_content=response.strip(), images=[], media_files=[],
@@ -420,5 +414,4 @@ def register(ctx):
     proactive.register_tool(ctx)
     from . import mcp_bridge
     mcp_bridge.register(ctx)
-    webctx.register(ctx)
     progress_signals.register(ctx)

@@ -13,13 +13,6 @@ func isHelper(target model.Target) bool {
 	return target == (model.Target{Type: "contact", ID: "filehelper"})
 }
 
-func (p *peer) supportsContent(kind string) bool {
-	if kind == "mention" {
-		return p.phase2 && p.roomMention
-	}
-	return p.phase2 || !model.RequiresPhase2(kind)
-}
-
 // The ledger verifies current authority at prepare and permit. These checks
 // additionally fence the wire format and preserve read-only receipt recovery
 // after revocation, which must never require a new permit.
@@ -28,11 +21,11 @@ func (p *peer) validWork(w model.Work) bool {
 	if r.Binding != p.b || w.Action.Binding != p.b || r.Action != "send" || r.Content.Type == "voice" {
 		return false
 	}
-	if !p.supportsContent(r.Content.Type) {
+	if !p.support.Supports(r) {
 		return false
 	}
-	if r.Content.Type == "mention" && (r.Delivery == nil || r.ReplyToEventID != "" ||
-		(r.Delivery.Channel != "webui" && r.Delivery.Channel != "owner_dm") || !model.ValidRoomMention(r.Target, r.Content)) {
+	if r.Content.Type == "mention" && (!r.Delivery.MentionChannel() || r.ReplyToEventID != "" ||
+		!model.ValidRoomMention(r.Target, r.Content)) {
 		return false
 	}
 	if r.Content.Type == "quote" {
@@ -65,7 +58,7 @@ func (p *peer) nextRead() (reply, error) {
 		if len(people) > 0 {
 			p.scan = &inboxScan{after: after, generation: generation}
 			p.lastExtra = true
-			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.phase2}, nil
+			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.support.Phase2}, nil
 		}
 		// No authorization means no native message query, even for a watermark.
 		p.nextScan = time.Time{}
@@ -107,7 +100,7 @@ func (p *peer) completeRead(m message) (reply, error) {
 				return nil, model.ErrInvalid
 			}
 			for _, item := range items {
-				if !p.phase2 && model.RequiresPhase2(item.Kind) {
+				if !p.support.Phase2 && model.RequiresPhase2(item.Kind) {
 					return nil, model.ErrUnsupported
 				}
 			}

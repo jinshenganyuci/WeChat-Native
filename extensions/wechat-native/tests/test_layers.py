@@ -71,13 +71,14 @@ assert not any(m.startswith(('wechat_native.hermes', 'wechat_native.compat')) fo
         client.validate_media_size(125)
         check.assert_called_once_with(125)
 
-    def test_unique_wechat_recipient_even_with_other_channels(self):
-        self.assertEqual(reminders.unique_target('telegram,wechat_native:filehelper'), 'filehelper')
-        self.assertEqual(reminders.unique_target('wechat_native'), 'owner')
-        for value in ('feishu', 'all', 'wechat_native:owner,wechat_native:filehelper',
-                      'wechat_native:owner,wechat_native:owner','wechat_native:space user'):
+    def test_multiple_wechat_recipients_alongside_other_channels(self):
+        self.assertEqual(reminders.targets('telegram,wechat_native:filehelper,wechat_native:123@chatroom'),
+                         ('filehelper', '123@chatroom'))
+        self.assertEqual(reminders.targets('wechat_native'), ('owner',))
+        self.assertEqual(reminders.targets('feishu,all'), ())
+        for value in ('wechat_native:space user', 'wechat_native:wxid_id:thread', 'wechat_native:'):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                reminders.unique_target(value)
+                reminders.targets(value)
 
 
 @unittest.skipUnless(os.getenv('WECHAT_NATIVE_TEST_HERMES') == '1', 'requires isolated Hermes')
@@ -98,7 +99,12 @@ class HostContractTests(unittest.TestCase):
     def test_host_exports_resolve_and_context_is_not_cached(self):
         for name in native._ORIGIN:
             with self.subTest(symbol=name):
-                getattr(native, name)
+                if name == "_wn_request_binding" and not hasattr(importlib.import_module("cron.jobs"), "_wn_dashboard"):
+                    # A project-only upstream compatibility check does not install the cron adapter.
+                    with self.assertRaises(AttributeError):
+                        getattr(native, name)
+                else:
+                    getattr(native, name)
         one, two = object(), object()
         for value in (one, two):
             with patch('gateway.run._gateway_runner_ref', return_value=value):

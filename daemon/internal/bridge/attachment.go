@@ -88,7 +88,7 @@ func (s *Service) fetch(ctx context.Context, client string, b model.Binding, eve
 	if p.fetches == nil {
 		return empty, model.ErrOffline
 	}
-	if !p.phase2 && model.RequiresPhase2(src.Kind) {
+	if !p.support.Phase2 && model.RequiresPhase2(src.Kind) {
 		return empty, model.ErrUnsupported
 	}
 	var nonce [16]byte

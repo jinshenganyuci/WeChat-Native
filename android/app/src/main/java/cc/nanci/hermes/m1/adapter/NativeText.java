@@ -80,14 +80,14 @@ final class NativeText {
         Field mode = field(builder, "i", int.class, false);
         if (mention) {
             // The 3240 chat component uses mode 5 and flag 1 when passing its
-            // single atuserlist entry to this same native text factory.
+            // ordered atuserlist to this same native text factory.
             Field metadata = field(builder, "h", Object.class, false);
-            HashMap<String, String> at = NativeMention.metadata(job.memberId);
+            HashMap<String, String> at = job.mention.metadata();
             metadata.set(args, at);
             flags.setInt(args, NativeMention.FLAG);
             mode.setInt(args, NativeMention.BUILDER_MODE);
             if (metadata.get(args) != at || flags.getInt(args) != NativeMention.FLAG
-                    || mode.getInt(args) != NativeMention.BUILDER_MODE || !job.currentMentionMember()) {
+                    || mode.getInt(args) != NativeMention.BUILDER_MODE || !job.currentMentionMembers()) {
                 throw new IllegalStateException("mention_arguments_changed");
             }
         } else {
@@ -109,7 +109,7 @@ final class NativeText {
         job.record(id); // IPC belongs on the worker. Never recreate the row on a lost response.
         Object nativeScene = scene.get(action);
         if (mention && (!Class.forName("i81.s0", false, loader).isInstance(nativeScene)
-                || !NativeReceipt.preparedMentionMatches(job, id) || !job.currentMentionMember())) {
+                || !NativeReceipt.preparedMentionMatches(job, id) || !job.currentMentionMembers())) {
             throw new IllegalStateException("mention_submission_unverified");
         }
         if (nativeScene == null || !Boolean.TRUE.equals(onMain(job, () -> execute.invoke(action)))) {

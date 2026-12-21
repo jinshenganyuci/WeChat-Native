@@ -114,20 +114,39 @@ public final class NativeDirectory {
         return memberIds(raw, self);
     }
 
-    static boolean mentionMember(ClassLoader loader, String self, String room, String id, String label)
-            throws Exception {
-        if (!NativeTarget.room(room) || !personal(id, self) || !roster(loader, self, room).contains(id)) {
-            return false;
+    static boolean mentionMembers(ClassLoader loader, String self, String room, List<String> ids,
+                                  List<String> labels) throws Exception {
+        if (!NativeTarget.room(room) || ids.isEmpty() || ids.size() != labels.size()) return false;
+        // Check the entire ordered list in batches. Never query for a private contact remark.
+        List<String> named = new ArrayList<>();
+        for (int i = 0; i < ids.size(); i++) {
+            if (!personal(ids.get(i), self)) return false;
+            if (!ids.get(i).equals(labels.get(i))) named.add(ids.get(i));
         }
-        if (label.equals(id)) return true;
-        // Private contact remarks must never be exposed as a mention's visible text.
-        String nickname = CurrentStore.read(loader, self, "SELECT substr(nickname,1,128) FROM rcontact "
-                + "WHERE username COLLATE BINARY=? LIMIT 2", new String[]{id}, rows -> {
-                    if (!rows.next()) return "";
-                    String value = rows.text(0);
-                    return rows.next() ? "" : value;
-                });
-        return NativeMention.matchesLabel(label, id, nickname);
+        Map<String, String> nicknames = new TreeMap<>();
+        for (int start = 0; start < named.size(); start += BATCH) {
+            List<String> batch = named.subList(start, Math.min(named.size(), start + BATCH));
+            String sql = "SELECT username,substr(nickname,1,128) FROM rcontact WHERE username COLLATE BINARY IN ("
+                    + String.join(",", Collections.nCopies(batch.size(), "?")) + ")";
+            CurrentStore.read(loader, self, sql, batch.toArray(new String[0]), rows -> {
+                while (rows.next()) {
+                    String id = rows.text(0);
+                    if (!batch.contains(id) || nicknames.put(id, rows.text(1)) != null)
+                        throw new IOException("ambiguous_card");
+                }
+                return null;
+            });
+        }
+        return matchesMembers(roster(loader, self, room), ids, labels, nicknames);
+    }
+
+    static boolean matchesMembers(SortedSet<String> roster, List<String> ids, List<String> labels,
+                                  Map<String, String> nicknames) {
+        for (int i = 0; i < ids.size(); i++) {
+            String id = ids.get(i), label = labels.get(i);
+            if (!roster.contains(id) || !(label.equals(id) || label.equals(nicknames.get(id)))) return false;
+        }
+        return true;
     }
 
     private static void members(ClassLoader loader, String self, String room, String q, String after,

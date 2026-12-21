@@ -16,18 +16,27 @@ export function hasWechat(deliver: string) {
   return deliver.split(',').some(isWechatRoute)
 }
 
-function external(id: string) {
-  if (!isWechatRoute(id)) return false
-  const target = recipientId(id)
-  return Boolean(target && target !== 'owner' && target !== 'filehelper')
+/** Profile changes clear every WeChat route. The prompt never determines an address. */
+export function patchWechatDraft<T extends { profile: string; deliver: string }>(current: T, patch: Partial<T>): T {
+  const next = { ...current, ...patch }
+  if (next.profile !== current.profile) next.deliver = withoutWechat(next.deliver)
+  return next
 }
 
-/** Preserve the original value when no WeChat route is removed. */
-export function withoutWechat(deliver: string, externalOnly = false): string {
-  const remove = externalOnly ? external : isWechatRoute
-  const parts = deliver.split(',')
-  if (!parts.some(remove)) return deliver
-  return parts.map(item => item.trim()).filter(item => item && !remove(item)).join(',') || 'local'
+export function withoutWechat(deliver: string): string {
+  if (!hasWechat(deliver)) return deliver
+  return deliver.split(',').map(item => item.trim()).filter(item => item && !isWechatRoute(item)).join(',') || 'local'
+}
+
+/** Only the channel name is case insensitive. IDs retain their exact spelling. */
+export function wechatRoutes(deliver: string): string[] {
+  return [...new Set(deliver.split(',').filter(isWechatRoute).map(recipientId)
+    .map(id => id && id !== 'owner' ? WECHAT + ':' + id : WECHAT))]
+}
+
+export function replaceWechat(deliver: string, routes: string[]): string {
+  const others = withoutWechat(deliver).split(',').map(item => item.trim()).filter(item => item && item !== 'local')
+  return [...others, ...new Set(routes)].join(',') || 'local'
 }
 
 export function validContact(item: Contact) {

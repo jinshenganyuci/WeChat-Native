@@ -86,7 +86,7 @@ final class NativeReceipt {
     private static boolean mentionMatches(NativeJob job, Object row) throws Exception {
         Field source = job.loader.loadClass("tm.d8").getDeclaredField("G");
         source.setAccessible(true);
-        return NativeMention.matchesSource(source.get(row), job.memberId);
+        return job.mention.matchesSource(source.get(row));
     }
 
     private static boolean imageMatches(NativeJob job, long id, long serverId, boolean sent)

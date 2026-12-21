@@ -50,8 +50,7 @@ class Service:
         if (data["kind"] == "text"
                 and _VOICE_COMMAND.match(_COMMAND_REFERENCES.sub("", data["text"].lstrip()).lstrip())):
             return _VOICE_REPLY
-        from .proactive import is_command as is_send_command
-        if is_favorite_command(event) or is_send_command(event):
+        if is_favorite_command(event):
             # Dispatch through the async adapter. A phone query must never
             # hold the Pump's lock or delay another conversation.
             return dispatch(event, token)

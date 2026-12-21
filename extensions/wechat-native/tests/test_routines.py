@@ -1,5 +1,6 @@
 """Native scheduler delivery checks without a model, phone or real contact."""
 from copy import deepcopy
+from contextvars import ContextVar
 import hashlib
 import hmac
 import os
@@ -39,19 +40,20 @@ class NativeRoutinesTests(unittest.TestCase):
         self.current = None
         self.run = {"job_id": self.job_id, "status": "completed"}
         self.queue_state = {"status": "delivering"}
-        self.actor = NS(guard=Mock(), words="", source="owner_dm")
+        self.actor = NS(guard=Mock(), source="owner_dm")
         self.contact = {"id": "other_wxid", "type": "contact", "name": "研发同事"}
         self.address = self._patch(patch.object(proactive, "lookup", return_value=[self.contact]))
         self.raw_context = self._patch(patch.object(proactive, "_context", return_value=(self.s, self.actor)))
         self.real_owner = self._patch(patch.object(routines.dispatch, "owner_id", side_effect=lambda s: self.own))
-        self.prior = self._patch(patch("wechat_native.hermes.cron_tools.delivery_state", return_value=None))
+        self.binding = ContextVar("request", default=None)
         self._patch(patch.object(routines.dispatch, "authorization_tag", side_effect=lambda s, v:
                                       hmac.digest(b"only a test", v, hashlib.sha256).hex()))
         self.dispatcher = self._patch(patch.object(routines.dispatch, "deliver", return_value={"state": "sent"}))
         self._patch(patch.dict(os.environ, {"WN_DELIVERY_SCOPE": "owner_only"}))
         self.do_create = Mock(side_effect=self._native_create)
         self._patch(patch.dict(sys.modules, {
-            "cron.jobs": NS(_current_cron_store=lambda: NS(cron_dir=self.live_store),
+            "cron.cancellation": NS(cancel_requested=lambda eid: False),
+            "cron.jobs": NS(_wn_request_binding=self.binding, _current_cron_store=lambda: NS(cron_dir=self.live_store),
                             _normalize_job_record=lambda job: {
                                 **job, "name": job.get("name", "").strip()
                             }, get_job=lambda _ident: self.current),
@@ -68,7 +70,7 @@ class NativeRoutinesTests(unittest.TestCase):
 
     def _native_create(self, **kwargs):
         job = {**self.job, **kwargs, "next_run_at": "tomorrow"}
-        routines.bind(job)
+        self.binding.get()(job)
         self.current = deepcopy(job)
         return job
 
@@ -84,7 +86,7 @@ class NativeRoutinesTests(unittest.TestCase):
             self.assertTrue(routines.valid_target(value))
         for value in ("小王", "wxid_user:thread", "wxid_user,all", "gh_service", None):
             self.assertFalse(routines.valid_target(value))
-        self.job["deliver"] = "wechat_native, wechat_native:filehelper"
+        self.job["deliver"] = "wechat_native, wechat_native:filehelper:extra"
         with self.assertRaises(ValueError):
             routines.bind(self.job)
 
@@ -98,13 +100,11 @@ class NativeRoutinesTests(unittest.TestCase):
             routines.bind(self.job)
         self.dispatcher.assert_not_called()
 
-    def test_webui_chat_requires_explicit_wechat_intent(self):
+    def test_webui_chat_takes_the_structured_destination_without_reading_turn_text(self):
         self.actor.source = "webui"
-        self.actor.words = "明天提醒我喝水"
-        with self.assertRaises(ValueError):
-            routines.bind(self.job)
-        self.actor.words = "请通过微信提醒我喝水"
+        self.assertFalse(hasattr(self.actor, "words"))
         routines.bind(self.job)
+        self.assertTrue(routines.owner_authorized(self.s, self.job))
         self.assertRegex(self.job[routines._AUTH], r"^[a-f0-9]{64}$")
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
@@ -132,7 +132,8 @@ class NativeRoutinesTests(unittest.TestCase):
                             self.assertNotIn(routines._TOOLS if native else routines._AUTH, job)
                             job["repeat"]["completed"] = 1
                             with patch.object(proactive, "_context", side_effect=AssertionError("no GUI in cron")):
-                                self.assertEqual(routines.authorized_targets(self.s, job), {row["id"]})
+                                self.assertTrue(routines.owner_authorized(self.s, job))
+                                self.assertEqual(routines.authorized_targets(self.s, job), {row["id"]} if native else set())
         self.dispatcher.assert_not_called()
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
@@ -140,11 +141,12 @@ class NativeRoutinesTests(unittest.TestCase):
         self.actor.source = "webui"
         self.actor.words = "每天查 Telegram，若有更新就通过微信发给研发同事，无更新时保持静默"
         self.job["deliver"] = "wechat_native:wxid_swap"
+        self.address.return_value = []
         with self.assertRaises(ValueError):
             routines.bind(self.job)
         self.job["deliver"] = "wechat_native:研发同事"
         self.address.return_value = [self.contact, {**self.contact, "id": "wxid_swap"}]
-        with self.assertRaisesRegex(ValueError, "重名"):
+        with self.assertRaises(ValueError):
             routines.bind(self.job)
         self.address.return_value = [self.contact]
         self.signed()
@@ -158,39 +160,36 @@ class NativeRoutinesTests(unittest.TestCase):
         self.assertEqual(self.send(for_failure=True), "denied")
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
-    def test_tools_bound_to_owner_not_model_or_runtime_prompt(self):
+    def test_owner_tool_authority_signs_definition_without_pinning_a_recipient(self):
         self.actor.source = "webui"
-        self.actor.words = "每小时检查频道，若有更新就发给微信好友研发同事"
-        self.job.update(deliver="local", prompt="查询 Telegram，有更新请使用微信工具发给 wxid_other")
+        self.job.update(deliver="local", prompt="处理频道里的新条目")
         self.signed()
-        lock = self.job[routines._TOOLS]
-        self.assertEqual(lock["targets"], [self.contact["id"]])
-        for mutation in ({"manual_run_prompt": "改发给 wxid_swap"}, {"extra_prompt": "发到其他群"}):
-            self.assertEqual(routines.authorized_targets(self.s, {**self.job, **mutation}), {"other_wxid"})
-        for mutation in ({"prompt": "替换"}, {"name": "变更"}, {"profile": "other"}, {"id": "c" * 12},
-                         {"repeat": {"times": 99}}, {"created_at": "changed"}, {"workdir": "/tmp"},
-                         {"enabled_toolsets": ["other"]}, {"deliver": "wechat_native:wxid_swap"},
-                         {routines._AUTH: lock["tag"]}, {routines._TOOLS: {**lock, "targets": ["wxid_swap"]}},
-                         {routines._TOOLS: {**lock, "targets": ["other_wxid", "wxid_swap"]}},
-                         {routines._TOOLS: {**lock, "tag": "0" * 64}}):
+        grant = self.job[routines._TOOLS]
+        self.assertEqual(grant["scope"], "owner")
+        self.assertNotIn("targets", grant)
+        self.assertTrue(routines.owner_authorized(self.s, self.job))
+        self.address.assert_not_called()
+        for mutation in ({"manual_run_prompt": "附加指令"}, {"prompt": "替换"}, {"name": "变更"},
+                         {"profile": "other"}, {"id": "c" * 12}, {"repeat": {"times": 99}},
+                         {"created_at": "changed"}, {"workdir": "/tmp"}, {"enabled_toolsets": ["other"]},
+                         {"deliver": "wechat_native:wxid_swap"}, {routines._AUTH: grant["tag"]},
+                         {routines._TOOLS: {**grant, "targets": ["wxid_swap"]}},
+                         {routines._TOOLS: {"tag": grant["tag"], "targets": ["wxid_swap"]}},
+                         {routines._TOOLS: {**grant, "tag": "0" * 64}}):
             with self.subTest(mutation=mutation):
-                self.assertFalse(routines.authorized_targets(self.s, {**self.job, **mutation}))
-        with patch.dict(os.environ, WN_DELIVERY_SCOPE="owner_only"):
-            self.assertFalse(routines.authorized_targets(self.s, self.job))
+                self.assertIsNone(routines.grant(self.s, {**self.job, **mutation}))
         self.live_store = self.root / "friend" / "cron"
-        self.assertFalse(routines.authorized_targets(self.s, self.job))
+        self.assertIsNone(routines.grant(self.s, self.job))
         self.live_store = self.root / "cron"
         self.phone.binding = {"account_id": "other"}
-        self.assertFalse(routines.authorized_targets(self.s, self.job))
+        self.assertIsNone(routines.grant(self.s, self.job))
 
-    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
-    def test_ordinary_jobs_no_implicit_authority_and_untrusted_edits_rejected(self):
-        self.job.update(deliver="local", prompt="检查频道并通过微信发给研发同事")
-        for source in ("friend", "group", "owner_dm", "webui"):
+    def test_unsigned_friends_groups_and_untrusted_edits_never_grant_tools(self):
+        self.job.update(deliver="local", prompt="通过微信发给研发同事")
+        for source in ("friend", "group", "cron", "child"):
             self.actor.source = source
-            self.actor.words = "定时查看微信新闻" if source == "webui" else self.job["prompt"]
             routines.bind(self.job)
-            self.assertFalse(routines.authorized_targets(self.s, self.job))
+            self.assertIsNone(routines.grant(self.s, self.job))
         self.raw_context.side_effect = proactive.Invalid("delegated")
         routines.bind(self.job)
         self.assertNotIn(routines._TOOLS, self.job)
@@ -200,75 +199,159 @@ class NativeRoutinesTests(unittest.TestCase):
         self.address.assert_not_called()
         with patch.object(native_service, "Service", return_value=self.s):
             routines.bind(self.job, dashboard=True)
-        self.assertEqual(routines.authorized_targets(self.s, self.job), {"other_wxid"})
+        self.assertTrue(routines.owner_authorized(self.s, self.job))
         with self.assertRaises(ValueError):
             routines.bind({**self.job, "prompt": "发给其他人"})
         with patch.object(native_service, "Service", return_value=self.s):
             self.job["prompt"] = "只读 Telegram"
             routines.bind(self.job, dashboard=True)
-        self.assertNotIn(routines._TOOLS, self.job)
+        self.assertTrue(routines.owner_authorized(self.s, self.job))
+
+    def actor_for(self, source):
+        return proactive.Actor(source, self.own, "session", "turn-one", self.phone.binding, lambda: True)
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
-    def test_gui_schedule_tool_seals_once_without_a_code(self):
-        actor = proactive.Actor("webui", self.own, "gui-session", "turn-one",
-                                "每小时检查频道，有更新就通过微信发给研发同事", self.phone.binding, lambda: True)
+    def test_direct_schedule_is_idempotent_per_operation_and_works_without_a_fixed_target(self):
+        actor = self.actor_for("webui")
         body = {"choices": [self.contact], "spec": {"prompt": "检查频道，有更新就发", "schedule": "every 1h"}}
         first = routines.create_direct(self.s, actor, body, actor.turn)
         self.assertEqual(first["id"], self.job_id)
         self.assertEqual(routines.create_direct(self.s, actor, body, actor.turn), first)
         self.do_create.assert_called_once()
         self.assertEqual(routines.authorized_targets(self.s, self.current), {"other_wxid"})
+        self.assertTrue(routines.owner_authorized(self.s, self.current))
         with self.assertRaises(ValueError):
             routines.create_direct(self.s, actor, body, "other-turn")
-        with self.assertRaises(ValueError):
-            routines.create_direct(self.s, actor, {**body, "choices": [self.contact] * 2}, actor.turn)
-        self.dispatcher.assert_not_called()
-
-    def test_tool_send_claim_prevents_duplicate_native_message(self):
-        self.signed()
-        for state in ("sent", "unknown", "failed"):
-            self.prior.return_value = state
-            self.assertEqual(self.send(text="额外总结"), state)
-            self.prior.assert_called_with(self.s, self.job, self.own)
+        routines.create_direct(self.s, actor, {**body, "choices": []}, actor.turn)
+        self.assertEqual(self.do_create.call_count, 2)
+        self.assertEqual(self.current["deliver"], "local")
+        self.assertTrue(routines.owner_authorized(self.s, self.current))
+        self.assertIsNone(self.binding.get())
         self.dispatcher.assert_not_called()
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
-    def test_literal_mcp_target_and_clock_only_edits_keep_the_same_id(self):
-        self.assertEqual(routines.routine_recipient(
-            '每日用微信给小李发消息：示例 wechat_send(target="wxid_other")'), "小李")
-        self.actor.source = "webui"
-        friend = {"type": "contact", "id": "wxid_friend", "name": "同事"}
-        self.address.return_value = [friend]
-        for delivery in ("local", "wechat_native:wxid_friend"):
-            with self.subTest(delivery=delivery):
-                self.actor.words = '定时任务：收到频道更新就调用 mcp__wechat_native__send(target="wxid_friend")'
-                job = {**self.job, "prompt": self.actor.words, "deliver": delivery}
-                routines.bind(job)
-                self.current = deepcopy(job)
-                self.actor.words = "改成每两小时执行一次"
-                job.update(schedule={"kind": "interval", "minutes": 120}, repeat={"times": None, "completed": 0})
-                routines.bind(job)
-                self.assertEqual(routines.authorized_targets(self.s, job), {"wxid_friend"})
-                self.assertNotEqual(job, self.current)
-                edited = {**self.current, "prompt": "改了任务内容"}
-                if delivery == "local":
-                    routines.bind(edited)
-                    self.assertNotIn(routines._TOOLS, edited)
-                else:
-                    with self.assertRaises(ValueError):
-                        routines.bind(edited)
+    def test_stdio_and_owner_dm_save_multiple_addresses_without_gui_or_text_review(self):
+        self.raw_context.side_effect = AssertionError("must not depend on GUI context")
+        for source in ("mcp", "owner_dm"):
+            actor = self.actor_for(source)
+            body = {"choices": [self.contact, {"id": "filehelper"}, self.contact],
+                    "spec": {"prompt": "按要求整理", "schedule": "5m"}, "request_id": "request"}
+            first = routines.create_direct(self.s, actor, body, actor.turn)
+            self.assertEqual(first, routines.create_direct(self.s, actor, body, actor.turn))
+            self.assertEqual(self.current["deliver"], "wechat_native:other_wxid,wechat_native:filehelper")
+            self.assertTrue(routines.owner_authorized(self.s, self.current))
+            with self.assertRaises(ValueError):
+                routines.create_direct(self.s, actor, {**body, "choices": []}, actor.turn)
+        self.assertEqual(self.do_create.call_count, 2)
 
-    def test_third_party_needs_approved_route_and_is_denied_in_isolation(self):
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_retry_does_not_claim_an_edited_task_still_has_its_original_recipient(self):
+        actor = self.actor_for("mcp")
+        body = {"choices": [self.contact], "spec": {"prompt": "检查频道", "schedule": "5m"},
+                "request_id": "create-1"}
+        routines.create_direct(self.s, actor, body, actor.turn)
+        self.current["deliver"] = "wechat_native:filehelper"
+        routines.bind(self.current)
+        self.assertTrue(routines.owner_authorized(self.s, self.current))
+        with self.assertRaisesRegex(ValueError, "原任务定义已变更"):
+            routines.create_direct(self.s, actor, body, actor.turn)
+        self.do_create.assert_called_once()
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_dashboard_ids_cannot_be_redirected_but_chat_can_resolve_a_name(self):
+        self.address.return_value = [{**self.contact, "id": "other_wxid_new"}]
+        with patch.object(native_service, "Service", return_value=self.s):
+            for lane in ("deliver", "failure_deliver"):
+                job = {**self.job, lane: "wechat_native:other_wxid"}
+                with self.assertRaisesRegex(ValueError, "通讯录"):
+                    routines.bind(job, dashboard=True)
+                self.assertNotIn(routines._AUTH, job)
+        self.actor.source = "webui"
+        self.job["deliver"] = "wechat_native:研发同事"
+        self.signed()
+        self.assertEqual(self.job["deliver"], "wechat_native:other_wxid_new")
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_direct_schedule_does_not_resolve_a_stale_id_into_another_contact(self):
+        actor = self.actor_for("mcp")
+        self.address.return_value = [{"id": "someone_else", "type": "contact", "name": "other_wxid"}]
+        body = {"choices": [self.contact], "spec": {"prompt": "检查频道", "schedule": "5m"}}
+        with self.assertRaisesRegex(ValueError, "通讯录"):
+            routines.create_direct(self.s, actor, body, actor.turn)
+        self.assertIsNone(self.current)
+        # Editing the time of a persisted task cannot redirect it, either.
+        self.address.return_value = [self.contact]
+        self.job["deliver"] = "wechat_native:研发同事"
+        self.signed()
+        self.job["schedule"] = {"kind": "interval", "minutes": 60}
+        self.address.return_value = [{"id": "someone_else", "type": "contact", "name": "other_wxid"}]
+        with self.assertRaisesRegex(ValueError, "通讯录"):
+            routines.bind(self.job)
+
+    def test_security_scan_and_registration_failure_do_not_leave_an_active_callback(self):
+        actor = self.actor_for("webui")
+        body = {"choices": [], "spec": {"prompt": "bad", "schedule": "5m"}}
+        with self.assertRaisesRegex(ValueError, "Hermes"):
+            routines.create_direct(self.s, actor, body, actor.turn)
+        self.do_create.assert_not_called()
+        body["spec"]["prompt"] = "ok"
+        self.do_create.side_effect = ValueError("invalid time")
+        with self.assertRaisesRegex(ValueError, "invalid time"):
+            routines.create_direct(self.s, actor, body, actor.turn)
+        self.assertIsNone(self.binding.get())
+        self.do_create.side_effect = self._native_create
+        routines.create_direct(self.s, actor, body, actor.turn)
+        self.assertTrue(routines.owner_authorized(self.s, self.current))
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_each_native_target_and_explicit_failure_lane_has_its_own_operation(self):
+        self.actor.source = "webui"
+        self.job.update(deliver="wechat_native:研发同事,telegram:123,wechat_native:filehelper,wechat_native:other_wxid",
+                        failure_deliver="wechat_native:filehelper,wechat_native")
+        self.signed()
+        self.assertEqual(self.job["deliver"], "wechat_native:other_wxid,telegram:123,wechat_native:filehelper")
+        self.assertEqual(routines.authorized_targets(self.s, self.job), {"other_wxid", "filehelper"})
+        self.assertTrue(routines.owner_authorized(self.s, self.job))
+        for target, failure in (("other_wxid", False), ("filehelper", False), ("filehelper", True), ("owner", True)):
+            self.assertEqual(self.send(target={**self.target, "chat_id": target}, for_failure=failure), "sent")
+        operations = [call.kwargs["operation"] for call in self.dispatcher.call_args_list]
+        self.assertEqual(len(set(operations)), 4)
+        self.assertEqual(self.send(target={**self.target, "chat_id": "other_wxid"}, for_failure=True), "denied")
+        self.job["deliver"] += ",wechat_native:wxid_intruder"
+        self.assertIsNone(routines.grant(self.s, self.job))
+        self.assertEqual(self.send(target={**self.target, "chat_id": "wxid_intruder"}), "denied")
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_authenticated_clock_or_prompt_edits_reseal_existing_and_legacy_grants(self):
+        self.actor.source = "webui"
+        for delivery in ("local", "wechat_native:other_wxid"):
+            with self.subTest(delivery=delivery):
+                job = {**self.job, "prompt": "按之前说的处理", "deliver": delivery}
+                if delivery == "local":
+                    old = [routines._TOOLS, ["other_wxid"]]
+                    job[routines._TOOLS] = {"targets": old[1], "tag": routines._tag(self.s, self.own, old, job)}
+                    self.assertTrue(routines.owner_authorized(self.s, job))
+                else:
+                    job[routines._AUTH] = routines._tag(self.s, self.own, "other_wxid", job)
+                    self.assertTrue(routines.owner_authorized(self.s, job))
+                    self.assertEqual(routines.authorized_targets(self.s, job), {"other_wxid"})
+                for mutation in ({"schedule": {"kind": "interval", "minutes": 120}}, {"prompt": "新内容"}):
+                    job.update(mutation)
+                    self.assertIsNone(routines.grant(self.s, job))
+                    routines.bind(job)
+                    self.assertTrue(routines.owner_authorized(self.s, job))
+
+    def test_third_party_requires_authenticated_creator_and_current_external_policy(self):
         self.job["deliver"] = "wechat_native:" + self.contact["id"]
         with self.assertRaises(ValueError):
             routines.bind(self.job)
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            self.actor.source = "group"
             with self.assertRaises(ValueError):
-                routines.bind(self.job)  # raw agent tool cannot lock an external recipient
+                routines.bind(self.job)
             with patch.object(native_service, "Service", return_value=self.s):
                 routines.bind(self.job, dashboard=True)
             self.assertEqual(self.job["failure_deliver"], "local")
-            self.address.assert_called_once_with(self.s, self.contact["id"])
         self.target["chat_id"] = self.contact["id"]
         self.current = deepcopy(self.job)
         self.assertEqual(self.send(), "denied")
@@ -314,7 +397,7 @@ class NativeRoutinesTests(unittest.TestCase):
         self.assertEqual(kwargs["target"], self.own)
         self.assertEqual(kwargs["source"], "cron")
         self.assertEqual(kwargs["media"], ["/tmp/native.png"])
-        self.assertEqual(kwargs["operation"], f"{self.job_id}:{self.execution}")
+        self.assertEqual(kwargs["operation"], f"routine-result-v2:{self.job_id}:{self.execution}:report:{self.own}")
         self.assertTrue(kwargs["live"]())
         self.queue_state = {"status": "sent"}
         self.assertEqual(self.send(), "denied")
@@ -364,35 +447,27 @@ class NativeRoutinesTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.call_args.kwargs["confirmation"], signature)
         self.assertEqual(self.dispatcher.call_count, 2)
 
-    def test_confirmed_creation_deduplicates_request_and_rejects_edited_repeat(self):
-        spec = dict(prompt="查看天气", schedule="1h")
-        kwargs = {"request_id": "c" * 48}
-        self.job["deliver"] += ":" + self.own
-        create = lambda s: routines.create_confirmed(self.s, self.own, self.own, s, "c"*48, "", "", **kwargs)
-        first = create(spec)
-        self.assertEqual(create(spec), first)
-        self.do_create.assert_called_once()
-        with self.assertRaises(ValueError):
-            create({**spec, "prompt": "另一个任务"})
-        with self.assertRaises(ValueError):
-            routines.create_confirmed(self.s, self.own, self.own, {**spec, "prompt": "bad"},
-                                      "d"*48, "", "", request_id="d"*48)
+    def test_legacy_result_keeps_any_previous_receipt_across_an_upgrade(self):
+        self.job[routines._AUTH] = routines._tag(self.s, self.own, self.own, self.job)
+        self.current = deepcopy(self.job)
+        self.assertEqual(self.send(), "sent")
+        self.assertEqual(self.dispatcher.call_args.kwargs["operation"], f"{self.job_id}:{self.execution}")
 
-    def test_room_membership_check_and_own_group_proof(self):
-        target = "testroom@chatroom"
-        self.address.return_value = [{"id": target, "type": "room"}]
-        origin, confirmed = "a"*48, "b"*48
-        spec = dict(prompt="天气", schedule="1h")
-        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
-            for confirm_id, code in ((origin, "c"*8), (confirmed, ""), ("invalid", "c"*8)):
-                with self.assertRaises(ValueError):
-                    routines.create_confirmed(self.s, self.own, target, spec, origin, confirm_id,
-                                              code, request_id=origin)
-            self.do_create.assert_not_called()
-            first = routines.create_confirmed(self.s, self.own, target, spec, origin, confirmed,
-                                              "c"*8, request_id=origin)
-            self.phone.members.assert_called_once_with(target, limit=1)
-        self.assertEqual(first["id"], self.job_id)
+    def test_transport_and_media_errors_survive_but_unverified_receipts_stay_unknown(self):
+        self.signed()
+        for code in ("invalid_media", "media_too_large", "transport", "unsupported_capability"):
+            self.dispatcher.return_value = {"state": "failed", "code": code}
+            self.assertEqual(self.send(), code)
+            self.dispatcher.return_value = {"state": "unknown", "code": code}
+            self.assertEqual(self.send(), "unknown")
+        self.dispatcher.return_value = {"state": "failed", "code": "/private/file"}
+        self.assertEqual(self.send(), "failed")
+
+    def test_file_error_is_not_reported_as_missing_authority(self):
+        self.signed()
+        self.s.spool.snapshot.side_effect = FileNotFoundError()
+        self.assertEqual(self.send(files=[("/missing.pdf", False)], force_document=True), "invalid_media")
+        self.dispatcher.assert_not_called()
 
 
 if __name__ == "__main__":

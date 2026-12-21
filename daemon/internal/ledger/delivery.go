@@ -65,7 +65,10 @@ func deliveryMAC(secret []byte, key string, r model.ActionRequest) string {
 		c.Type, hex.EncodeToString(text[:]), c.MediaID, c.SHA256,
 		strconv.FormatInt(r.Deadline.Unix(), 10), r.OfflinePolicy, r.DependsOnActionID,
 	}
-	if c.Type == "mention" {
+	if c.Type == "mention" && c.MemberIDs != nil {
+		fields[0] = "wn-delivery-mention-v2"
+		fields = append(fields, c.MemberIDs...)
+	} else if c.Type == "mention" {
 		fields[0] = "wn-delivery-mention-v1"
 		fields = append(fields, c.MemberID)
 	}
@@ -74,7 +77,7 @@ func deliveryMAC(secret []byte, key string, r model.ActionRequest) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// The channel signer attests to the authenticated WebUI action or a locked
+// The channel signer attests to the authenticated WebUI action or an owner-created
 // cron occurrence. A DM also needs independent proof from the phone inbox.
 func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, key string, r model.ActionRequest) error {
 	d, target := r.Delivery, r.Target
@@ -88,7 +91,7 @@ func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, ke
 	if !self && !(target.Type == "contact" && model.ValidPerson(target.ID) || target.Type == "room" && model.ValidRoom(target.ID)) {
 		return model.ErrForbidden
 	}
-	if r.Content.Type == "mention" && (target.Type != "room" || (d.Channel != "webui" && d.Channel != "owner_dm")) {
+	if r.Content.Type == "mention" && (target.Type != "room" || !d.MentionChannel()) {
 		return model.ErrForbidden
 	}
 	secret, err := hex.DecodeString(p.KeyHex)
@@ -120,6 +123,13 @@ func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, ke
 			return model.ErrForbidden
 		}
 		if self && d.Confirmation == "" {
+			return nil
+		}
+		// The paired signer binds the current owner's private inbox event,
+		// target and payload to a distinct operation. Never trust a supplied
+		// owner ID without checking the event above. Older clients can still
+		// complete an outstanding two-event confirmation below.
+		if !self && digestPattern.MatchString(d.Confirmation) {
 			return nil
 		}
 		if !confirmationID.MatchString(d.Confirmation) {

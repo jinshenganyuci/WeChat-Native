@@ -9,7 +9,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-import wechat_native
 from wechat_native import webctx
 
 
@@ -35,7 +34,7 @@ class WebTurnTests(unittest.TestCase):
                                     }))
         self.row = SimpleNamespace(status="started", generation=2, target_session_id="local-test",
                                    admission_id="admission-test", request_id="submit-test",
-                                   principal_id="uid:1000", payload={"text": "确认发送 abcdef01", "surface_v1": {
+                                   principal_id="uid:1000", payload={"text": "继续发吧", "surface_v1": {
                                        "client": {"name": "hermes-webapp", "kind": "webapp"}
                                    }})
         self.read = Mock(return_value=self.row)
@@ -80,11 +79,11 @@ class WebTurnTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_live_owner_browser_uses_only_committed_message(self):
-        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+    def test_live_owner_browser_authenticates_admission_not_message(self):
+        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
         self.read.assert_called_once_with(admission_id="admission-test")
 
-    def test_desktop_owner_direct_send_pins_original_recipient_and_text(self):
+    def test_desktop_owner_uses_structured_destination_and_composed_content(self):
         from wechat_native import dispatch, proactive
         from wechat_native.hermes import service
 
@@ -104,20 +103,17 @@ class WebTurnTests(unittest.TestCase):
         self.enterContext(patch.object(service, "Service", return_value=SimpleNamespace(root=root, phone=phone)))
         self.enterContext(patch.object(dispatch, "owner_id", return_value="wxid_owner"))
         send = self.enterContext(patch.object(dispatch, "deliver", return_value={"state": "sent", "sent": 1}))
-        args = {"action": "send", "target": room, "text": "在"}
-        for extra in ({"target": "222@chatroom"}, {"text": "已替换"}, {"confirmation": "forged"}):
+        args = {"action": "send", "target": room, "text": "根据上下文整理的更新"}
+        for extra in ({"target": "222@chatroom"}, {"actor": "owner"}, {"confirmation": "forged"}):
             result = json.loads(proactive._tool({**args, **extra}))
-            self.assertEqual(result.get("state"), "denied", result)
+            self.assertEqual(result.get("state"), "failed", result)
         send.assert_not_called()
         result = json.loads(proactive._tool(args))
         self.assertEqual(result.get("state"), "sent", result)
-        card = webctx._transform_llm_output()
-        self.assertIn(room, card)
-        self.assertEqual(card, result["message"])
-        self.assertNotIn("确认单", card)
+        self.assertIn(room, result["message"])
         send.assert_called_once()
         self.assertEqual(send.call_args.kwargs["target"], room)
-        self.assertEqual(send.call_args.kwargs["text"], "在")
+        self.assertEqual(send.call_args.kwargs["text"], args["text"])
         self.assertRegex(send.call_args.kwargs["confirmation"], "^[a-f0-9]{64}$")
         self.assertFalse((root / "send-approval.sqlite").exists())
         self.row.principal_id = "uid:2000"
@@ -127,9 +123,9 @@ class WebTurnTests(unittest.TestCase):
     def test_native_desktop_requires_the_same_active_owner_admission(self):
         self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop", "version": "1.0.8"}
         self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
-        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
         self.row.payload["surface_v1"]["surface"] = "desktop"
-        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
         self.row.principal_id = "uid:3000"
         self.assertIsNone(webctx.current())
         self.row.principal_id = "uid:1000"
@@ -150,7 +146,7 @@ class WebTurnTests(unittest.TestCase):
 
     def test_desktop_browser_batch_capability_is_not_cli_authority(self):
         self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
-        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
         for invalid in ({"clarify_batch": 1}, {"clarify_batch": True, "turn_author": {}},
                         {"clarify_batch": True, "allow_all": True}, None):
             self.row.payload["cli_turn_v1"] = invalid
@@ -219,18 +215,8 @@ class WebTurnTests(unittest.TestCase):
         self.assertIsNone(webctx.current())
         self.read.assert_called_once()
 
-    def test_only_output_hook_uses_admission_id_without_disabling_streaming(self):
-        presented = Mock(return_value="trusted confirmation card")
-        features = SimpleNamespace(web_card=presented)
-        ctx = SimpleNamespace(register_hook=Mock())
-        webctx.register(ctx)
-        hooks = {call.args[0]: call.args[1] for call in ctx.register_hook.call_args_list}
-        self.assertEqual(set(hooks), {"transform_llm_output"})
-        self.assertTrue(all(not call.kwargs for call in ctx.register_hook.call_args_list))
-        with patch.dict(vars(wechat_native), {"proactive": features}):
-            self.assertEqual(hooks["transform_llm_output"](turn_id="model-turn"), "trusted confirmation card")
-            presented.assert_called_once_with("local-test", "admission-test")
-            presented.reset_mock()
-            self.row.principal_id = "uid:2000"
-            self.assertIsNone(hooks["transform_llm_output"](turn_id="model-turn"))
-            presented.assert_not_called()
+    def test_no_output_replacement_and_attachment_only_turn_does_not_require_text(self):
+        self.row.payload.pop("text")
+        self.row.payload["attachments_v1"] = [{"type": "file"}]
+        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
+        self.assertFalse(hasattr(webctx, "_transform_llm_output"))

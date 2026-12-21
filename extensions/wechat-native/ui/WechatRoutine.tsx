@@ -11,15 +11,13 @@ import { Input } from '@/components/ui/input'
 import { Search } from '@/lib/icons'
 import type { CronDeliveryTarget } from '@/types/cron'
 
-import { deliveryTargets, toggleDelivery } from './routine-model'
-import { type Contact, isWechatRoute, validContact, WECHAT, wechatRecipient, withoutWechat } from './wechat-routes'
+import { type Contact, replaceWechat, validContact, WECHAT, wechatRecipient, wechatRoutes, withoutWechat } from './wechat-routes'
 
 type Page = { items: Contact[]; next_cursor?: string; restricted?: boolean }
 type Props = {
   available: boolean
   connectionId: null | string
   onChange: (deliver: string) => void
-  prompt: string
   value: string
 }
 
@@ -55,25 +53,27 @@ function Identity({ contact }: { contact: Contact }) {
   )
 }
 
-/** A separate dialog keeps the draft unchanged while searching. Never apply a first match automatically. */
-function Picker({ connectionId, onLock, prompt }: {
+type Selection = {
   connectionId: null | string
-  onLock: (route: string, contact?: Contact) => void
-  prompt: string
-}) {
+  label: (id: string) => string
+  selected: string[]
+  toggle: (id: string, contact?: Contact) => void
+  done: () => void
+}
+
+// Edit the draft in place. The stable ID selection survives paging and new search terms.
+function Picker({ connectionId, done, label, selected, toggle }: Selection) {
   const [q, setQuery] = useState('')
   const [page, setPage] = useState<Page>()
-  const [candidate, setCandidate] = useState<Contact>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const sequence = useRef(0)
 
   async function search(cursor = '') {
-    if (busy || !q.trim()) return
+    if (busy) return
     const generation = ++sequence.current
     setBusy(true)
     setError('')
-    setCandidate(undefined)
     if (!cursor) setPage(undefined)
     try {
       // Use the same (connection, profile) pair as the current routine, never the focused conversation.
@@ -95,20 +95,31 @@ function Picker({ connectionId, onLock, prompt }: {
   return (
     <DialogContent className="max-w-[min(27rem,92vw)]" bodyClassName="gap-3">
       <DialogTitle>选择微信收件人</DialogTitle>
-      <DialogDescription>任务保存后，每次运行的结果都会直接发给指定收件人。</DialogDescription>
+      <DialogDescription>可多选好友和群，用于接收每次运行的最终报告。仅需按条件推送时，可留空并在任务中说明分发规则。</DialogDescription>
       <div className="flex flex-wrap gap-2">
-        <Button onClick={() => onLock(WECHAT)} type="button" variant="secondary">管理员私聊</Button>
-        <Button onClick={() => onLock(WECHAT + ':filehelper')} type="button" variant="secondary">文件传输助手</Button>
+        {[WECHAT, WECHAT + ':filehelper'].map(id => (
+          <Button aria-pressed={selected.includes(id)} key={id} onClick={() => toggle(id)} type="button"
+            variant={selected.includes(id) ? 'default' : 'secondary'}>{wechatRecipient(id)}</Button>
+        ))}
       </div>
+      {selected.length > 0 && (
+        <div className="max-h-28 min-w-0 overflow-auto rounded-lg bg-muted/50 p-2">
+          {selected.map(id => (
+            <div className="flex min-w-0 items-center gap-2 py-0.5 text-xs" key={id}>
+              <bdi className="min-w-0 flex-1 break-all">{label(id)}</bdi>
+              <Button aria-label={'移除' + wechatRecipient(id)} onClick={() => toggle(id)} type="button" size="xs" variant="ghost">移除</Button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="flex items-center gap-2">
-        <Input aria-label="查找微信好友或群聊" className="min-w-0 flex-1" maxLength={128}
+        <Input aria-label="查找微信好友或群聊" className="min-w-0 flex-1" maxLength={256}
           onChange={event => {
             sequence.current++
             setQuery(event.target.value)
             setBusy(false)
             setError('')
             setPage(undefined)
-            setCandidate(undefined)
           }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
@@ -118,79 +129,73 @@ function Picker({ connectionId, onLock, prompt }: {
           }}
           placeholder="备注、昵称、群名或微信 ID" value={q}
         />
-        <Button disabled={!q.trim()} loading={busy} onClick={() => void search()} type="button" variant="outline">
-          <Search aria-hidden /> 查找
+        <Button loading={busy} onClick={() => void search()} type="button" variant="outline">
+          <Search aria-hidden /> {q.trim() ? '查找' : '浏览'}
         </Button>
       </div>
       {error && <p className="text-xs text-destructive" role="alert">{error}</p>}
-      {page && !candidate && (
+      {page && (
         <div className="grid min-w-0 gap-2">
-          <p aria-live="polite" className="text-xs text-muted-foreground">
-            {page.items.length ? '请核对 ID 后选择，重名的联系人会分别列出。' : '本页没有匹配的好友或群聊。'}
-          </p>
+          {page.restricted && <p className="text-xs text-muted-foreground">当前配对已关闭好友和群投递。可在「微信主动投递」中恢复。</p>}
+          {!page.items.length && <p className="text-xs text-muted-foreground" role="status">本页没有匹配的好友或群聊。</p>}
           <div className="max-h-56 min-w-0 divide-y divide-border overflow-auto">
-            {page.items.map(item => (
-              <button className="block w-full rounded-md px-2 py-2 hover:bg-muted focus-visible:outline-ring"
-                disabled={busy} key={item.target.id} onClick={() => setCandidate(item)} type="button">
-                <Identity contact={item} />
-              </button>
-            ))}
+            {page.items.map(item => {
+              const id = WECHAT + ':' + item.target.id
+              const selectedHere = selected.includes(id)
+              return (
+                <button aria-pressed={selectedHere} className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 hover:bg-muted focus-visible:outline-ring disabled:opacity-50"
+                  disabled={busy || (page.restricted !== false && !selectedHere)} key={id} onClick={() => toggle(id, item)} type="button">
+                  <Identity contact={item} />
+                  <span className="shrink-0 text-xs text-primary">{selectedHere ? '已选' : '添加'}</span>
+                </button>
+              )
+            })}
           </div>
           {page.next_cursor && (
             <Button disabled={busy} onClick={() => void search(page.next_cursor)} type="button" variant="ghost">下一页</Button>
           )}
         </div>
       )}
-      {page && candidate && (
-        <div className="grid min-w-0 gap-3 rounded-lg border border-border p-3">
-          <Identity contact={candidate} />
-          <p className="text-xs leading-5">将投递这项例行任务生成的文字及附件，到点不再询问。</p>
-          {prompt.trim() && <p className="max-h-24 overflow-auto whitespace-pre-wrap break-all text-xs text-muted-foreground">{prompt}</p>}
-          {page.restricted !== false && <p className="text-xs text-muted-foreground">当前只能选择管理员或文件传输助手。要选择其他收件人，请在「微信主动投递」中开启「允许主动投递到好友和群」。</p>}
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button onClick={() => setCandidate(undefined)} type="button" variant="ghost">重新选择</Button>
-            <Button disabled={page.restricted !== false} type="button"
-              onClick={() => page.restricted === false && onLock(WECHAT + ':' + candidate.target.id, candidate)}>
-              确认锁定收件人
-            </Button>
-          </div>
-        </div>
-      )}
+      <div className="flex items-center justify-between gap-2">
+        <span aria-live="polite" className="text-xs text-muted-foreground">已选 {selected.length} 个收件人</span>
+        <Button onClick={done} type="button">完成</Button>
+      </div>
     </DialogContent>
   )
 }
 
-export default function WechatRoutine({ available, connectionId, onChange, prompt, value }: Props) {
+export default function WechatRoutine({ available, connectionId, onChange, value }: Props) {
   const [open, setOpen] = useState(false)
-  const [chosen, setChosen] = useState<Contact>()
-  const selected = deliveryTargets(value).filter(isWechatRoute)
+  const [names, setNames] = useState<Record<string, string>>({})
+  const selected = wechatRoutes(value)
   const checked = selected.length > 0
   const blocked = !available && !checked
-  const label = selected.map(id => wechatRecipient(id)).join('、')
-  const name = chosen && selected.length === 1 && selected[0] === WECHAT + ':' + chosen.target.id ? display(chosen) : ''
+  const label = (id: string) => (names[id] ? names[id] + ' · ' : '') + wechatRecipient(id)
 
-  function lock(route: string, contact?: Contact) {
-    setOpen(false)
-    setChosen(contact)
-    onChange(toggleDelivery(withoutWechat(value), route, true))
+  function toggle(id: string, contact?: Contact) {
+    if (contact) setNames(current => ({ ...current, [id]: display(contact) }))
+    const recipients = selected.includes(id) ? selected.filter(route => route !== id) : [...selected, id]
+    onChange(replaceWechat(value, recipients))
   }
 
   return (
     <div className="flex min-w-0 items-start gap-1">
       <label className="routines-check min-w-0 flex-1" data-disabled={blocked || undefined}>
         <Checkbox aria-label="WeChat Native" checked={checked} disabled={blocked}
-          onCheckedChange={next => next === true ? lock(WECHAT) : onChange(withoutWechat(value))} />
+          onCheckedChange={next => next === true ? setOpen(true) : onChange(withoutWechat(value))} />
         <span className="routines-check-text">
           <span className="inline-flex items-center gap-1.5"><SiWechat aria-hidden color="#07C160" size={16} title="" />WeChat Native</span>
           <span aria-live="polite" className="routines-field-note break-all">
-            {checked ? <>{name && <bdi>{name} · </bdi>}<bdi dir="ltr">{label}</bdi></> : available ? '默认发给管理员' : '请先连接并绑定管理员'}
+            {checked ? selected.map(id => <bdi className="block" key={id}>{label(id)}</bdi>) : available ? '自动投递最终报告，可多选好友和群' : '请先连接并绑定管理员'}
           </span>
         </span>
       </label>
-      {checked && available && (
+      {available && (
         <Dialog onOpenChange={setOpen} open={open}>
-          <Button aria-label="更换微信收件人" className="mt-1.5" onClick={() => setOpen(true)} size="sm" type="button" variant="ghost">更换</Button>
-          {open && <Picker connectionId={connectionId} onLock={lock} prompt={prompt} />}
+          <Button aria-label="选择微信收件人" className="mt-1.5" onClick={() => setOpen(true)} size="sm" type="button" variant="ghost">
+            {checked ? '编辑' : '选择'}
+          </Button>
+          {open && <Picker connectionId={connectionId} done={() => setOpen(false)} label={label} selected={selected} toggle={toggle} />}
         </Dialog>
       )}
     </div>

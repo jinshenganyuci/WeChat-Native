@@ -177,7 +177,7 @@ func TestQuoteRequiresEventAndRejectsSuppliedNativeIDs(t *testing.T) {
 		t.Fatal("invalid quote reached backend")
 	}
 	check(t, h, request("POST", "/v1/actions", reply), 202, "task")
-	if d.lastRequest.ReplyToEventID != "event-1" || d.lastRequest.Content != (model.Content{Type: "quote", Text: "hello"}) {
+	if d.lastRequest.ReplyToEventID != "event-1" || !d.lastRequest.Content.Equal(model.Content{Type: "quote", Text: "hello"}) {
 		t.Fatal("unexpected quote shape")
 	}
 	for _, kind := range []string{"voice", "video"} {

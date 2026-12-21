@@ -8,8 +8,7 @@ import re
 import sqlite3
 import time
 
-from .access import AccessError
-from .phone import PhoneError, _action_id
+from .phone import PhoneError, _ACTION_ERRORS, _action_id
 from .pump import _private
 
 _SCHEMA = """
@@ -18,8 +17,11 @@ CREATE TABLE IF NOT EXISTS wn_dispatch (
     state TEXT NOT NULL DEFAULT 'ready', upload TEXT, action TEXT, due INTEGER
 );
 CREATE INDEX IF NOT EXISTS wn_dispatch_due ON wn_dispatch(scope,due) WHERE due IS NOT NULL;
-CREATE TABLE IF NOT EXISTS wn_cron_tools (
-    idem TEXT PRIMARY KEY, parts INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS wn_dispatch_recipients (
+    request TEXT PRIMARY KEY, recipients TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wn_dispatch_issue (
+    idem TEXT PRIMARY KEY, code TEXT NOT NULL
 );
 """
 _DENIED = "当前身份没有主动投递权限。"
@@ -38,8 +40,8 @@ def _proof_ok(source, external, event_id, confirmation):
             return False
         if not external:
             return not confirmation
-        return (re.fullmatch("[a-f0-9]{48}:[a-f0-9]{8}", confirmation)
-                and not confirmation.startswith(event_id + ":"))
+        return (_PROOF.fullmatch(confirmation) or (
+            re.fullmatch("[a-f0-9]{48}:[a-f0-9]{8}", confirmation) and not confirmation.startswith(event_id + ":")))
     return (source == "webui" and not event_id
             and (_PROOF.fullmatch(confirmation) if external else not confirmation))
 
@@ -51,14 +53,38 @@ def _journal(root):
     with closing(sqlite3.connect(path, timeout=5)) as db:
         db.row_factory = sqlite3.Row
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-            raise AccessError(_DENIED)
+            raise sqlite3.OperationalError("dispatch WAL unavailable")
         db.execute("PRAGMA synchronous=FULL")
         db.executescript(_SCHEMA)
         yield db
 
 
+def claim_recipients(root, request, recipients):
+    """Pin an explicit retry to its resolved IDs before any recipient is contacted."""
+    with _journal(root) as db, db:
+        db.execute("INSERT OR IGNORE INTO wn_dispatch_recipients VALUES (?,?)", (request, recipients))
+        return db.execute("SELECT recipients FROM wn_dispatch_recipients WHERE request=?",
+                          (request,)).fetchone()[0] == recipients
+
+
 def _row(db, key):
-    return db.execute("SELECT * FROM wn_dispatch WHERE idem=?", (key,)).fetchone()
+    return db.execute("""SELECT d.*, i.code AS reason FROM wn_dispatch d
+                      LEFT JOIN wn_dispatch_issue i USING(idem) WHERE d.idem=?""", (key,)).fetchone()
+
+
+# Retain stable daemon states, never private phone data or arbitrary reason strings.
+_RECEIPT_REASONS = {
+    "pending_evidence", "native_id_missing", "receipt_timeout", "daemon_restart", "binding_changed",
+    "deadline", "dependency_failed", "target_denied", "cancelled_by_client", "pre_submit_failed",
+    "unsupported_capability",
+}
+
+
+def _reason(db, key, code):
+    if code:
+        db.execute("INSERT OR REPLACE INTO wn_dispatch_issue(idem, code) VALUES(?,?)", (key, code))
+    else:
+        db.execute("DELETE FROM wn_dispatch_issue WHERE idem=?", (key,))
 
 
 def _record(db, binding, key, action):
@@ -74,9 +100,14 @@ def _record(db, binding, key, action):
     if status not in ("sent", "failed"):
         status = "unknown"
     with db:
-        db.execute("""UPDATE wn_dispatch SET action=?, state=?, due=? WHERE idem=?
-                  AND state='unknown' AND (action IS NULL OR action=?)""",
-                   (ident, status, int(time.time()) + 30 if status == "unknown" else None, key, ident))
+        updated = db.execute("""UPDATE wn_dispatch SET action=?, state=?, due=? WHERE idem=?
+                             AND state='unknown' AND (action IS NULL OR action=?)""",
+                             (ident, status, int(time.time()) + 30 if status == "unknown" else None, key, ident))
+        if updated.rowcount:
+            reason = action.get("reason_code")
+            if not isinstance(reason, str) or reason not in _RECEIPT_REASONS:
+                reason = state
+            _reason(db, key, None if status == "sent" else reason)
     if _row(db, key)["action"] != ident:
         raise PhoneError(409, "receipt_mismatch")
 
@@ -115,9 +146,19 @@ def _submit(db, phone, key, request, **proof):
     try:
         receipt = phone.submit_delivery(key, request, **proof)
     except PhoneError as exc:
-        if exc.code == "http" and exc.status in (400, 401, 403, 409, 410, 422):
-            with db:
-                db.execute("""UPDATE wn_dispatch SET state='failed',due=NULL WHERE idem=?
-                              AND state='unknown' AND action IS NULL""", (key,))
+        # Preserve ambiguity on a transport failure or an unclassified server
+        # error. A matching phone receipt always wins a race with this update.
+        local = {"request_too_large", "invalid_mention", "disabled", "invalid_delivery"}
+        known = local | _ACTION_ERRORS | {"tls", "transport"}
+        code = exc.code if exc.code in known else f"http_{exc.status}" if exc.status else "receipt_missing"
+        rejected = (code in local or exc.status in (400, 401, 403, 409, 410, 413, 422)
+                    or (exc.status, code) in ((429, "queue_full"), (503, "wechat_not_ready"),
+                                               (507, "insufficient_storage")))
+        with db:
+            updated = db.execute("""UPDATE wn_dispatch SET state=?,due=? WHERE idem=?
+                                 AND state='unknown' AND action IS NULL""",
+                                 ("failed" if rejected else "unknown", None if rejected else int(time.time()) + 30, key))
+            if updated.rowcount:
+                _reason(db, key, code)
         return
     _record(db, request["binding"], key, receipt)

@@ -323,7 +323,8 @@ def check_phase2_quote(doc):
     request, quote = schemas["ActionRequest"], schemas["Quote"]
     choices = request["properties"]["content"]["oneOf"]
     text = quote["properties"]["text"]
-    require({item["$ref"].split("/")[-1] for item in choices} == {"Text", "Quote", "Attachment", "RoomMention"}
+    require({item["$ref"].split("/")[-1] for item in choices} == {
+                "Text", "Quote", "Attachment", "RoomMention", "RoomMentionBatch"}
             and set(quote["required"]) == quote["properties"].keys() == {"type", "text"}
             and not quote["additionalProperties"] and quote["properties"]["type"]["const"] == "quote"
             and text["maxLength"] == 8000 and re.search(text["pattern"], "引用回复")
@@ -413,7 +414,11 @@ def check_m5(doc):
     capability = doc["components"]["schemas"]["Capability"]
     rules = capability["allOf"]
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
-    require(names.keys() == directions.keys() | {"typing", "room_mention"} and len(rules) == len(directions) + 2
+    send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct"}
+    require(names.keys() == directions.keys() | send_only and len(rules) == len(names)
+            and all(names[k]["properties"] == {"direction": {"const": "send"},
+                                               "max_bytes": False, "mime_types": False}
+                    for k in send_only)
             and names["voice"]["properties"] == {"direction": {"const": "receive"},
                                                   "max_bytes": False, "mime_types": False}
             and all(names[k]["properties"]["direction"]["enum"] == directions[k]
@@ -565,7 +570,7 @@ def check_admin_delivery(doc):
             and signed["not"] == {"required": ["reply_to_event_id"]}
             and signed["if"]["properties"]["target"]["properties"]["type"]["const"] == "room"
             and signed["then"]["properties"]["delivery"]["required"] == ["confirmation"],
-            "admin deliveries exclude replies and quotes, room delivery requires approval")
+            "admin deliveries exclude replies and quotes, room delivery requires signed proof")
     deadline = signed["properties"]["deadline"]["pattern"]
     require(re.fullmatch(deadline, "2000-01-01T00:00:00Z")
             and re.fullmatch(deadline, "2000-01-01T00:00:00+00:00")
@@ -579,14 +584,21 @@ def check_admin_delivery(doc):
             and set(props["channel"]["enum"]) == {"owner_dm", "webui", "cron"}
             and props["signature"]["pattern"] == "^[0-9a-f]{64}$", "closed admin delivery envelope")
     dm, other = proof["then"], proof["else"]
+    direct = profile["owner-dm-direct"]
+    require(direct["since"] == "0.12.0" and direct["requires-origin-event"] is True
+            and direct["capability"] == {"name": "owner_dm_direct", "direction": "send"}
+            and direct["external-proof"] == "^[0-9a-f]{64}$", "authenticated owner DM direct capability")
+    dm_proof = dm["properties"]["confirmation"]["pattern"]
     require(proof["if"]["properties"]["channel"]["const"] == "owner_dm"
             and dm["required"] == ["origin_event_id"]
             and props["origin_event_id"]["pattern"] == "^[0-9a-f]{48}$"
-            and dm["properties"]["confirmation"]["pattern"] == "^[0-9a-f]{48}:[0-9a-f]{8}$"
+            and all(re.fullmatch(dm_proof, s) for s in ("a" * 64, "a" * 48 + ":" + "b" * 8))
+            and not any(re.fullmatch(dm_proof, s) for s in (
+                "", "x" * 64, "A" * 64, "a" * 63, "0" * 65, "a" * 48, "a" * 48 + ":" + "b" * 9))
             and other["not"] == {"required": ["origin_event_id"]}
             and other["properties"]["confirmation"]["pattern"] == "^[0-9a-f]{64}$"
             and other["if"]["properties"]["channel"]["const"] == "cron"
-            and other["then"]["required"] == ["confirmation"], "separate origin and approval evidence")
+            and other["then"]["required"] == ["confirmation"], "separate origin and channel evidence")
     mac = profile["signature"]
     require(mac["algorithm"] == "HMAC-SHA256" and mac["encoding"] == "lowercase-hex"
             and mac["key-bytes"] == 32 and mac["fields"] == [
@@ -599,49 +611,76 @@ def check_admin_delivery(doc):
 
 def check_room_mention(doc):
     profile = doc["x-room-mention"]
-    require(doc["info"]["version"] == "1.0.0-draft.11" and profile["since"] == "0.10.0"
+    require(doc["info"]["version"] == "1.0.0-draft.12" and profile["since"] == "0.10.0"
             and profile["extends"] == "x-admin-delivery"
             and profile["peer-requires"] == ["m3", "m4", "phase2", "room_mention"]
             and profile["capability"] == {"name": "room_mention", "direction": "send"}
-            and profile["external-delivery-required"] is True and profile["max-members"] == 1
+            and profile["external-delivery-required"] is True and profile["max-members"] == 512
             and all(profile[prop] is False for prop in ("allow-self", "allow-all", "allow-offline-queue",
                                                         "allow-text-fallback")),
             "native room mention requires negotiation and external delivery")
     schemas = doc["components"]["schemas"]
-    caps = [rule["then"]["properties"] for rule in schemas["Capability"]["allOf"]
-            if rule["if"]["properties"]["name"] == {"const": "room_mention"}]
-    require(caps == [{"direction": {"const": "send"}, "max_bytes": False, "mime_types": False}],
-            "room mention capability is send-only and contains no media bounds")
-    schema = schemas["RoomMention"]
-    props = schema["properties"]
-    require(schema["type"] == "object" and schema["additionalProperties"] is False
-            and set(schema["required"]) == props.keys() == {"type", "text", "member_id"}
-            and props["type"] == {"const": "mention"} and resolve(doc, props["member_id"]) == schemas["PersonId"]
-            and not {"member_id", "mentions"} & schemas["Text"]["properties"].keys(),
-            "native mention is a separate closed single-member content type")
-    text = props["text"]
-    valid = ["@测试成员\u2005请检查。", "@Alpha Beta\u2005\n说明如下\n", "@📄\u2005x"]
-    invalid = ["@测试成员 请检查。", "@甲\u2005　\n", "@甲\u2005内容\u2005尾巴", "@甲乙 \u2005a",
+    for flag in ("batch", "cron"):
+        ext = profile[flag]
+        require(ext["since"] == "0.12.0"
+                and ext["capability"] == {"name": "room_mention_" + flag, "direction": "send"}
+                and ext["peer-requires"] == [*profile["peer-requires"], "room_mention_batch"],
+                "room mention extensions require explicit negotiation")
+    require(profile["batch"]["allows-empty-body"] is True, "negotiated mention-only delivery")
+    for name, field in (("RoomMention", "member_id"), ("RoomMentionBatch", "member_ids")):
+        schema = schemas[name]
+        props = schema["properties"]
+        require(schema["type"] == "object" and schema["additionalProperties"] is False
+                and set(schema["required"]) == props.keys() == {"type", "text", field}
+                and props["type"] == {"const": "mention"}
+                and not {field, "mentions"} & schemas["Text"]["properties"].keys(),
+                "closed mention content without mixing single/batch fields or plain text")
+        member = props[field]
+        if field == "member_ids":
+            require(member["type"] == "array" and member["uniqueItems"] is True
+                    and member["minItems"] == 2 and member["maxItems"] == profile["max-members"],
+                    "batch mention ID list must contain 2 to 512 unique members")
+            member = member["items"]
+        require(resolve(doc, member) == schemas["PersonId"]
+                and all(re.fullmatch(member["not"]["pattern"], v) for v in ("ALL", "Everyone"))
+                and not re.fullmatch(member["not"]["pattern"], "wxid_fixture"),
+                "only individual IDs may be mentioned")
+    text = schemas["RoomMention"]["properties"]["text"]
+    batch = schemas["RoomMentionBatch"]["properties"]["text"]
+    valid = ["@测试成员\u2005请检查。", "@Alpha Beta\u2005\n说明如下\n", "@📄\u2005x", "@甲\u2005", "@甲\u2005　\n"]
+    invalid = ["@测试成员 请检查。", "@甲\u2005内容\u2005尾巴", "@甲乙 \u2005a",
                "@ 甲乙\u2005a", "@\u2005a", "@@甲\u2005a", "@所有人\u2005a", "@ALL\u2005a",
                "@甲\n乙\u2005a", "@甲\u2005a\0", "@" + "测" * 129 + "\u2005b"]
-    require(text["type"] == "string" and text["minLength"] == 4 and text["maxLength"] == 8000
+    require(text["type"] == "string" and text["minLength"] == 3 and text["maxLength"] == 8000
             and all(re.fullmatch(text["pattern"], v) for v in valid)
-            and not any(re.fullmatch(text["pattern"], v) for v in invalid),
-            "native mention text must contain an exact prefix and nonblank body")
+            and not any(re.fullmatch(text["pattern"], v) for v in invalid + ["@甲\u2005@乙\u2005通知"]),
+            "single mention prefix must designate exactly one member")
+    prefix = "@一\u2005"
+    require(batch["type"] == "string" and batch["minLength"] == 6 and batch["maxLength"] == 8000
+            and all(re.fullmatch(batch["pattern"], prefix + v) for v in valid)
+            and not any(re.fullmatch(batch["pattern"], prefix + v) for v in invalid)
+            and not any(re.fullmatch(batch["pattern"], v) for v in valid)
+            and re.fullmatch(batch["pattern"], prefix * 512)
+            and not re.fullmatch(batch["pattern"], prefix * 513),
+            "multi-member mention requires contiguous prefixes and optional body")
     request = schemas["ActionRequest"]
     rule = [entry["then"] for entry in request["allOf"]
             if entry["if"]["properties"]["content"]["properties"]["type"] == {"const": "mention"}]
     require(rule == [{"required": ["delivery"], "properties": {
                 "target": {"properties": {"type": {"const": "room"}}},
                 "delivery": {"required": ["confirmation"], "properties": {
-                    "channel": {"enum": ["owner_dm", "webui"]},
+                    "channel": {"enum": ["owner_dm", "webui", "cron"]},
                 }},
                 "offline_policy": {"const": "reject"},
-            }}], "native mention needs a confirmed, online-only admin room delivery")
+            }}], "native mention needs a signed, online-only admin room delivery")
     mac, base = profile["signature"], doc["x-admin-delivery"]["signature"]
     require(all(mac[k] == base[k] for k in ("algorithm", "encoding", "key-bytes"))
             and mac["fields"] == ["wn-delivery-mention-v1", *base["fields"][1:], "content.member_id"],
             "native mention signature is distinct and binds the exact member ID")
+    multi = profile["batch"]["signature"]
+    require(all(multi[k] == base[k] for k in ("algorithm", "encoding", "key-bytes"))
+            and multi["fields"] == ["wn-delivery-mention-v2", *base["fields"][1:], "content.member_ids[*]"],
+            "batch mention binds every member in order using a separate signature version")
 
 
 def check_delivery(doc):
@@ -728,7 +767,8 @@ def main():
     check_admin_delivery(doc)
     check_room_mention(doc)
     check_fixture(doc, read("fixtures/m1.json"))
-    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, admin delivery, typing, room mention)")
+    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, "
+          "admin delivery, typing, direct owner DM, single/batch/Cron room mentions)")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { hasWechat, isWechatRoute, validContact, WECHAT, wechatRecipient, withoutWechat } from './wechat-routes.ts'
+import { hasWechat, isWechatRoute, patchWechatDraft, replaceWechat, validContact, WECHAT, wechatRecipient, wechatRoutes, withoutWechat } from './wechat-routes.ts'
 
 test('the bare channel is always the administrator, explicit channels retain exact IDs', () => {
   assert.equal(wechatRecipient(WECHAT), '管理员私聊')
@@ -24,13 +24,23 @@ test('removing or replacing the WeChat route preserves genuine other destination
   assert.ok(!hasWechat('feishu:WeChat_Native, weixin, all'))
 })
 
-test('editing the prompt forgets a confirmed external recipient but preserves safe destinations', () => {
-  const ordinary = 'feishu:ID, weixin, all'
-  assert.equal(withoutWechat(ordinary, true), ordinary)
-  assert.equal(withoutWechat('wechat_native:owner, weixin', true), 'wechat_native:owner, weixin')
-  assert.equal(withoutWechat('wechat_native:filehelper, weixin', true), 'wechat_native:filehelper, weixin')
-  assert.equal(withoutWechat('WeChat_Native:wxid_X, weixin', true), 'weixin')
-  assert.equal(withoutWechat('WeChat_Native:42@chatroom', true), 'local')
+test('one route per recipient, independent of non-WeChat report destinations', () => {
+  const routes = [WECHAT, WECHAT + ':42@chatroom', WECHAT + ':wxid_X', WECHAT + ':filehelper']
+  const start = 'feishu:ID, weixin, WeChat_Native:owner, wechat_native, WeChat_Native:42@chatroom'
+  assert.deepEqual(wechatRoutes(start), routes.slice(0, 2))
+  assert.equal(replaceWechat(start, [...routes, routes[1]]), 'feishu:ID,weixin,' + routes.join(','))
+  assert.equal(replaceWechat('local', routes), routes.join(','))
+  assert.equal(replaceWechat(start, []), 'feishu:ID,weixin')
+  assert.equal(replaceWechat(routes.join(','), []), 'local')
+})
+
+test('editing the prompt keeps every destination while changing profile clears only WeChat', () => {
+  const deliver = 'telegram,wechat_native:wxid_X,wechat_native:42@chatroom,wechat_native:filehelper'
+  const current = { profile: 'default', deliver, prompt: '抓取 TG 更新' }
+  const updated = patchWechatDraft(current, { prompt: '按内容决定通知哪些群' })
+  assert.equal(updated.deliver, deliver)
+  assert.equal(patchWechatDraft(updated, { profile: 'worker' }).deliver, 'telegram')
+  assert.equal(patchWechatDraft(updated, { profile: 'worker', deliver: 'wechat_native:wxid_X' }).deliver, 'local')
 })
 
 test('a candidate requires a verified friend or room target, never free text or another route', () => {

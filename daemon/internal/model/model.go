@@ -4,6 +4,7 @@ package model
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -31,11 +32,18 @@ type Target struct {
 	ID   string `json:"id"`
 }
 type Content struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	MediaID  string `json:"media_id,omitempty"`
-	SHA256   string `json:"sha256,omitempty"`
-	MemberID string `json:"member_id,omitempty"`
+	Type      string   `json:"type"`
+	Text      string   `json:"text,omitempty"`
+	MediaID   string   `json:"media_id,omitempty"`
+	SHA256    string   `json:"sha256,omitempty"`
+	MemberID  string   `json:"member_id,omitempty"`
+	MemberIDs []string `json:"member_ids,omitempty"`
+}
+
+// Equal compares the ordered recipients across the prepare/permit boundary.
+func (c Content) Equal(other Content) bool {
+	return c.Type == other.Type && c.Text == other.Text && c.MediaID == other.MediaID && c.SHA256 == other.SHA256 &&
+		c.MemberID == other.MemberID && slices.Equal(c.MemberIDs, other.MemberIDs)
 }
 
 func RequiresPhase2(kind string) bool {

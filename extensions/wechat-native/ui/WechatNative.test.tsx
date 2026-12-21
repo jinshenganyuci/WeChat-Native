@@ -287,7 +287,7 @@ function openDelivery() {
 }
 
 describe('WeChat Native external delivery setting', () => {
-  it('confirms only when enabling direct delivery for the current default profile binding', async () => {
+  it('toggles direct delivery for the current binding without an extra confirmation', async () => {
     const enabled = { ...editableDelivery, enabled: true, binding_token: 'b'.repeat(64) }
     api.mockResolvedValueOnce(paired).mockResolvedValueOnce(editableDelivery)
       .mockResolvedValueOnce(enabled).mockResolvedValueOnce(editableDelivery)
@@ -300,11 +300,9 @@ describe('WeChat Native external delivery setting', () => {
     expect(toggle.getAttribute('aria-checked')).toBe('false')
     expect(screen.getByText(/你本人在 Hermes 桌面端或网页版.*默认智能体.*直接发送消息或文件/)).toBeTruthy()
     expect(screen.getByText(/一次性或周期定时任务.*自动投递结果.*满足条件时调用微信工具或 MCP 发送.*无需逐次确认/)).toBeTruthy()
-    expect(screen.getByText(/管理员在微信私聊中要求代发时仍需确认.*好友、群成员和其他智能体无权代发/)).toBeTruthy()
+    expect(screen.getByText(/管理员微信私聊可直接操作.*好友、群成员和其他智能体无权代发/)).toBeTruthy()
     expect(screen.getByText(/手机 App 的「Hermes 配对」.*当前绑定.*主动外发授权/)).toBeTruthy()
     fireEvent.click(toggle)
-    expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(0)
-    fireEvent.click(screen.getByRole('button', { name: '确认开启好友和群投递' }))
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
     expect(screen.queryByRole('button', { name: '确认开启好友和群投递' })).toBeNull()
     expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
@@ -328,7 +326,7 @@ describe('WeChat Native external delivery setting', () => {
     expect(api.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'GET'])
   })
 
-  it('makes the service setting read-only and discards a pending enable on connection change', async () => {
+  it('makes the service setting read-only after a connection change', async () => {
     api.mockResolvedValueOnce(paired).mockResolvedValueOnce(editableDelivery)
       .mockResolvedValueOnce(paired).mockResolvedValueOnce({ enabled: false, editable: false, binding_token: '' })
     render(<WechatNative />)
@@ -336,8 +334,6 @@ describe('WeChat Native external delivery setting', () => {
     openDelivery()
     const toggle = await screen.findByRole('switch', { name: '允许主动投递到好友和群' }) as HTMLButtonElement
     await waitFor(() => expect(toggle.disabled).toBe(false))
-    fireEvent.click(toggle)
-    expect(screen.getByRole('button', { name: '确认开启好友和群投递' })).toBeTruthy()
     setOwner('test-b')
     await screen.findByText('微信主动投递')
     expect(screen.queryByRole('button', { name: '确认开启好友和群投递' })).toBeNull()
@@ -437,5 +433,72 @@ describe('WeChat Native work status', () => {
     expect(collapsed.open).toBe(false)
     expect(screen.queryByText('正在查询资料')).toBeNull()
     expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-b', profile: 'default' }, expect.objectContaining({ path: statusPath + '?profile=default' }))
+  })
+})
+
+const ownerMcpPath = '/api/plugins/wechat_native/delivery/mcp?profile=default'
+const mcpOff = { enabled: false, binding_token: 'a'.repeat(64) }
+const mcpOn = { enabled: true, binding_token: 'b'.repeat(64) }
+
+function toggleMcp(open: boolean) {
+  const panel = screen.getByText('独立 MCP 客户端').closest('details')!
+  panel.open = open
+  fireEvent(panel, new Event('toggle'))
+}
+
+describe('independent WeChat MCP credential', () => {
+  it('shows a new token once and revokes it using the last revision, never the credential itself', async () => {
+    const token = 'c'.repeat(64)
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(mcpOff)
+      .mockResolvedValueOnce({ ...mcpOn, token }).mockResolvedValueOnce(mcpOn).mockResolvedValueOnce(mcpOff)
+    render(<WechatNative />)
+    await screen.findByText('独立 MCP 客户端')
+    expect(api.mock.calls).toHaveLength(1)
+    toggleMcp(true)
+    fireEvent.click(await screen.findByRole('button', { name: '生成凭据' }))
+    await screen.findByText('已签发凭据')
+    const field = screen.getByLabelText('独立 MCP 凭据') as HTMLInputElement
+    expect(field.value).toBe(token)
+    expect(field.type).toBe('password')
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      path: ownerMcpPath, method: 'POST', body: { binding_token: mcpOff.binding_token, action: 'issue' }
+    }))
+    toggleMcp(false)
+    expect(field.value).toBe('')
+    toggleMcp(true)
+    await screen.findByText('已签发凭据')
+    expect(screen.queryByDisplayValue(token)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '撤销凭据' }))
+    await screen.findByText('未签发凭据')
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      path: ownerMcpPath, method: 'POST', body: { binding_token: mcpOn.binding_token, action: 'revoke' }
+    }))
+    expect(JSON.stringify(api.mock.calls)).not.toContain(token)
+  })
+
+  it('never exposes a late credential after changing profiles', async () => {
+    let complete: (value: typeof mcpOn & { token: string }) => void = () => {}
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(mcpOn)
+      .mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    render(<WechatNative />)
+    await screen.findByText('独立 MCP 客户端')
+    toggleMcp(true)
+    fireEvent.click(await screen.findByRole('button', { name: '更换凭据' }))
+    setOwner('test-b', 'friend')
+    await act(async () => complete({ ...mcpOn, token: 'e'.repeat(64) }))
+    expect(screen.queryByText('独立 MCP 客户端')).toBeNull()
+    expect(screen.queryByLabelText('独立 MCP 凭据')).toBeNull()
+    expect(api.mock.calls).toHaveLength(3)
+  })
+
+  it('does not automatically repeat a mutation or display untrusted response text', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(mcpOn).mockRejectedValueOnce(new Error('private detail'))
+    render(<WechatNative />)
+    await screen.findByText('独立 MCP 客户端')
+    toggleMcp(true)
+    fireEvent.click(await screen.findByRole('button', { name: '更换凭据' }))
+    await screen.findByText('未能核实操作结果，请刷新凭据状态。')
+    expect(screen.queryByText(/private detail/)).toBeNull()
+    expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(1)
   })
 })

@@ -106,10 +106,9 @@ VIEWS = {
 import WechatRoutine, { type WechatRoutineScope, useWechatRoutineTarget } from './WechatRoutine'
 import { hasWechat, isWechatRoute } from './wechat-routes'"""),
             ("interface DeliveryFieldProps {", """interface DeliveryFieldProps {
-  prompt: string
   wechatScope: WechatRoutineScope"""),
             ("DeliveryField({ onChange, profile, source, value }",
-             "DeliveryField({ onChange, profile, prompt, source, value, wechatScope }"),
+             "DeliveryField({ onChange, profile, source, value, wechatScope }"),
             ("  const selected = deliveryTargets(value)", """  const selected = deliveryTargets(value)
   const wechat = useWechatRoutineTarget(wechatScope)
   const wechatAvailable = wechatScope.eligible && wechat.isSuccess && wechat.data === true
@@ -123,7 +122,7 @@ import { hasWechat, isWechatRoute } from './wechat-routes'"""),
              """        {showWechat && (
           <WechatRoutine available={wechatAvailable} connectionId={wechatScope.connectionId}
             key={wechatScope.key}
-            onChange={onChange} prompt={prompt} value={value} />
+            onChange={onChange} value={value} />
         )}
         {!showWechat && !targets.isPending && !options.some(target => agentChatTarget(target.id) === null) && ("""),
         ),
@@ -148,7 +147,7 @@ _SHEET_DIGEST = "de8423b59924c1dd6d0bf1671fc14f8e100a9f81b488ff4e3f17c57cd83a494
 _SHEET_EDITS = (
     ("import { routineTitle } from './routine-model'", """import { routineTitle } from './routine-model'
 import { type WechatRoutineScope, useWechatRoutineScope, wechatRoutineScope } from './WechatRoutine'
-import { hasWechat, withoutWechat } from './wechat-routes'"""),
+import { hasWechat, patchWechatDraft, replaceWechat, wechatRoutes, withoutWechat } from './wechat-routes'"""),
     ("  const [draft, setDraft] = useState(() => initialDraft(sheet, job, activeProfile))", """  const [draft, setDraft] = useState(() => initialDraft(sheet, job, activeProfile))
   const wechatScope = useWechatRoutineScope(job ? source.scopeFor(job) : source.createScope(draft.profile))
   const [draftWechatScope, setDraftWechatScope] = useState(wechatScope.key)
@@ -162,29 +161,18 @@ import { hasWechat, withoutWechat } from './wechat-routes'"""),
     }
     return scope
   }"""),
-    ("  const set = (patch: Partial<RoutineDraft>) => setDraft(current => ({ ...current, ...patch }))", """  const set = (patch: Partial<RoutineDraft>) => setDraft(current => {
-    const next = { ...current, ...patch }
-    if (next.profile !== current.profile) next.deliver = withoutWechat(next.deliver)
-    else if (next.prompt !== current.prompt) next.deliver = withoutWechat(next.deliver, true)
-    return next
-  })"""),
-    ("    if (next === 'blank') {\n      set({ skills: [] })\n    }", """    setDraft(current => ({
-      ...current, ...(next === 'blank' ? { skills: [] } : {}), deliver: withoutWechat(current.deliver)
-    }))"""),
+    ("  const set = (patch: Partial<RoutineDraft>) => setDraft(current => ({ ...current, ...patch }))",
+     "  const set = (patch: Partial<RoutineDraft>) => setDraft(current => patchWechatDraft(current, patch))"),
     ("    setDraft(current => draftFromTemplate(picked, current))", """    setDraft(current => {
       const next = draftFromTemplate(picked, current)
-      return { ...next, deliver: withoutWechat(next.deliver) }
+      return patchWechatDraft(current, { ...next, deliver: replaceWechat(next.deliver, wechatRoutes(current.deliver)) })
     })"""),
-    ("onClick={() => setTemplate(null)}", """onClick={() => {
-                setTemplate(null)
-                setDraft(current => ({ ...current, deliver: withoutWechat(current.deliver) }))
-              }}"""),
     ("              source={source}\n            />", "              source={source}\n              wechatScope={wechatScope}\n            />"),
     ("interface FieldsProps {", "interface FieldsProps {\n  wechatScope: WechatRoutineScope"),
     ("function RoutineFields({ developer, draft, error, job, set, source }",
      "function RoutineFields({ developer, draft, error, job, set, source, wechatScope }"),
     ("<DeliveryField onChange={deliver => set({ deliver })} profile={draft.profile} source={source} value={draft.deliver} />",
-     """<DeliveryField onChange={deliver => set({ deliver })} profile={draft.profile} prompt={draft.prompt}
+     """<DeliveryField onChange={deliver => set({ deliver })} profile={draft.profile}
         source={source} value={draft.deliver} wechatScope={wechatScope} />"""),
     ("updateCronJob(job.id, updatePayload(draft, job), source.scopeFor(job))",
      "updateCronJob(job.id, updatePayload(draft, job), checkWechatOwner(source.scopeFor(job)))"),

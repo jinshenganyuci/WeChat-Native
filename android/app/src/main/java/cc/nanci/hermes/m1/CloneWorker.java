@@ -7,13 +7,16 @@ import android.util.Base64;
 import android.util.Log;
 import cc.nanci.hermes.m1.adapter.NativeAccount;
 import cc.nanci.hermes.m1.adapter.NativeJob;
+import cc.nanci.hermes.m1.adapter.NativeMention;
 import cc.nanci.hermes.m1.adapter.NativeTarget;
 import cc.nanci.hermes.m1.adapter.NativeDirectory;
 import cc.nanci.hermes.m1.adapter.NativeInbox;
 import cc.nanci.hermes.m1.adapter.NativeTyping;
 import cc.nanci.hermes.m1.adapter.NativeFavorites;
 import cc.nanci.hermes.m1.adapter.IncomingMedia;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import org.json.JSONArray;
 import java.io.File;
 import java.io.FileInputStream;
@@ -34,7 +37,7 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, voiceText, favorites, preSubmitFailure, typing, roomMention;
+    private boolean phase2, voiceText, favorites, preSubmitFailure, typing, roomMention, roomMentionBatch;
     private final NativeTyping typingState = new NativeTyping();
     private HookChannel link;
 
@@ -65,6 +68,7 @@ final class CloneWorker {
                         JSONObject result=c.call(new JSONObject().put("op","hello").put("uid",Process.myUid())
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
                                 .put("favorites",true).put("typing",typingAvailable).put("room_mention",roomMentionAvailable)
+                                .put("room_mention_batch",roomMentionAvailable)
                                 .put("build",3240).put("account",account));
                         require("bound".equals(result.getString("op")));
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
@@ -73,6 +77,7 @@ final class CloneWorker {
                         preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
                         typing=typingAvailable && Boolean.TRUE.equals(result.opt("typing"));
                         roomMention=phase2 && roomMentionAvailable && Boolean.TRUE.equals(result.opt("room_mention"));
+                        roomMentionBatch=roomMention && Boolean.TRUE.equals(result.opt("room_mention_batch"));
                         binding=result.getJSONObject("binding");
                         require(account.equals(binding.getString("account_id")) && binding.getLong("binding_epoch")>0);
                         PowerLease.update(ctx,true);
@@ -286,6 +291,17 @@ final class CloneWorker {
         }
     }
 
+    private NativeMention mention(JSONObject packet,String kind,String target,String text) throws IOException {
+        List<Object> batch=null;
+        if(packet.has("member_ids")) {
+            JSONArray items=packet.optJSONArray("member_ids");
+            require(items!=null);
+            batch=new ArrayList<>(items.length());
+            for(int i=0;i<items.length();i++) batch.add(items.opt(i));
+        }
+        return NativeMention.parse(kind,target,user,text,packet.opt("member_id"),batch,roomMentionBatch);
+    }
+
     private void handle(JSONObject task,boolean query) throws Exception {
         stage="prepare";
         String id=task.getString("id");
@@ -307,7 +323,7 @@ final class CloneWorker {
             require(!content.has("text") && content.opt("sha256") instanceof String && sha.matches("[a-f0-9]{64}"));
         }
         String text=content.optString("text","");
-        String member=NativeJob.mentionMemberId(kind,target,user,text,content.opt("member_id"));
+        NativeMention mentions=mention(content,kind,target,text);
         File source=NativeJob.needsFile(kind,query)?download(task,id,sha,limit):null;
         identity();
         final String permit;
@@ -316,11 +332,11 @@ final class CloneWorker {
             // A short-lived progress notice may expire in transit. Poll again
             // so the daemon can expire it without disconnecting the worker.
             if(System.currentTimeMillis()>=until)return;
-            boolean mention=!member.isEmpty();
+            boolean mention=mentions!=null;
             if(mention || controlled && !NativeTarget.room(target)) {
                 boolean current=false;
                 try {
-                    current=mention?NativeJob.currentMentionMember(ctx.getClassLoader(),user,target,member,text)
+                    current=mention?mentions.current(ctx.getClassLoader())
                             :NativeDirectory.friend(ctx.getClassLoader(),user,target);
                 } catch (Exception|LinkageError unavailable) {
                     Log.w(TAG,mention?"member check unavailable":"friend check unavailable");
@@ -336,7 +352,8 @@ final class CloneWorker {
             require("permit".equals(res.getString("op"))&&id.equals(res.getString("id")));
             require(target.equals(res.getString("target")) && controlled==res.getBoolean("controlled"));
             require(quoted==NativeJob.quoteId(kind,target,res.opt("quote_message_id")));
-            require(member.equals(NativeJob.mentionMemberId(kind,target,user,text,res.opt("member_id"))));
+            NativeMention approved=mention(res,kind,target,text);
+            require(mentions==null ? approved==null : mentions.matchesPermit(approved));
             permit=res.getString("permit");
         } else permit=task.getString("permit");
         require(permit.matches("[a-f0-9]{48}"));
@@ -344,7 +361,7 @@ final class CloneWorker {
         if(query)require(existing>0);
         NativeJob job=new NativeJob(ctx,user,id,kind,text,source,sha,
                 query?System.currentTimeMillis()+20000:until,existing,
-                query?null:local -> report(id,permit,local,"submitting",""),target,quoted,member);
+                query?null:local -> report(id,permit,local,"submitting",""),target,quoted,mentions);
         String result="unknown";
         stage=query?"receipt":"submit";
         try {

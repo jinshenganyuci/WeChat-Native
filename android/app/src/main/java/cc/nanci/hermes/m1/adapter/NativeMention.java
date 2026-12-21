@@ -3,43 +3,74 @@ package cc.nanci.hermes.m1.adapter;
 import cc.nanci.hermes.m1.mention.InboundGroupMention;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
-/** The verified 3240 wire format for a single member mention. */
-final class NativeMention {
+/** One native text operation with an ordered atuserlist and corresponding visible labels. */
+public final class NativeMention {
     static final String KIND = "mention";
     static final int FLAG = 1;
     static final int BUILDER_MODE = 5;
     private static final char SEPARATOR = '\u2005';
 
-    private NativeMention() {}
+    private final String room, self, text;
+    private final List<String> ids, labels;
 
-    static String memberId(String kind, String target, String self, String text, Object value)
-            throws IOException {
-        if (!KIND.equals(kind) && value == null) return "";
-        if (!KIND.equals(kind) || !NativeTarget.room(target) || !(value instanceof String id)
-                || !NativeDirectory.personal(id, self)) throw new IOException("invalid_mention");
-        label(text);
-        return id;
+    private NativeMention(String room, String self, String text, List<String> ids, List<String> labels) {
+        this.room = room;
+        this.self = self;
+        this.text = text;
+        this.ids = Collections.unmodifiableList(ids);
+        this.labels = Collections.unmodifiableList(labels);
     }
 
-    static String label(String text) throws IOException {
-        if (text == null || text.length() > 16000 || text.codePointCount(0, text.length()) > 8000
-                || !text.startsWith("@")) throw new IOException("invalid_mention");
-        int split = text.indexOf(SEPARATOR);
-        if (split < 2 || text.indexOf(SEPARATOR, split + 1) >= 0)
+    /** Accept exactly one of the legacy member_id or the negotiated member_ids array. */
+    public static NativeMention parse(String kind, String target, String self, String text,
+                                      Object single, List<?> batch, boolean batchSupported) throws IOException {
+        if (!KIND.equals(kind) && single == null && batch == null) return null;
+        if (!KIND.equals(kind) || !NativeTarget.room(target)
+                || (batch != null && (!batchSupported || single != null || batch.size() < 2
+                || batch.size() > InboundGroupMention.MAX_RECIPIENTS))) throw new IOException("invalid_mention");
+        List<?> raw = batch == null ? Collections.singletonList(single) : batch;
+        List<String> ids = new ArrayList<>(raw.size());
+        Set<String> seen = new HashSet<>();
+        for (Object value : raw) {
+            if (!(value instanceof String id) || !NativeDirectory.personal(id, self)
+                    || id.equalsIgnoreCase("everyone") || !seen.add(id))
+                throw new IOException("invalid_mention");
+            ids.add(id);
+        }
+        return new NativeMention(target, self, text, ids, labels(text, ids.size()));
+    }
+
+    private static List<String> labels(String text, int count) throws IOException {
+        if (text == null || text.length() > 16000 || text.codePointCount(0, text.length()) > 8000)
             throw new IOException("invalid_mention");
-        String label = text.substring(1, split);
-        String body = text.substring(split + 1);
-        if (label.codePointCount(0, label.length()) > 128 || space(label.codePointAt(0))
-                || space(label.codePointBefore(label.length())) || body.codePoints().allMatch(NativeMention::space)
-                || label.codePoints().anyMatch(c -> c == '@' || c == '＠' || c == 0x2028 || c == 0x2029
-                        || Character.getType(c) == Character.FORMAT || prohibited(c))
-                || body.codePoints().anyMatch(c -> c != '\t' && c != '\r' && c != '\n' && prohibited(c))
-                || label.equals("所有人") || label.equals("全体成员")
-                || label.equalsIgnoreCase("everyone") || label.equalsIgnoreCase("all"))
+        List<String> result = new ArrayList<>(count);
+        int pos = 0;
+        for (int i = 0; i < count; i++) {
+            int split = text.indexOf(SEPARATOR, pos);
+            if (split < pos + 2 || !text.startsWith("@", pos)) throw new IOException("invalid_mention");
+            String label = text.substring(pos + 1, split);
+            if (label.codePointCount(0, label.length()) > 128 || space(label.codePointAt(0))
+                    || space(label.codePointBefore(label.length()))
+                    || label.codePoints().anyMatch(c -> c == '@' || c == '＠' || c == 0x2028 || c == 0x2029
+                            || Character.getType(c) == Character.FORMAT || prohibited(c))
+                    || label.equals("所有人") || label.equals("全体成员")
+                    || label.equalsIgnoreCase("everyone") || label.equalsIgnoreCase("all"))
+                throw new IOException("invalid_mention");
+            result.add(label);
+            pos = split + 1;
+        }
+        // The native labels themselves are a valid message, with or without a trailing body.
+        if (text.indexOf(SEPARATOR, pos) >= 0 || text.substring(pos).codePoints()
+                .anyMatch(c -> c != '\t' && c != '\r' && c != '\n' && prohibited(c)))
             throw new IOException("invalid_mention");
-        return label;
+        return result;
     }
 
     private static boolean prohibited(int c) {
@@ -50,19 +81,26 @@ final class NativeMention {
         return c == 0x85 || c == ' ' || c >= '\t' && c <= '\r' || Character.isSpaceChar(c);
     }
 
-    static boolean matchesLabel(String label, String id, String nickname) {
-        return label.equals(id) || label.equals(nickname);
+    boolean matches(String account, String target, String body) {
+        return self.equals(account) && room.equals(target) && text.equals(body);
     }
 
-    static HashMap<String, String> metadata(String id) {
-        if (!NativeTarget.person(id)) throw new IllegalArgumentException("invalid_mention");
+    public boolean matchesPermit(NativeMention permit) {
+        return permit != null && matches(permit.self, permit.room, permit.text) && ids.equals(permit.ids);
+    }
+
+    public boolean current(ClassLoader loader) throws Exception {
+        return NativeDirectory.mentionMembers(loader, self, room, ids, labels);
+    }
+
+    HashMap<String, String> metadata() {
         // ChatFooter 3240 X0 emits CDATA, even when exactly one recipient is selected.
         HashMap<String, String> result = new HashMap<>();
-        result.put("atuserlist", "<![CDATA[" + id + "]]>");
+        result.put("atuserlist", "<![CDATA[" + String.join(",", ids) + "]]>");
         return result;
     }
 
-    static boolean matchesSource(Object source, String id) {
-        return source instanceof String xml && InboundGroupMention.hasSingleNativeRecipient(xml, id);
+    boolean matchesSource(Object source) {
+        return source instanceof String xml && InboundGroupMention.hasExactNativeRecipients(xml, ids);
     }
 }

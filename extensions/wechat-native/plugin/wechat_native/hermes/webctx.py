@@ -11,8 +11,8 @@ _WEB_PAYLOAD_FIELDS = {"text", "attachments_v1", "surface_v1", "display_v1", "fi
 _GUI_CLIENTS = (("hermes-webapp", "webapp"), ("hermes-desktop", "desktop"))
 
 
-def _submitted_text(row, session_id, admission_id, submission_id, generation, owner, same_owner):
-    """Use the committed submit text. Tool inputs, quotes and prompt additions are untrusted."""
+def _submitted_owner(row, session_id, admission_id, submission_id, generation, owner, same_owner):
+    """Verify admission provenance without reading the conversation or its attachments."""
     if (row is None or row.status != "started" or row.generation != generation
             or row.target_session_id != session_id or row.admission_id != admission_id
             or row.request_id != submission_id or not row.principal_id
@@ -40,8 +40,7 @@ def _submitted_text(row, session_id, admission_id, submission_id, generation, ow
     client = surface["client"]
     if not isinstance(client, dict) or (client.get("name"), client.get("kind")) not in _GUI_CLIENTS:
         return None
-    value = payload.get("text")
-    return value if isinstance(value, str) and value.strip() else None
+    return True
 
 
 def _stamp(authority, live, session_id, admission_id):
@@ -108,30 +107,17 @@ def _current():
         return None
     # Storage reads run outside the stream lock. A stopped or completed turn loses its claim.
     row = authority.persistence.admissions.get(admission_id=admission_id)
-    user_text = _submitted_text(row, session_id, admission_id, submission_id, generation, owner, same_owner)
-    if (user_text is None or _stamp(authority, live, session_id, admission_id) != generation
+    submitted = _submitted_owner(row, session_id, admission_id, submission_id, generation, owner, same_owner)
+    if (not submitted or _stamp(authority, live, session_id, admission_id) != generation
             or env("HERMES_SESSION_ACTOR_ID") != actor):
         return None
-    return session_id, admission_id, user_text
+    return session_id, admission_id
 
 
-def current() -> tuple[str, str, str] | None:
-    """Return logical session ID, durable admission ID and authenticated user input, or deny."""
+def current() -> tuple[str, str] | None:
+    """Return the authenticated session and durable admission ID, or deny."""
     try:
         return _current()
     except Exception as exc:
         logger.debug("Hermes GUI context unavailable (%s)", type(exc).__name__)
         return None
-
-
-def _transform_llm_output(**_kwargs):
-    active = current()
-    if active is None:
-        return None
-    # The dashboard resolves this late hook through the public plugin namespace.
-    from .. import proactive
-    return proactive.web_card(active[0], active[1])
-
-
-def register(ctx):
-    ctx.register_hook("transform_llm_output", _transform_llm_output)

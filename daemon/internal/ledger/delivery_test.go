@@ -187,7 +187,7 @@ func TestDeliveryOwnerConfirmationAndPermitFence(t *testing.T) {
 	id := func(i int) string { return page.Items[i].EventID }
 	r := deliveryRequest(b, "owner_dm", "123@chatroom")
 	r.Delivery.OriginEventID = id(1)
-	for _, c := range []string{"", id(1) + ":aabb11cc", id(0) + ":aabb11cc", id(2) + ":aabb11cc", id(3) + ":aabb11cc", id(4) + ":aabb11cc", id(5) + ":00000000", id(5), strings.Repeat("a", 64)} {
+	for _, c := range []string{"", id(1) + ":aabb11cc", id(0) + ":aabb11cc", id(2) + ":aabb11cc", id(3) + ":aabb11cc", id(4) + ":aabb11cc", id(5) + ":00000000", id(5), strings.Repeat("a", 63), strings.Repeat("A", 64)} {
 		r.Delivery.Confirmation = c
 		denied(t, s, native, signDelivery("denied", r))
 	}
@@ -265,5 +265,37 @@ func TestDeliveryMediaRecoveryAndRevocation(t *testing.T) {
 	}
 	if _, err := hex.DecodeString(w.Request.Delivery.Signature); err != nil {
 		t.Fatal("invalid retained evidence")
+	}
+}
+
+func TestOwnerDMDirectStillRequiresLivePrivateOwnerEvent(t *testing.T) {
+	s, b, _ := setup(t)
+	events := favoriteEvents(t, s, b)
+	policy := testDeliveryPolicy(s, b)
+	r := deliveryRequest(b, "owner_dm", "123@chatroom")
+	r.Delivery.OriginEventID = events[3].EventID
+	r.Deadline = time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	r.Delivery.Confirmation = strings.Repeat("d", 64)
+	denied(t, s, native, signDelivery("denied", r))
+	policy.AllowProactiveExternal = true
+	for _, source := range []string{"", strings.Repeat("0", 48), events[1].EventID, events[2].EventID} {
+		r.Delivery.OriginEventID = source
+		denied(t, s, native, signDelivery("denied", r))
+	}
+	r.Delivery.OriginEventID = events[3].EventID
+	denied(t, s, owner, signDelivery("denied", r))
+	forged := signDelivery("denied", r)
+	forged.Delivery.Confirmation = strings.Repeat("f", 64)
+	denied(t, s, native, forged)
+	event := submitReply(t, s, "direct-dm", signDelivery("direct-dm", r))
+	if _, err := s.Prepare(b); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return events[3].OccurredAt.Add(replyWindow) }
+	// New attempts with a stale event fail even for validly signed envelopes.
+	r.Deadline = s.now().Add(time.Minute).Truncate(time.Second)
+	denied(t, s, native, signDelivery("denied", r))
+	if w, err := s.Permit(b, event.ActionID); !errors.Is(err, model.ErrForbidden) || w.Permit != "" {
+		t.Fatal("expired origin was still permitted")
 	}
 }

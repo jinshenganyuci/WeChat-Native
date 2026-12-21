@@ -78,5 +78,5 @@ class ActivationTests(unittest.TestCase):
                           'mcp__wechat_native__search', 'mcp__wechat_native__members',
                           'mcp__wechat_native__schedule'})
         self.assertEqual({call.args[0] for call in ctx.register_hook.call_args_list},
-                         {'transform_llm_output', 'on_tool_start', 'post_tool_call',
+                         {'on_tool_start', 'post_tool_call',
                           'on_human_input_request', 'on_human_input_resolved'})

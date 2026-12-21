@@ -3,6 +3,8 @@ package cc.nanci.hermes.m1.adapter;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.SortedSet;
 import org.junit.Test;
 
@@ -29,6 +31,21 @@ public class NativeDirectoryTest {
                 "self;alice;self;", "self;" + "A".repeat(129)}) {
             assertThrows(IOException.class, () -> NativeDirectory.memberIds(malformed, "self"));
         }
+    }
+
+    @Test public void nativeMentionRequiresEveryCurrentMemberAndTheirPublicLabel() throws Exception {
+        List<String> ids = List.of("wxid_z", "wxid_b");
+        SortedSet<String> roster = NativeDirectory.memberIds("wxid_b;self;wxid_z;", "self");
+        Map<String, String> names = Map.of("wxid_b", "小梨", "wxid_z", "小明");
+        List<String> labels = List.of("小明", "小梨");
+        assertTrue(NativeDirectory.matchesMembers(roster, ids, labels, names));
+        assertTrue(NativeDirectory.matchesMembers(roster, ids, ids, Map.of()));
+        assertFalse(NativeDirectory.matchesMembers(roster, ids, List.of("小梨", "小明"), names));
+        assertFalse(NativeDirectory.matchesMembers(roster, ids, List.of("私人备注", "小梨"), names));
+        assertFalse(NativeDirectory.matchesMembers(roster, ids, labels, Map.of("wxid_z", "小明")));
+        roster.remove("wxid_b");
+        assertFalse(NativeDirectory.matchesMembers(roster, ids, labels, names));
+        assertFalse(NativeDirectory.matchesMembers(roster, ids, ids, Map.of()));
     }
 
     @Test public void lookupUsesLiteralSubstringAndStableDisplayPriority() {

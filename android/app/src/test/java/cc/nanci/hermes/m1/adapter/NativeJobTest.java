@@ -66,6 +66,22 @@ public final class NativeJobTest {
         }
     }
 
+    @Test public void aFileThenTextAndFurtherRecipientsEachGetOneIndependentSubmission() throws Exception {
+        String[] kinds = {"file", "text", "text", "mention", "file"};
+        String[] targets = {"123@chatroom", "123@chatroom", "wxid_friend", "456@chatroom", "wxid_second"};
+        for (int i = 0; i < kinds.length; i++) {
+            String target = targets[i];
+            long localId = i + 1;
+            assertTrue(NativeTarget.valid(target));
+            assertTrue(NativeJob.supported(kinds[i], true, true));
+            NativeJob.MediaRoute route = new NativeJob.MediaRoute(kinds[i]);
+            route.beginSubmission();
+            assertThrows(IOException.class, route::beginSubmission);
+            assertTrue(NativeTarget.outgoing(target, localId, target, localId, 1));
+            assertFalse(NativeTarget.outgoing(target, localId, target, localId - 1, 1));
+        }
+    }
+
     @Test public void reportingPreSubmitFailureFencesEveryLaterInvocation() {
         for (String kind : new String[]{"image", "native_gif", "video", "file", "quote", "text"}) {
             NativeJob.MediaRoute route = new NativeJob.MediaRoute(kind);

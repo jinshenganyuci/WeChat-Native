@@ -7,37 +7,15 @@ import json
 from . import mcp_server
 
 
-_TOOLS = {
-    "send": dict(mcp_server._TOOLS["wechat_prepare_send"], description=(
-        "直接发送微信文字、附件或群内 @ 给本人指定的好友或群。本人授权的定时任务可按条件发送，"
-        "例如有 Telegram 更新才推送。云盘文件先下载到 Hermes，再把本地绝对路径填入 media。"
-        "群内 @ 通过 member 指定一人，text 填正文，不混附件。重名请本人选择。回执未知时勿重发。")),
-    "search": {
-        "action": "search",
-        "description": "按本人提供的名称、备注或 ID 查找微信发送目标，包括好友和群。",
-        "required": ("target",),
-        "properties": {"target": mcp_server._TARGET},
-    },
-    "members": {
-        "action": "members",
-        "description": "在指定微信群中查找发送 @ 提醒的对象，target 填群名或群 ID，member 填成员昵称或 ID。",
-        "required": ("target", "member"),
-        "properties": {"target": mcp_server._TARGET,
-                       "member": mcp_server._TOOLS["wechat_prepare_send"]["properties"]["member"]},
-    },
-    "schedule": dict(mcp_server._TOOLS["wechat_prepare_schedule"], description=(
-        "按本人要求创建一次性或周期微信任务，将执行结果自动发送给指定好友或群。"
-        "同一份内容只用一种发送方式，避免在任务中重复推送。")),
-}
+_TOOLS = mcp_server._TOOLS
 
 
 def _invoke(tool, args):
     # Authorize inside the request, using exactly the same live GUI / job checks as
     # the native tool. No identity, approval, or action comes from MCP arguments.
     from . import proactive
-    payload = {key: value for key, value in args.items() if value is not None}
     try:
-        result = json.loads(proactive._tool(dict(payload, action=tool["action"])))
+        result = json.loads(proactive._tool(dict(args, action=tool["action"])))
         if isinstance(result, dict):
             return result
     except Exception:

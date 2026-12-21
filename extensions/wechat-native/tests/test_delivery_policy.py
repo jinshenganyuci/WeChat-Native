@@ -60,14 +60,14 @@ class DeliveryPolicyTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.post(self.route, json={"binding_token": snapshot["binding_token"],
                                                        "enabled": enabled}, **kw)
 
-    async def test_opt_in_and_revoke_without_restart_or_replaying_an_old_tab(self):
+    async def test_default_owner_delivery_and_explicit_revoke_without_replaying_an_old_tab(self):
         first = await self.get()
         self.assertTrue(first["editable"])
-        self.assertFalse(first["enabled"])
+        self.assertTrue(first["enabled"])
         self.assertFalse(self.policy_path.exists())
         self.assertTrue(self.allowed(self.owner))
         self.assertTrue(self.allowed("filehelper"))
-        self.assertFalse(self.allowed())
+        self.assertTrue(self.allowed())
         result = await self.post(first, True)
         self.assertEqual(result.status_code, 200)
         second = result.json()

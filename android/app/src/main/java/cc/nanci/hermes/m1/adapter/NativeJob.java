@@ -63,7 +63,8 @@ public final class NativeJob {
 
     final Context context;
     final ClassLoader loader;
-    final String kind, text, sha256, filename, actionId, target, memberId;
+    final String kind, text, sha256, filename, actionId, target;
+    final NativeMention mention;
     final File file;
     final long quoteMessageId;
     private final String account;
@@ -85,20 +86,20 @@ public final class NativeJob {
 
     public NativeJob(Context ctx, String user, String id, String type, String body, File media,
                      String hash, long until, long existing, Recorder reporter, String target, long quoted) {
-        this(ctx, user, id, type, body, media, hash, until, existing, reporter, target, quoted, "");
+        this(ctx, user, id, type, body, media, hash, until, existing, reporter, target, quoted, null);
     }
 
     public NativeJob(Context ctx, String user, String id, String type, String body, File media,
                      String hash, long until, long existing, Recorder reporter, String target, long quoted,
-                     String member) {
+                     NativeMention mention) {
         if (!NativeTarget.valid(target)) throw new IllegalArgumentException("invalid_target");
         if ("quote".equals(type) ? quoted <= 0 || NativeTarget.FILE_HELPER.equals(target) || media != null
                                  : quoted != 0) throw new IllegalArgumentException("invalid_reference");
-        if (NativeMention.KIND.equals(type) ? media != null || !NativeDirectory.personal(member, user)
-                || !NativeTarget.room(target) : !"".equals(member))
+        if (NativeMention.KIND.equals(type) ? media != null || mention == null
+                || !mention.matches(user, target, body) : mention != null)
             throw new IllegalArgumentException("invalid_mention");
         quoteMessageId=quoted;
-        memberId=member;
+        this.mention=mention;
         this.target=target;
         context=ctx;
         loader=ctx.getClassLoader();
@@ -133,19 +134,9 @@ public final class NativeJob {
         return NativeText.mentionAvailable(loader);
     }
 
-    public static String mentionMemberId(String kind, String target, String self, String text, Object value)
-            throws IOException {
-        return NativeMention.memberId(kind, target, self, text, value);
-    }
-
-    public static boolean currentMentionMember(ClassLoader loader, String self, String room, String member,
-                                               String text) throws Exception {
-        return NativeDirectory.mentionMember(loader, self, room, member, NativeMention.label(text));
-    }
-
-    boolean currentMentionMember() throws Exception {
+    boolean currentMentionMembers() throws Exception {
         check();
-        return currentMentionMember(loader, account, target, memberId, text);
+        return mention != null && mention.current(loader);
     }
 
     public static long mediaLimit(String kind) {

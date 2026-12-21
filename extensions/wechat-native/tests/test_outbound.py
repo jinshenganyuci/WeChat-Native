@@ -230,6 +230,11 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         for path in sources:
             self.assertNotIn(path.name, part["text"])
 
+    async def test_distinct_attachments_are_not_truncated_at_ten(self):
+        files = [self.write(self.docs / f"report-{i}.txt") for i in range(13)]
+        self.assertTrue(await self.stage(*files, files[0]))
+        self.assertEqual([p["filename"] for p in self.parts()], [f.name for f in files])
+
     async def test_owner_x_gif_scratch_stages_original_animation_and_hash(self):
         self.ticket.owner = True
         self.ticket.profile = "default"

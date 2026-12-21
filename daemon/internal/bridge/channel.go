@@ -37,6 +37,7 @@ type message struct {
 	Favorites                                      bool            `json:"favorites"`
 	Typing                                         bool            `json:"typing"`
 	RoomMention                                    bool            `json:"room_mention"`
+	RoomMentionBatch                               bool            `json:"room_mention_batch"`
 	Result                                         json.RawMessage `json:"result"`
 }
 type reply map[string]any
@@ -50,7 +51,7 @@ type peer struct {
 	file      *os.File
 	size      int64
 	m3        bool
-	phase2    bool
+	support   model.HookSupport
 	voiceText bool
 	directory chan *directoryCall
 	fetches   chan *fetchCall
@@ -64,8 +65,6 @@ type peer struct {
 	nextScan  time.Time
 	typings   chan *typingCall
 	typing    *typingCall
-
-	roomMention bool
 }
 
 var accountPattern = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -205,9 +204,10 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 		}
 		if m.M4 {
 			p.fetches = make(chan *fetchCall, 4)
-			p.phase2 = m.Phase2
-			p.voiceText = p.phase2 && m.VoiceText
-			p.roomMention = p.phase2 && m.RoomMention
+			p.support.Phase2 = m.Phase2
+			p.voiceText = p.support.Phase2 && m.VoiceText
+			p.support.RoomMention = p.support.Phase2 && m.RoomMention
+			p.support.RoomMentionBatch = p.support.RoomMention && m.RoomMentionBatch
 			if m.Favorites {
 				p.favorites = make(chan *favoriteCall, 4)
 			}
@@ -215,9 +215,9 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	}
 	s.power = "unverified"
 	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
-	return reply{"op": "bound", "binding": b, "phase2": p.phase2, "voice_text": p.voiceText,
+	return reply{"op": "bound", "binding": b, "phase2": p.support.Phase2, "voice_text": p.voiceText,
 		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
-		"room_mention": p.roomMention}, nil
+		"room_mention": p.support.RoomMention, "room_mention_batch": p.support.RoomMentionBatch}, nil
 }
 
 func (p *peer) handle(ctx context.Context, m message) (reply, error) {
@@ -333,7 +333,7 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !p.validWork(w) || w.Request.Target != p.task.Request.Target || w.Request.Content != p.task.Request.Content ||
+		if !p.validWork(w) || w.Request.Target != p.task.Request.Target || !w.Request.Content.Equal(p.task.Request.Content) ||
 			w.Client != p.task.Client || w.QuoteMessageID != p.task.QuoteMessageID {
 			return nil, model.ErrBinding
 		}
@@ -342,8 +342,12 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 		if w.QuoteMessageID != "" {
 			resp["quote_message_id"] = w.QuoteMessageID
 		}
-		if w.Request.Content.Type == "mention" {
-			resp["member_id"] = w.Request.Content.MemberID
+		if c := w.Request.Content; c.Type == "mention" {
+			if c.MemberIDs != nil {
+				resp["member_ids"] = c.MemberIDs
+			} else {
+				resp["member_id"] = c.MemberID
+			}
 		}
 		return resp, nil
 	}
@@ -387,7 +391,7 @@ func (p *peer) poll(ctx context.Context) (reply, error) {
 	p.lastRead = p.query
 	if !p.query {
 		var e error
-		w, e = s.PrepareCompatible(p.b, p.phase2, p.roomMention)
+		w, e = s.PrepareCompatible(p.b, p.support)
 		if errors.Is(e, model.ErrNotFound) {
 			return p.wait(ctx)
 		}
@@ -396,7 +400,7 @@ func (p *peer) poll(ctx context.Context) (reply, error) {
 		}
 	}
 	r := w.Request
-	if (!p.m3 && !isHelper(r.Target)) || !p.supportsContent(r.Content.Type) {
+	if (!p.m3 && !isHelper(r.Target)) || !p.support.Supports(r) {
 		// Do not expose any controlled work to a legacy peer.
 		return p.wait(ctx)
 	}

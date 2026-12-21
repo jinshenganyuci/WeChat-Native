@@ -131,7 +131,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.adapter.service.route.return_value = None
             self.assertEqual(self.adapter.toolsets_for_source(source), [])
 
-    async def test_only_actual_confirmation_or_favorites_read_bypasses_media_extraction(self):
+    async def test_only_actual_receipt_or_favorites_read_bypasses_media_extraction(self):
         from gateway.platforms.base import BasePlatformAdapter, _ExtractedResponse
 
         ticket, source = self.owner_ticket("有哪些定时任务，顺便发我 GIF")
@@ -153,7 +153,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.media_files, [])
             self.assertIsNone(event._wn_attachments)
 
-            card.return_value = "确认单\nMEDIA:/visible.txt"
+            card.return_value = "微信发送回执\nMEDIA:/visible.txt"
             result = await self.adapter._extract_response_content("model pretends it sent", event, "s",
                                                                    is_ephemeral_response=False)
             self.assertEqual(result.text_content, card.return_value)

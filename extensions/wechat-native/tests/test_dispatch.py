@@ -66,32 +66,22 @@ class DispatchTests(unittest.TestCase):
     def send(self, **kw):
         return dispatch.deliver(self.s, **{**self.request, **kw})
 
-    def test_signed_tool_and_native_delivery_share_durable_occurrence_receipts(self):
-        from wechat_native.hermes.cron_tools import delivery_state
-
-        job = {"id": "1" * 12, "execution_id": "2" * 32}
-        args = dict(source="cron", confirmation="a" * 64, cron_tool=True, text="x" * 1900,
-                    operation=job["id"] + ":" + job["execution_id"])
-        self.assertIsNone(delivery_state(self.s, job, self.admin))
-        result = self.send(**args)
-        self.assertEqual(result["state"], "sent")
-        self.assertGreater(result["parts"], 1)
-        self.assertEqual(delivery_state(self.s, job, self.admin), "sent")
-        self.assertIsNone(delivery_state(self.s, job, "different@chatroom"))
-        self.assertIsNone(delivery_state(self.s, dict(job, execution_id="3" * 32), self.admin))
-        self.assertEqual(self.send(**args)["state"], "sent")
-        self.assertEqual(len(self.sent), result["parts"])
+    def test_tool_and_native_delivery_have_independent_durable_receipts(self):
+        occurrence = "1" * 12 + ":" + "2" * 32
+        args = dict(source="cron", confirmation="a" * 64, text="x" * 1900,
+                    operation="tool:" + occurrence)
+        first = self.send(**args)
+        self.assertEqual(first["state"], "sent")
+        self.assertGreater(first["parts"], 1)
+        summary = dict(args, operation="report:" + occurrence, text="频道更新汇总")
+        self.assertEqual(self.send(**summary)["state"], "sent")
+        for request in (args, summary):
+            replay = self.send(**request)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["state"], "sent")
+        self.assertEqual(len(self.sent), first["parts"] + 1)
         self.assertEqual(self.send(**dict(args, text="changed"))["state"], "conflict")
-        with closing(sqlite3.connect(self.state / "dispatch.sqlite")) as db:
-            for last, expected in (("unknown", "unknown"), ("failed", "failed"), ("sent", "sent")):
-                with db:
-                    db.execute("UPDATE wn_dispatch SET state=? WHERE idem=?", (last, self.sent[-1][0]))
-                self.assertEqual(delivery_state(self.s, job, self.admin), expected)
-        # An ordinary native dispatch must not create a synthetic tool claim.
-        other = dict(job, execution_id="4" * 32)
-        self.assertEqual(self.send(**dict(args, operation=job["id"] + ":" + other["execution_id"],
-                                          cron_tool=False))["state"], "sent")
-        self.assertIsNone(delivery_state(self.s, other, self.admin))
+        self.assertEqual(len(self.sent), first["parts"] + 1)
 
     def test_daemon_interop_and_proof_binds_payload(self):
         # Same public test vector as the daemon; these are not pairing keys.
@@ -147,7 +137,7 @@ class DispatchTests(unittest.TestCase):
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
             first = self.send(**args)
             self.assertEqual(first, {"state": "sent", "sent": 1, "parts": 1, "action_id": "act-1"})
-            self.assertEqual(self.send(**args), first)
+            self.assertEqual(self.send(**args), {**first, "replayed": True})
             for update in ({"member_id": "wxid_other"}, {"text": text + "改"}, {"member_id": ""}):
                 self.assertEqual(self.send(**{**args, **update})["state"], "conflict")
         self.phone.require_capability.assert_called_once_with("room_mention", "send", timeout=2)
@@ -164,14 +154,17 @@ class DispatchTests(unittest.TestCase):
         args = dict(target="123@chatroom", member_id="wxid_member", text="@演示\u2005测试", confirmation="b" * 64)
         self.assertEqual(self.send(**args)["state"], "denied")
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
-            for update in ({"confirmation": ""}, {"source": "cron"}, {"target": "wxid_target"},
-                           {"media": [Path("invalid")]}, {"member_id": "all"}, {"member_id": "filehelper"},
+            self.assertEqual(self.send(**{**args, "confirmation": ""})["state"], "denied")
+            for update in ({"target": "wxid_target"}, {"member_id": "all"}, {"member_id": "filehelper"},
                            {"member_id": "wxid_one,wxid_two"}, {"member_id": None},
                            {"text": "@所有人\u2005测试"}, {"text": "@第一个@第二个\u2005正文"},
-                           {"text": "@演示 测试"}, {"text": "@演示\u2005 "},
-                           {"text": "@演示\u2005额外\u2005分隔"}, {"text": "@演示\u2005" + "文" * 8000}):
+                           {"text": "@演示 测试"}, {"text": "@演示\u2005额外\u2005分隔"},
+                           {"member_ids": ["wxid_member"]}, {"member_id": "", "member_ids": ["everyone"]}):
                 with self.subTest(update=list(update)):
-                    self.assertEqual(self.send(**{**args, **update})["state"], "denied")
+                    self.assertEqual(self.send(**{**args, **update})["code"], "invalid_mention")
+            failed_file = self.send(**args, media=[Path("invalid")])
+            self.assertEqual(failed_file["code"], "invalid_media")
+            self.assertIn("附件", failed_file["message"])
         self.assertFalse(self.sent)
         self.phone.require_capability.assert_not_called()
         self.phone.upload_media.assert_not_called()
@@ -221,7 +214,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual("".join(req["content"]["text"] for _, req, _ in self.sent), text)
         for n, (_, req, _) in enumerate(self.sent[1:], 1):
             self.assertEqual(req["depends_on_action_id"], f"act-{n}")
-        self.assertEqual(self.send(text=text), result)
+        self.assertEqual(self.send(text=text), {**result, "replayed": True})
         self.assertEqual(self.send(text=text + "!")["state"], "conflict")
         self.assertEqual(self.send(target="filehelper", text=text)["state"], "conflict")
         self.assertEqual(len(self.sent), result["sent"])
@@ -316,3 +309,172 @@ class DispatchTests(unittest.TestCase):
         count = iter([True, True, False])
         self.assertEqual(self.send(live=lambda: next(count))["state"], "denied")
         self.assertFalse(self.sent)
+
+    def test_batch_signature_matches_daemon_and_commits_order(self):
+        body = {"binding": self.binding, "deadline": "2027-01-15T08:00:00+00:00",
+                "delivery": dict(channel="cron", owner_id=self.admin, confirmation="b" * 64),
+                "target": dict(type="room", id="123@chatroom"), "offline_policy": "reject",
+                "content": dict(type="mention", member_ids=["wxid_sample", "wxid_other"],
+                                text="@演示\u2005@另一人\u2005测试\nhello")}
+        secret = bytes([161]) * 32
+        sig = _delivery_signature(secret, "mention-1", body)
+        self.assertEqual(sig, "5e1fd67b22f3a95db3545935722b7d6c24540a32d2697e30b81340e581b907fa")
+        body["content"]["member_ids"].reverse()
+        self.assertNotEqual(sig, _delivery_signature(secret, "mention-1", body))
+
+    def test_cron_native_batch_attachment_and_same_occurrence_followup(self):
+        path = self.home / "更新文件.sh"
+        path.write_bytes(b"fixture")
+        self.phone.upload_media.return_value = dict(type="file", media_id="media",
+                                                    sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        args = dict(source="cron", target="123@chatroom", member_ids=["wxid_a", "wxid_b"],
+                    text="@甲\u2005@乙\u2005TG 有更新", confirmation="c" * 64, media=[path])
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            first = self.send(**args)
+            self.assertEqual((first["state"], first["sent"], first["mention_mode"]), ("sent", 2, "batch"))
+            self.assertEqual(self.sent[0][1]["content"], dict(type="mention", text=args["text"],
+                                                            member_ids=args["member_ids"]))
+            self.assertEqual(self.sent[0][1]["offline_policy"], "reject")
+            self.assertEqual(self.sent[1][1]["content"]["type"], "file")
+            self.assertEqual(self.sent[1][1]["depends_on_action_id"], "act-1")
+            self.assertEqual(self.sent[1][1]["offline_policy"], "queue_until_deadline")
+            self.assertEqual(self.send(**args), {**first, "replayed": True})
+            self.assertEqual(self.send(**dict(args, member_ids=args["member_ids"][::-1]))["state"], "conflict")
+            for target, op in (("123@chatroom", "note"), ("456@chatroom", "another"), ("wxid_friend", "dm")):
+                follow = dict(source="cron", target=target, text="请查看文件", confirmation="d" * 64, operation=op)
+                self.assertEqual(self.send(**follow)["state"], "sent")
+                self.assertTrue(self.send(**follow)["replayed"])
+        self.assertEqual(len(self.sent), 5)
+        self.assertEqual(len({k for k, _, _ in self.sent}), 5)
+        self.assertTrue(all(channel == "cron" for _, _, channel in self.sent))
+        self.phone.upload_media.assert_called_once()
+        self.assertIn("room_mention_cron", [entry.args[0] for entry in self.phone.require_capability.call_args_list])
+
+    def test_old_phone_preserves_native_mentions_one_per_recipient_and_replays_original_shape(self):
+        def old(kind, direction, **kw):
+            if kind != "room_mention":
+                raise PhoneError(422, "unsupported_capability")
+
+        self.phone.require_capability.side_effect = old
+        args = dict(target="123@chatroom", member_ids=["wxid_a", "wxid_b"],
+                    text="@甲\u2005@乙\u2005更新", confirmation="b" * 64)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            first = self.send(**args)
+            self.assertEqual(first["mention_mode"], "individual")
+            self.assertEqual(first["sent"], 2)
+            self.assertEqual([r["content"] for _, r, _ in self.sent], [
+                dict(type="mention", member_id="wxid_a", text="@甲\u2005更新"),
+                dict(type="mention", member_id="wxid_b", text="@乙\u2005更新")])
+            self.assertEqual(self.sent[1][1]["depends_on_action_id"], "act-1")
+            cron = self.send(**args, source="cron")
+            self.assertEqual(cron["code"], "unsupported_cron_mention")
+            self.assertIn("升级", cron["message"])
+            empty = self.send(target="123@chatroom", member_id="wxid_a", text="@甲\u2005",
+                              operation="only-at", confirmation="b" * 64)
+            self.assertEqual(empty["code"], "unsupported_empty_mention")
+            self.phone.require_capability.side_effect = AssertionError("replay must not renegotiate")
+            self.assertEqual(self.send(**args), {**first, "replayed": True})
+        self.assertEqual(len(self.sent), 2)
+
+    def test_mention_only_and_long_native_mentions_are_lossless(self):
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            for idx, (count, body) in enumerate(((1, ""), (2, ""), (1, "🐼消息" * 4000),
+                                                 (520, "一个新版本"), (4, "长" * 7997))):
+                start = len(self.sent)
+                members = [f"wxid_{i:0123d}" for i in range(count)]
+                text = "".join(f"@用户{i}\u2005" for i in range(count)) + body
+                call = self.send(source="cron", target="123@chatroom", member_ids=members, text=text,
+                                 operation=f"test-{idx}", confirmation="a" * 64)
+                self.assertEqual(call["state"], "sent", call)
+                requests = [req for _, req, _ in self.sent[start:]]
+                self.assertTrue(all(len(json.dumps(req, ensure_ascii=False).encode()) < 64000 for req in requests))
+                content = [req["content"] for req in requests]
+                self.assertTrue(all(len(c["text"]) <= 8000 for c in content))
+                self.assertEqual("".join(c["text"] for c in content), text)
+                self.assertEqual([uid for c in content if c["type"] == "mention"
+                                  for uid in c.get("member_ids", [c.get("member_id")])], members)
+                self.assertEqual(call["sent"], len(content))
+
+    def test_same_owner_event_can_issue_independent_operations_only_on_supported_phone(self):
+        args = dict(target="123@chatroom", source="owner_dm", event_id="a" * 48, confirmation="b" * 64)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            self.phone.require_capability.side_effect = PhoneError(422, "unsupported_capability")
+            self.assertEqual(self.send(**args)["code"], "unsupported_dm_direct")
+            self.assertFalse(self.sent)
+            self.phone.require_capability.side_effect = None
+            for op in ("a", "b"):
+                send = dict(args, text="操作" + op, operation=op)
+                self.assertEqual(self.send(**send)["state"], "sent")
+                self.assertTrue(self.send(**send)["replayed"])
+            self.assertEqual(len(self.sent), 2)
+            self.assertEqual(self.send(**dict(args, event_id=""))["state"], "denied")
+
+    def test_real_failure_and_transport_uncertainty_are_distinct_and_durable(self):
+        self.phone.submit_delivery = Mock(side_effect=PhoneError(422, "invalid_content"))
+        for i in range(2):
+            result = self.send()
+            self.assertEqual((result["state"], result["code"]), ("failed", "invalid_content"))
+            self.assertEqual(bool(result.get("replayed")), i == 1)
+        self.phone.submit_delivery.side_effect = PhoneError(0, "transport")
+        lost = self.send(operation="lost", timeout=0.01)
+        self.assertEqual((lost["state"], lost["code"]), ("unknown", "transport"))
+        self.assertIn("勿重复", lost["message"])
+        self.phone.submit_delivery.side_effect = None
+        self.phone.submit_delivery.return_value = dict(self.receipt("act", "failed"), reason_code="pre_submit_failed")
+        failed = self.send(operation="before")
+        self.assertEqual((failed["state"], failed["code"]), ("failed", "pre_submit_failed"))
+        self.assertEqual(self.phone.submit_delivery.call_count, 3)
+        self.assertNotIn("权限", failed["message"])
+
+    def test_partial_batch_keeps_failure_position_and_never_posts_the_tail(self):
+        self.phone.submit_delivery = Mock(side_effect=[self.receipt("a", "sent"),
+            dict(self.receipt("b", "failed"), reason_code="private-raw-detail")])
+        for _ in range(2):
+            result = self.send(text="x" * 4100)
+            self.assertEqual((result["state"], result["sent"], result["parts"]), ("failed", 1, 3))
+            self.assertNotIn("private-raw-detail", str(result))
+        self.assertEqual(self.phone.submit_delivery.call_count, 2)
+
+    def test_unresolved_first_post_does_not_upload_tail_again_until_reconciled(self):
+        path = self.home / "report.txt"
+        path.write_bytes(b"report")
+        self.phone.upload_media.return_value = dict(type="file", sha256=hashlib.sha256(b"report").hexdigest(),
+                                                    media_id="media")
+        self.phone.submit_delivery = Mock(side_effect=PhoneError(0, "transport"))
+        for _ in range(2):
+            result = self.send(media=[path], timeout=0.02)
+            self.assertEqual(result["state"], "unknown")
+        self.phone.submit_delivery.assert_called_once()
+        self.phone.upload_media.assert_called_once()
+        self.phone.by_key.return_value = self.receipt("first", "sent")
+        self.phone.submit_delivery.side_effect = None
+        self.phone.submit_delivery.return_value = self.receipt("tail", "sent")
+        result = self.send(media=[path], timeout=0.02)
+        self.assertEqual((result["state"], result["sent"]), ("sent", 2))
+        self.assertNotIn("replayed", result)
+        self.assertEqual(self.phone.submit_delivery.call_count, 2)
+        self.assertEqual(self.phone.submit_delivery.call_args.args[1]["depends_on_action_id"], "first")
+
+    def test_multiple_files_and_followup_wait_for_each_receipt(self):
+        files = [self.home / f"attachment-{n}.txt" for n in range(12)]
+        for path in files:
+            path.write_bytes(path.name.encode())
+
+        def upload(path, kind, filename, **kw):
+            return dict(type=kind, sha256=kw["sha256"], media_id=filename)
+
+        self.phone.upload_media.side_effect = upload
+        with patch.object(dispatch.time, "monotonic", return_value=1) as clock:
+            submit = self.phone.submit_delivery
+
+            def acknowledge(*args, **kwargs):
+                clock.return_value += 4
+                return submit(*args, **kwargs)
+
+            self.phone.submit_delivery = acknowledge
+            result = self.send(media=files, text="")
+            self.assertEqual((result["state"], result["sent"]), ("sent", len(files)))
+            self.assertEqual([req["content"]["media_id"] for _, req, _ in self.sent], [f.name for f in files])
+            self.assertEqual(self.send(operation="followup", text="刚才的文件请查收")["state"], "sent")
+            self.assertEqual(self.sent[-1][1]["content"]["text"], "刚才的文件请查收")
+        self.assertEqual(len(self.sent), 13)

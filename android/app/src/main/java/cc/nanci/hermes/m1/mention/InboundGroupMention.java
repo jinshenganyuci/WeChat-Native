@@ -5,7 +5,9 @@ import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -24,7 +26,7 @@ public final class InboundGroupMention {
     private static final int MAX_XML_CHARS = Short.MAX_VALUE;
     private static final int MAX_XML_DEPTH = 16;
     private static final int MAX_XML_ELEMENTS = 256;
-    private static final int MAX_RECIPIENTS = 512;
+    public static final int MAX_RECIPIENTS = 512;
     private static final String ROOT = "msgsource";
     private static final String RECIPIENT_TAG = "atuserlist";
     private static final Pattern ACCOUNT_ID = Pattern.compile("[A-Za-z0-9_-]{1,128}");
@@ -82,9 +84,21 @@ public final class InboundGroupMention {
     }
 
     static Set<String> parseNativeSource(String source) {
-        if (source == null || source.isEmpty() || source.length() > MAX_XML_CHARS
+        // Inbound eligibility is set membership. Keep the wire order and repetitions for receipts.
+        return Collections.unmodifiableSet(new LinkedHashSet<>(parseOrdered(source, MAX_XML_CHARS)));
+    }
+
+    /** The stored outbound source is a String, not a signed-length LVBuffer field. */
+    public static boolean hasExactNativeRecipients(String source, List<String> expected) {
+        return expected != null && !expected.isEmpty() && expected.size() <= MAX_RECIPIENTS
+                && new LinkedHashSet<>(expected).size() == expected.size()
+                && expected.equals(parseOrdered(source, 128 * 1024));
+    }
+
+    private static List<String> parseOrdered(String source, int maxChars) {
+        if (source == null || source.isEmpty() || source.length() > maxChars
                 || !containsOnlySupportedMarkup(source)) {
-            return Collections.emptySet();
+            return Collections.emptyList();
         }
         try {
             SAXParserFactory factory = SAXParserFactory.newInstance();
@@ -99,17 +113,10 @@ public final class InboundGroupMention {
             });
             reader.parse(new InputSource(new StringReader(source)));
             return handler.found && handler.closed ? parseRecipients(handler.value.toString())
-                    : Collections.emptySet();
+                    : Collections.emptyList();
         } catch (ParserConfigurationException | SAXException | IOException malformed) {
-            return Collections.emptySet();
+            return Collections.emptyList();
         }
-    }
-
-    /** Match a recorded outbound row to its approved single-member action. */
-    public static boolean hasSingleNativeRecipient(String source, String expectedRecipient) {
-        if (!isRecipientId(expectedRecipient)) return false;
-        Set<String> recipients = parseNativeSource(source);
-        return recipients.size() == 1 && recipients.contains(expectedRecipient);
     }
 
     private static boolean containsOnlySupportedMarkup(String source) {
@@ -129,22 +136,22 @@ public final class InboundGroupMention {
         return true;
     }
 
-    private static Set<String> parseRecipients(String value) {
-        Set<String> result = new LinkedHashSet<>();
+    private static List<String> parseRecipients(String value) {
+        List<String> result = new ArrayList<>();
         int start = 0;
         for (int count = 1; count <= MAX_RECIPIENTS; count++) {
             int comma = value.indexOf(',', start);
             int end = comma >= 0 ? comma : value.length();
             while (start < end && isXmlWhitespace(value.charAt(start))) start++;
             while (end > start && isXmlWhitespace(value.charAt(end - 1))) end--;
-            if (end - start > 128) return Collections.emptySet();
+            if (end - start > 128) return Collections.emptyList();
             String id = value.substring(start, end);
-            if (!isRecipientId(id)) return Collections.emptySet();
+            if (!isRecipientId(id)) return Collections.emptyList();
             result.add(id);
-            if (comma < 0) return Collections.unmodifiableSet(result);
+            if (comma < 0) return result;
             start = comma + 1;
         }
-        return Collections.emptySet();
+        return Collections.emptyList();
     }
 
     private static boolean isRecipientId(String value) {

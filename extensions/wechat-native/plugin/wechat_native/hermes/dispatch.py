@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import suppress
 from datetime import datetime, timezone
 import hmac
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -19,11 +20,12 @@ from typing import Callable
 from ..core.access import AccessError, _person
 from . import pairing_manager as manager
 from .delivery_policy import sandbox_allows
-from .outbound import Unsendable
+from .outbound import Unsendable, attachment_hint
 from ..core.outbox import prepare_parts
 from ..core.phone import _valid_mention
 from .phone import PhoneError
 from ..core.pump import _digest
+from ..core.splitter import split_text
 from ..core.receipts import (
     _DENIED, _PROOF, _journal, _probe, _proof_ok, _row, _submit, _upload,
 )
@@ -114,141 +116,323 @@ def reconcile_pending(service):
         return len(rows)
 
 
-def deliver(service, *, source: str, target: str, operation: str, text: str = "", media=(),
-            event_id: str = "", confirmation: str = "", member_id: str = "",
-            live: Callable[[], bool], timeout: float = 35, cron_tool: bool = False) -> dict:
-    """Synchronous API for an already authorized request. Run in a worker.
+# Only expose known protocol errors. The underlying exceptions can contain local paths.
+_REASONS = {
+    "invalid_media": "附件内容、大小或文件名不符合手机要求，或快照已变化。",
+    "invalid_upload": "附件上传记录无效。",
+    "invalid_upload_receipt": "手机返回的附件上传回执与原件不符。",
+    "media_storage": "附件无法读取或缓存空间不足。",
+    "media_too_large": "附件超过手机传输上限。",
+    "invalid_payload": "微信正文或附件无法分段发送。",
+    "invalid_mention": "群、成员名单或原生 @ 格式无效。",
+    "invalid_content": "手机拒绝了消息格式或投递期限已过。",
+    "invalid_request": "手机拒绝了请求格式。",
+    "receipt_mismatch": "手机回执与本次投递不匹配。",
+    "receipt_timeout": "等待手机回执超时。",
+    "pending_evidence": "微信尚未返回可核实的发送凭据。",
+    "native_id_missing": "微信尚未返回消息编号。",
+    "transport": "无法连接手机或连接中断。",
+    "tls": "手机连接的证书验证失败。",
+    "not_ready": "手机服务或微信尚未就绪。",
+    "service_not_ready": "手机服务尚未就绪。",
+    "wechat_not_ready": "手机微信处于离线状态。",
+    "unsupported_capability": "当前手机或微信不支持此操作。",
+    "unsupported_cron_mention": "当前手机端不支持定时任务原生群 @，请升级手机端。",
+    "unsupported_dm_direct": "当前手机端不支持管理员私聊直接外发，请升级手机端。",
+    "unsupported_empty_mention": "当前手机端不支持只 @ 成员而不带正文，请升级手机端。",
+    "binding_mismatch": "手机配对已变化。",
+    "binding_changed": "手机配对已变化。",
+    "deadline": "手机发送期限已过。",
+    "expired": "发送期限已过。",
+    "dependency_failed": "上一条微信消息尚未成功。",
+    "target_denied": "手机未授权该收件人或当前外发身份。",
+    "queue_full": "手机发送队列已满。",
+    "insufficient_storage": "手机可用存储空间不足。",
+    "pre_submit_failed": "手机在提交给微信前已停止本次发送。",
+    "cancelled": "本次操作已取消。",
+    "cancelled_by_client": "本次操作已取消。",
+    "queued": "消息仍在手机队列中。",
+    "preparing": "手机正在准备发送。",
+    "submitting": "手机正在向微信提交。",
+    "failed": "手机回执显示发送失败。",
+    "conflict": "同一操作编号已用于不同内容，请检查原回执。",
+    "journal": "微信发送记录无法读写。",
+    "in_progress": "同一附件正在上传。",
+    "idempotency_conflict": "手机已登记同一操作编号，本次提交被拒绝，请检查原记录。",
+    "request_too_large": "本次微信操作超过手机端的请求大小上限。",
+    "payload_too_large": "本次微信操作超过手机端的请求大小上限。",
+    "scope_denied": "手机未向当前配对授予微信发送权限。",
+    "unauthenticated": "手机拒绝了当前配对凭据。",
+    "disabled": "当前手机配对已停用。",
+    "unknown": "手机未能确认微信的实际发送结果。",
+}
 
-    The caller owns any supplied Spool snapshots and can discard them on return.
-    Only an authorized primary agent can supply raw paths.
-    """
+
+def _failure(result, code, *, state="failed", message=None):
+    message = message or _REASONS.get(code) or f"微信投递异常（{code}）。"
+    if state == "unknown":
+        message += "尚未核实最终回执，请勿重复发送。"
+    if result["sent"]:
+        message += f"已核实成功 {result['sent']} 条，共 {result['parts']} 条。"
+    return {**result, "state": state, "code": code, "message": message}
+
+
+def _mention_parts(ids, text, *, individual=False):
+    """Keep every native member and the complete body across wire-size boundaries."""
+    *labels, body = text.split("\u2005")
+    labels = [label + "\u2005" for label in labels]
+    # Every native mention must fit with at least one name. Put any continuation
+    # after the last mention, without duplicating the report for each member.
+    if len(body) + max(map(len, labels)) > 8000:
+        chunks = split_text(body)
+        if not chunks:
+            raise ValueError("blank continuation")
+        first, *tail = chunks
+    else:
+        first, tail = body, []
+    # The 64 KiB JSON frame includes the binding, signed proof, target and
+    # possible dependency. Leave 4 KiB for those bounded envelope fields.
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False).encode())
+
+    char_budget, byte_budget = 8000 - len(first), (60 << 10) - size(first)
+    parts = []
+    members, prefixes = [], []
+    chars = used = 0
+
+    def emit(fragment):
+        field = {"member_id": members[0]} if len(members) == 1 else {"member_ids": members}
+        parts.append({"type": "mention", **field, "text": "".join(prefixes) + fragment})
+
+    for uid, label in zip(ids, labels, strict=True):
+        cost = size(label) + len(uid) + 3
+        if members and (individual or len(members) == 512 or chars + len(label) > char_budget
+                        or used + cost > byte_budget):
+            # v0.10 needs a nonempty body for each single-member notification.
+            emit(first if individual else "")
+            members, prefixes = [], []
+            chars = used = 0
+        members.append(uid)
+        prefixes.append(label)
+        chars += len(label)
+        used += cost
+    emit(first)
+    return parts + tail
+
+
+def _mention(part):
+    return isinstance(part, dict) and part["type"] == "mention"
+
+
+def _plan_digest(target, parts, confirmation):
+    summary = [p if isinstance(p, str) or _mention(p) else (p["type"], p["sha256"], p["filename"]) for p in parts]
+    return _digest(target, summary, confirmation)
+
+
+def _choose_parts(phone, target, ids, text, items, prior, confirmation):
+    if not ids:
+        return items, None
+    parts = _mention_parts(ids, text) + items
+    if len(ids) == 1 or not text.rpartition("\u2005")[2].strip():
+        return parts, None
+    # A v0.10 fallback is a durable sequence of distinct native mentions. On
+    # replay use the original shape even after the phone has been upgraded.
+    if prior:
+        if prior["digest"] == _plan_digest(target, parts, confirmation):
+            return parts, "batch"
+    else:
+        try:
+            phone.require_capability("room_mention_batch", "send", timeout=2)
+            return parts, "batch"
+        except PhoneError as exc:
+            if exc.code != "unsupported_capability":
+                raise
+    return _mention_parts(ids, text, individual=True) + items, "individual"
+
+
+def _check_support(phone, source, confirmation, part):
+    def require(name, error):
+        try:
+            phone.require_capability(name, "send", timeout=2)
+        except PhoneError as exc:
+            if exc.code == "unsupported_capability":
+                raise PhoneError(422, error) from None
+            raise
+
+    if source == "owner_dm" and _PROOF.fullmatch(confirmation):
+        require("owner_dm_direct", "unsupported_dm_direct")
+    if _mention(part):
+        require("room_mention", "unsupported_capability")
+        if source == "cron":
+            require("room_mention_cron", "unsupported_cron_mention")
+        if "member_ids" in part:
+            require("room_mention_batch", "unsupported_capability")
+        elif not part["text"].partition("\u2005")[2].strip():
+            require("room_mention_batch", "unsupported_empty_mention")
+
+
+def _claim(db, scope, keys, digest):
+    """Reserve the entire plan atomically, preserving the first attempt's deadline."""
+    expires = int(time.time()) + 600
+    with db:
+        db.executemany("""INSERT OR IGNORE INTO wn_dispatch(idem,scope,digest,expires)
+                          VALUES(?,?,?,?)""", [(k, scope, digest, expires) for k in keys])
+        first = _row(db, keys[0])
+        if first["digest"] != digest or any(_row(db, k)["digest"] != digest for k in keys[1:]):
+            db.rollback()
+            return None
+        return first["expires"]
+
+
+def _stage_pending(db, phone, keys, parts, expires, allowed, cancelled):
+    """Stage every file before the first new POST, never ahead of a lost receipt."""
+    payloads = {}
+    for key, part in zip(keys, parts):
+        if _row(db, key)["state"] != "ready":
+            continue
+        if not allowed():
+            raise AccessError(_DENIED)
+        if time.time() >= expires:
+            raise PhoneError(0, "expired")
+        if _mention(part):
+            payloads[key] = part
+        elif isinstance(part, str):
+            payloads[key] = {"type": "text", "text": part}
+        else:
+            payloads[key] = _upload(db, phone, key, part, cancelled)
+    return payloads
+
+
+def _wait(db, phone, key, until, active):
+    wait = 0.15
+    row = _row(db, key)
+    while row["state"] == "unknown" and time.monotonic() < until and active():
+        time.sleep(min(wait, max(0, until - time.monotonic())))
+        try:
+            _probe(db, phone, key)
+        except PhoneError as exc:
+            if exc.code == "receipt_mismatch":
+                raise
+        row = _row(db, key)
+        wait = min(2, wait * 1.7)
+    return row
+
+
+def deliver(service, *, source: str, target: str, operation: str, text: str = "", media=(),
+            event_id: str = "", confirmation: str = "", member_id: str = "", member_ids=None,
+            live: Callable[[], bool], timeout: float = 35) -> dict:
+    """Submit one authorized action. Only a retry should reuse its operation ID."""
     owned = []
     result = {"state": "denied", "sent": 0, "parts": 0}
     try:
         owner = owner_id(service)
         if (not sandbox_allows(owner, target, service=service) or not isinstance(operation, str) or not operation.strip()
-                or len(operation) > 2048 or not 0 < timeout <= 600
-                or not _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation)
+                or not 0 < timeout <= 600 or not _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation)
                 or not callable(live) or not live()):
             return result
-        if not isinstance(member_id, str) or (member_id and (
-                source not in ("owner_dm", "webui") or media or not _valid_mention(target, member_id, text))):
-            return result
-        _secret()  # Fail closed before copying or uploading media when the deployment is not provisioned.
+        if not isinstance(media, (list, tuple)) or not isinstance(text, str) or "\0" in text:
+            return _failure(result, "invalid_payload")
+        if (not isinstance(member_id, str) or (member_ids is not None and
+                (member_id or not isinstance(member_ids, (list, tuple)) or not member_ids))):
+            return _failure(result, "invalid_mention")
+        ids = list(member_ids) if member_ids else ([member_id] if member_id else [])
+        if ids and not _valid_mention(target, ids, text, assembled=True):
+            return _failure(result, "invalid_mention")
+        _secret()
         binding, phone = service.phone.binding, service.phone
 
         def allowed():
             return (live() and service.phone is phone and phone.binding == binding
                     and sandbox_allows(owner, target, service=service) and owner_id(service) == owner)
 
-        if (not isinstance(media, (list, tuple)) or len(media) > 10 or not isinstance(text, str)
-                or len(text) > 256_000 or "\0" in text):
-            return {**result, "state": "failed", "code": "invalid_payload"}
-        items = [{"type": "text", "text": text}] if text else []
+        items = [{"type": "text", "text": text}] if text and not ids else []
         for item in media:
             if not isinstance(item, dict):
-                item = service.spool.snapshot(Path(item), service.profiles.path("default"), True)
+                try:
+                    item = service.spool.snapshot(Path(item), service.profiles.path("default"), True)
+                except (TypeError, ValueError, OSError, PhoneError, Unsendable) as exc:
+                    return _failure(result, "invalid_media", message=attachment_hint(exc))
                 owned.append(Path(item["path"]))
             if item.keys() != {"type", "path", "sha256", "filename"}:
-                return {**result, "state": "failed", "code": "invalid_media"}
+                return _failure(result, "invalid_media")
             items.append(item)
-        # A mention is a single native operation. Splitting or a text fallback
-        # would change what the user approved and discard the mention metadata.
-        mention = {"type": "mention", "member_id": member_id, "text": text} if member_id else None
-        parts = [mention] if mention is not None else prepare_parts(items, service.spool.root)
-        if not parts or len(parts) > 100:
-            return {**result, "state": "failed", "code": "invalid_payload"}
-        result["parts"] = len(parts)
-        # Pin one complete plan before uploading any bytes, including attachment
-        # order and hashes. A caller cannot replace just the tail after a crash.
-        summary = ([mention] if mention is not None else
-                   [p if isinstance(p, str) else (p["type"], p["sha256"], p["filename"]) for p in parts])
-        digest = _digest(target, summary, confirmation)
-        op = event_id if source == "owner_dm" else operation
-        keys = [_digest("wn-delivery-v1", binding, source, owner, op, i) for i in range(len(parts))]
-        expires = int(time.time()) + 600
+        prepared = prepare_parts(items, service.spool.root)
+        if items and not prepared:
+            return _failure(result, "invalid_media" if media else "invalid_payload")
+
+        def key(index):
+            return _digest("wn-delivery-v1", binding, source, owner, operation, index)
+
         with _journal(service.root) as db:
-            with db:
-                db.execute("""INSERT OR IGNORE INTO wn_dispatch(idem,scope,digest,expires)
-                              VALUES(?,?,?,?)""", (keys[0], service.access.scope, digest, expires))
-                if _row(db, keys[0])["digest"] != digest:
-                    return {**result, "state": "conflict"}
-                db.executemany("""INSERT OR IGNORE INTO wn_dispatch(idem,scope,digest,expires)
-                                  VALUES(?,?,?,?)""", [(k, service.access.scope, digest, expires) for k in keys[1:]])
-                if any(_row(db, k)["digest"] != digest for k in keys[1:]):
-                    return {**result, "state": "conflict"}
-                if source == "cron" and cron_tool:
-                    # Claim the automatic delivery slot in the same transaction as
-                    # the plan. The queue may run after a restart or a lost receipt.
-                    db.execute("INSERT OR IGNORE INTO wn_cron_tools(idem,parts) VALUES(?,?)",
-                               (_digest(keys[0], target), len(keys)))
-            expires = _row(db, keys[0])["expires"]
-            payloads = {}
-            # Validate all attachments and get phone-side handles before the
-            # first text is allowed to leave this process.
-            for k, part in zip(keys, parts):
-                if _row(db, k)["state"] != "ready":
-                    continue
-                if not allowed() or time.time() >= expires:
-                    return result
-                if mention is not None:
-                    payloads[k] = mention
-                elif isinstance(part, str):
-                    payloads[k] = {"type": "text", "text": part}
-                else:
-                    payloads[k] = _upload(db, phone, k, part,
-                                          lambda: time.time() >= expires or service.phone is not phone
-                                          or phone.binding != binding)
-            # A long transfer uses the original grant deadline. Only start the
-            # synchronous receipt wait once every attachment is ready.
-            until = time.monotonic() + timeout
-            for key in keys:
-                state = _row(db, key)["state"]
-                if state == "ready":
-                    if time.time() >= expires or time.monotonic() >= until:
-                        return {**result, "state": "failed", "code": "expired"}
+            prior = _row(db, key(0))
+            parts, mode = _choose_parts(phone, target, ids, text, prepared, prior, confirmation)
+            if not parts:
+                return _failure(result, "invalid_payload")
+            if mode:
+                result["mention_mode"] = mode
+            result["parts"] = len(parts)
+            keys = [key(index) for index in range(len(parts))]
+            expires = _claim(db, service.access.scope, keys, _plan_digest(target, parts, confirmation))
+            if expires is None:
+                return _failure(result, "conflict", state="conflict")
+            if prior and prior["state"] != "ready":
+                result["replayed"] = True
+
+            def cancelled():
+                # Runs on each 128 KiB read. Check the active grant before each
+                # attachment and POST, not by querying SQLite on each block.
+                return time.time() >= expires or service.phone is not phone or phone.binding != binding
+
+            payloads = None
+            for index, k in enumerate(keys):
+                if payloads is None and _row(db, k)["state"] == "ready":
+                    payloads = _stage_pending(db, phone, keys[index:], parts[index:], expires, allowed, cancelled)
+                row = _row(db, k)
+                if row["state"] == "ready":
+                    if time.time() >= expires:
+                        return _failure(result, "expired")
                     if not allowed():
                         return result
-                    if mention is not None:
-                        try:
-                            phone.require_capability("room_mention", "send", timeout=2)
-                        except PhoneError as exc:
-                            if exc.code == "unsupported_capability":
-                                return {**result, "state": "failed", "code": exc.code}
-                            return {**result, "state": "failed"}
-                        if not allowed():
-                            return result
-                        if time.time() >= expires or time.monotonic() >= until:
-                            return {**result, "state": "failed", "code": "expired"}
-                    request = {"binding": binding, "action": "send", "content": payloads[key],
+                    content = payloads[k]
+                    _check_support(phone, source, confirmation, content)
+                    if (_mention(content) or source == "owner_dm") and not allowed():
+                        return result
+                    if time.time() >= expires:
+                        return _failure(result, "expired")
+                    request = {"binding": binding, "action": "send", "content": content,
                                "target": {"type": "room" if target.endswith("@chatroom") else "contact", "id": target},
-                               "offline_policy": "reject" if mention is not None else "queue_until_deadline",
+                               "offline_policy": "reject" if _mention(content) else "queue_until_deadline",
                                "deadline": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
                     if result["sent"]:
                         request["depends_on_action_id"] = result["action_id"]
                     secret = _secret()
+                    result.pop("replayed", None)
                     result["state"] = "unknown"
-                    _submit(db, phone, key, request, channel=source, owner_id=owner, origin_event_id=event_id,
+                    _submit(db, phone, k, request, channel=source, owner_id=owner, origin_event_id=event_id,
                             confirmation=confirmation, secret=secret)
-                wait = 0.15
-                row = _row(db, key)
-                while row["state"] == "unknown" and time.monotonic() < until:
+                if _row(db, k)["state"] == "unknown":
                     result["state"] = "unknown"
-                    if not live() or phone.binding != binding:
-                        return result
-                    time.sleep(min(wait, max(0, until - time.monotonic())))
-                    with suppress(PhoneError):
-                        _probe(db, phone, key)
-                    row = _row(db, key)
-                    wait = min(2, wait * 1.7)
+                # A completed part should not consume a later part's receipt budget.
+                row = _wait(db, phone, k, time.monotonic() + timeout, allowed)
                 if row["state"] != "sent":
-                    return {**result, "state": row["state"]}
-                result.update(action_id=row["action"], sent=result["sent"] + 1)
+                    if row["action"]:
+                        result["action_id"] = row["action"]
+                    return _failure(result, row["reason"] or "receipt_timeout", state=row["state"])
+                result.update(state="denied", action_id=row["action"], sent=result["sent"] + 1)
         return {**result, "state": "sent"}
     except AccessError:
         return result
-    except (OSError, KeyError, AttributeError, TypeError, ValueError, RuntimeError, sqlite3.Error, PhoneError, Unsendable):
-        return {**result, "state": "unknown" if result["state"] == "unknown" else "failed"}
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, RuntimeError, sqlite3.Error, PhoneError, Unsendable) as exc:
+        state = "unknown" if result["state"] == "unknown" else "failed"
+        if isinstance(exc, PhoneError):
+            code = f"http_{exc.status}" if exc.code == "http" else exc.code
+            if code == "in_progress":
+                state = "unknown"
+        elif isinstance(exc, (sqlite3.Error, OSError)):
+            code = "journal"
+        else:
+            code = "invalid_payload"
+        return _failure(result, code, state=state)
     finally:
         for path in owned:
             with suppress(OSError, Unsendable):

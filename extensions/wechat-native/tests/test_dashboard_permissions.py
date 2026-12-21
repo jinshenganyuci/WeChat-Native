@@ -1,4 +1,5 @@
 """Exercise the plugin router with an isolated SQLite ledger and synthetic profiles."""
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,6 +190,7 @@ class DeliveryDirectoryTests(unittest.IsolatedAsyncioTestCase):
         ], "next_cursor": "more"}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             with (patch.object(plugin_api, "Service", return_value=SimpleNamespace(phone=phone)),
+                  patch.object(plugin_api.delivery_policy, "external_allowed", return_value=False) as allowed,
                   patch.object(plugin_api, "owner_id", return_value="admin") as owner):
                 url = "/delivery/targets"
                 for profile in ("friend", "default&profile=friend"):
@@ -202,5 +204,129 @@ class DeliveryDirectoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private", res.text)
                 self.assertEqual(res.headers["cache-control"], "no-store")
                 phone.replace_people.assert_not_called()
+                allowed.return_value = True
+                listed = await client.post(url+"?profile=default", json={"q": "", "cursor": "more"})
+                self.assertFalse(listed.json()["restricted"])
+                phone.contacts.assert_called_with("", cursor="more", limit=50)
                 owner.side_effect = ["admin", "another"]
                 self.assertEqual((await client.post(url, json={"q": "同名"})).status_code, 403)
+
+
+class OwnerMCPDashboardTests(unittest.IsolatedAsyncioTestCase):
+    path = '/delivery/mcp?profile=default'
+    issue = {'action': 'issue', 'binding_token': 'a' * 64}
+
+    async def asyncSetUp(self):
+        from _wn_dashboard import compat
+        self.enterContext(patch.object(plugin_api, 'enabled', return_value=True))
+        self.enterContext(patch.object(plugin_api, 'configured', return_value=True))
+        self.owner_home = self.enterContext(patch.object(plugin_api.manager, 'owner_home'))
+        self.native = self.enterContext(patch.object(compat, 'native', create=True))
+        self.admitted = self.native.admitted_for_sensitive_route
+        self.admitted.return_value = True
+        self.native.in_delegated_child.return_value = False
+        self.native.fork_origin.return_value = None
+        self.native.current_execution.return_value = None
+        self.native.current_cron_execution.return_value = None
+        self.native.viewer_turn.get.return_value = None
+        self.native.bound_session_env.return_value = ''
+        self.service = self.enterContext(patch.object(plugin_api, 'Service'))
+        self.snapshot = self.enterContext(patch.object(plugin_api.mcp_auth, 'snapshot'))
+        app = FastAPI()
+        app.include_router(plugin_api.router)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def test_only_explicit_issue_reveals_one_new_key(self):
+        self.snapshot.side_effect = [
+            {'enabled': False, 'binding_token': 'a' * 64, 'token': 'private'},
+            {'enabled': True, 'binding_token': 'b' * 64, 'token': 'e' * 64, 'stored': 'private'},
+            {'enabled': True, 'binding_token': 'b' * 64, 'token': 'private'},
+            {'enabled': False, 'binding_token': 'c' * 64, 'token': 'private'},
+        ]
+        before = await self.client.get(self.path)
+        issued = await self.client.post(self.path, json=self.issue)
+        after = await self.client.get(self.path)
+        revoke = {'action': 'revoke', 'binding_token': 'b' * 64}
+        revoked = await self.client.post(self.path, json=revoke)
+        for reply in (before, issued, after, revoked):
+            self.assertEqual(reply.status_code, 200)
+            self.assertEqual(reply.headers['cache-control'], 'no-store')
+            self.assertNotIn('private', reply.text)
+        self.assertEqual(issued.json(), {'enabled': True, 'binding_token': 'b' * 64, 'token': 'e' * 64})
+        self.assertEqual(after.json(), {'enabled': True, 'binding_token': 'b' * 64})
+        self.assertFalse(revoked.json()['enabled'])
+        self.snapshot.assert_called_with(self.service.return_value, **revoke)
+
+    async def test_dashboard_scope_before_service_and_no_delegation(self):
+        async def denied(path, **kw):
+            r = await self.client.post(path, json=self.issue, **kw)
+            self.assertEqual(r.status_code, 403)
+            self.assertEqual(r.headers['cache-control'], 'no-store')
+        for path in ('/delivery/mcp', '/delivery/mcp?profile=friend', self.path + '&profile=default',
+                     self.path + '&agent=worker'):
+            await denied(path)
+        for headers in ({'Sec-Fetch-Site': 'cross-site'}, {'Sec-Fetch-Site': 'same-site'},
+                        {'Origin': 'https://other.invalid'}):
+            await denied(self.path, headers=headers)
+        self.admitted.return_value = False
+        await denied(self.path)
+        self.admitted.return_value = True
+        self.native.in_delegated_child.return_value = True
+        await denied(self.path)
+        self.native.in_delegated_child.assert_called_with(include_subprocesses=True)
+        self.native.in_delegated_child.return_value = False
+        self.native.fork_origin.return_value = 'internal'
+        await denied(self.path)
+        self.native.fork_origin.return_value = None
+        self.native.bound_session_env.return_value = 'wechat_native'
+        await denied(self.path)
+        self.native.bound_session_env.return_value = ''
+        for execution in (self.native.current_execution, self.native.current_cron_execution, self.native.viewer_turn.get):
+            execution.return_value = object()
+            await denied(self.path)
+            execution.return_value = None
+        with patch.dict(os.environ, {'HERMES_SESSION_PROFILE': 'friend'}):
+            await denied(self.path)
+        self.owner_home.side_effect = plugin_api.manager.Problem('forbidden')
+        await denied(self.path)
+        self.snapshot.assert_not_called()
+        self.service.assert_not_called()
+
+    async def test_rejects_injected_fields_and_stale_replay_without_disclosing_payload(self):
+        for body in (dict(self.issue, token='private'), dict(self.issue, profile='default'),
+                     dict(self.issue, action='private'), dict(self.issue, binding_token='private')):
+            result = await self.client.post(self.path, json=body)
+            self.assertEqual(result.status_code, 400)
+            self.assertNotIn('private', result.text)
+        self.snapshot.assert_not_called()
+        for detail, status in [('mcp_authorization_changed', 409), ('private', 503)]:
+            self.snapshot.side_effect = plugin_api.mcp_auth.PolicyError(detail)
+            response = await self.client.post(self.path, json=self.issue)
+            self.assertEqual(response.status_code, status)
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            self.assertNotIn('private', response.text)
+
+
+@unittest.skipUnless(os.getenv('WECHAT_NATIVE_TEST_HERMES') == '1', 'requires isolated Hermes')
+class HostedCredentialAccessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hosted_admission_is_per_request_and_never_granted_by_profile_alone(self):
+        from hermes_cli.plugin_host_http_auth import with_hosted_admission
+
+        app = FastAPI()
+        app.include_router(plugin_api.router)
+        async def issue(admitted):
+            channel = with_hosted_admission(app, admitted)
+            transport = httpx.ASGITransport(app=channel)
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                return await client.post(OwnerMCPDashboardTests.path, json=OwnerMCPDashboardTests.issue)
+
+        view = {'enabled': True, 'binding_token': 'b' * 64, 'token': 'e' * 64}
+        with (patch.object(plugin_api, 'enabled', return_value=True),
+              patch.object(plugin_api, 'configured', return_value=True),
+              patch.object(plugin_api.manager, 'owner_home'), patch.object(plugin_api, 'Service'),
+              patch.object(plugin_api.mcp_auth, 'snapshot', return_value=view) as snapshot):
+            self.assertEqual((await issue(False)).status_code, 403)
+            self.assertEqual((await issue(True)).json(), view)
+            self.assertEqual((await issue(False)).status_code, 403)
+            snapshot.assert_called_once()

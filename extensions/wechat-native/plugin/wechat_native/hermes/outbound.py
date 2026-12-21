@@ -11,8 +11,6 @@ from ..core.spool import Spool, Unsendable, attachment_hint
 
 __all__ = ('Spool', 'Unsendable', 'attachment_hint', 'stage_response', 'has_media')
 
-_MAX_PARTS = 10
-
 
 def has_media(extracted):
     return bool(extracted.images or extracted.media_files or extracted.local_files)
@@ -64,9 +62,6 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
             if ref in seen:
                 continue
             seen.add(ref)
-            if len(seen) > _MAX_PARTS:
-                parts.append(dict(type="text", text="本次回复最多发送 10 个附件，请分批请求。"))
-                break
             try:
                 if remote:
                     if urlsplit(ref).scheme != "https":

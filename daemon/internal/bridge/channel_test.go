@@ -160,7 +160,9 @@ type hookResponse struct {
 	Favorites                             bool                  `json:"favorites"`
 	Typing                                bool                  `json:"typing"`
 	RoomMention                           bool                  `json:"room_mention"`
+	RoomMentionBatch                      bool                  `json:"room_mention_batch"`
 	MemberID                              string                `json:"member_id"`
+	MemberIDs                             []string              `json:"member_ids"`
 	Active                                *bool                 `json:"active"`
 	Expires                               int64                 `json:"expires"`
 	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`
@@ -356,7 +358,7 @@ func TestIPCLostReceiptReopenQueryAndReplay(t *testing.T) {
 	if l.Status().PowerLease != "unconfirmed" {
 		t.Fatal("unconfirmed lease missing")
 	}
-	if prep.ID != a.ActionID || prep.Binding != b || prep.Target != "filehelper" || prep.Content != r.Content || prep.Permit != "" {
+	if prep.ID != a.ActionID || prep.Binding != b || prep.Target != "filehelper" || !prep.Content.Equal(r.Content) || prep.Permit != "" {
 		t.Fatal("unexpected prepared work")
 	}
 	token := exchange(t, c, hookCommand(b, "permit", a.ActionID), "permit").Permit
@@ -408,7 +410,7 @@ func TestIPCLostReceiptReopenQueryAndReplay(t *testing.T) {
 	if l.Status().PowerLease != "registered" {
 		t.Fatal("new lease not reflected")
 	}
-	if q.ID != a.ActionID || q.Native != "604" || q.Permit != token || q.Content != r.Content {
+	if q.ID != a.ActionID || q.Native != "604" || q.Permit != token || !q.Content.Equal(r.Content) {
 		t.Fatal("query lost original evidence")
 	}
 	exchange(t, c, hookCommand(b, "permit", a.ActionID), "denied")

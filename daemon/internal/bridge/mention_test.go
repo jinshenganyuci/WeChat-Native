@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -117,7 +118,7 @@ func TestMentionNegotiationAndSinglePermit(t *testing.T) {
 	exchange(t, newHook, hello, "bound")
 	exchange(t, newHook, poll, "inbox")
 	exchange(t, newHook, scan, "recorded")
-	if got := exchange(t, newHook, poll, "prepare"); got.ID != action.ActionID || got.Content != request.Content || !got.Controlled {
+	if got := exchange(t, newHook, poll, "prepare"); got.ID != action.ActionID || !got.Content.Equal(request.Content) || !got.Controlled {
 		t.Fatal("mention content or identity changed")
 	}
 	permitMessage := hookCommand(b, "permit", action.ActionID)
@@ -132,8 +133,114 @@ func TestMentionNegotiationAndSinglePermit(t *testing.T) {
 	if _, err := l.Reconcile(model.NativeClient, b, action.ActionID); err != nil {
 		t.Fatal(err)
 	}
-	if got := exchange(t, newHook, poll, "query"); got.ID != action.ActionID || got.Native != "771" || got.Content != request.Content || got.Permit != permit.Permit {
+	if got := exchange(t, newHook, poll, "query"); got.ID != action.ActionID || got.Native != "771" || !got.Content.Equal(request.Content) || got.Permit != permit.Permit {
 		t.Fatal("receipt lookup lost the original mention information")
 	}
 	exchange(t, newHook, permitMessage, "denied")
+}
+
+func TestCronBatchMentionIPCThroughDowngradeAndReceiptRecovery(t *testing.T) {
+	l := startIPC(t, t.TempDir())
+	hello := message{Op: "hello", Account: strings.Repeat("c", 64), UID: 99910355, Build: 3240, M3: true, M4: true,
+		Phase2: true, RoomMention: true, RoomMentionBatch: true}
+	checkCaps := func(batch bool) {
+		t.Helper()
+		caps := map[string]bool{}
+		for _, c := range l.Capabilities() {
+			if c.Name == "owner_dm_direct" || c.Name == "room_mention_batch" || c.Name == "room_mention_cron" {
+				if c.Direction != "send" || !c.Enabled || caps[c.Name] {
+					t.Fatal("unexpected capability", c)
+				}
+				caps[c.Name] = true
+			}
+		}
+		if !caps["owner_dm_direct"] || caps["room_mention_batch"] != batch || caps["room_mention_cron"] != batch {
+			t.Fatal("incorrect negotiated capabilities", caps)
+		}
+	}
+	withoutBase := hello
+	withoutBase.RoomMention = false
+	if exchange(t, l.pair(t), withoutBase, "bound").RoomMentionBatch {
+		t.Fatal("negotiated batch without the base capability")
+	}
+	checkCaps(false)
+	bound := exchange(t, l.pair(t), hello, "bound")
+	if !bound.RoomMentionBatch {
+		t.Fatal("batch support not negotiated")
+	}
+	checkCaps(true)
+	b := bound.Binding
+	l.ConfigureDelivery(func() ledger.DeliveryPolicy {
+		return ledger.DeliveryPolicy{OwnerPin: ledger.FavoriteOwner(b, "alice"), KeyHex: strings.Repeat("a1", 32), AllowProactiveExternal: true}
+	})
+	if err := l.ReplacePeople(model.NativeClient, b, []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	r := model.ActionRequest{
+		Binding: b, Target: model.Target{Type: "room", ID: "123@chatroom"}, Action: "send",
+		Content:  model.Content{Type: "mention", Text: "@甲\u2005@乙\u2005", MemberIDs: []string{"wxid_a", "wxid_b"}},
+		Deadline: time.Now().Add(5 * time.Minute).UTC().Truncate(time.Second), OfflinePolicy: "reject",
+		Delivery: &model.Delivery{Channel: "cron", OwnerID: "alice", Confirmation: strings.Repeat("b", 64)},
+	}
+	const key = "batch-3"
+	hash := sha256.Sum256([]byte(r.Content.Text))
+	fields := []string{"wn-delivery-mention-v2", b.LedgerID, b.InstallationID, b.AccountID, strconv.FormatInt(b.Epoch, 10),
+		key, "cron", "alice", "", r.Delivery.Confirmation, r.Target.Type, r.Target.ID, "mention", hex.EncodeToString(hash[:]),
+		"", "", strconv.FormatInt(r.Deadline.Unix(), 10), "reject", "", "wxid_a", "wxid_b"}
+	mac := hmac.New(sha256.New, bytes.Repeat([]byte{0xa1}, 32))
+	mac.Write([]byte(strings.Join(fields, "\n")))
+	r.Delivery.Signature = hex.EncodeToString(mac.Sum(nil))
+	a, replay, err := l.Submit(model.NativeClient, key, r)
+	if err != nil || replay {
+		t.Fatal("batch mention not accepted", err)
+	}
+	legacy := hello
+	legacy.RoomMentionBatch = false
+	exchange(t, l.pair(t), legacy, "bound")
+	checkCaps(false)
+	if _, _, err := l.Submit(model.NativeClient, "another-batch", r); !errors.Is(err, model.ErrUnsupported) {
+		t.Fatal("legacy hook offered a batch operation", err)
+	}
+	if prior, replay, err := l.Submit(model.NativeClient, key, r); err != nil || !replay || prior != a {
+		t.Fatal("replay failed after downgrade", err)
+	}
+	hook := l.pair(t)
+	exchange(t, hook, hello, "bound")
+	poll := hookCommand(b, "poll", "")
+	scan := hookCommand(b, "incoming", "")
+	scan.Unavailable = true
+	exchange(t, hook, poll, "inbox")
+	exchange(t, hook, scan, "recorded")
+	if prep := exchange(t, hook, poll, "prepare"); prep.ID != a.ActionID || !prep.Content.Equal(r.Content) {
+		t.Fatal("batch preparation lost recipients")
+	}
+	msg := hookCommand(b, "permit", a.ActionID)
+	permit := exchange(t, hook, msg, "permit")
+	if permit.MemberID != "" || !slices.Equal(permit.MemberIDs, r.Content.MemberIDs) || permit.Permit == "" {
+		t.Fatal("batch permit lost recipients")
+	}
+	exchange(t, hook, msg, "denied")
+	report := hookCommand(b, "report", a.ActionID)
+	report.Permit, report.Native, report.State = permit.Permit, "772", "unknown"
+	exchange(t, hook, report, "recorded")
+	exchange(t, l.pair(t), legacy, "bound")
+	if _, err := l.Reconcile(model.NativeClient, b, a.ActionID); !errors.Is(err, model.ErrUnsupported) {
+		t.Fatal("receipt lookup reached a legacy hook", err)
+	}
+	hook = l.pair(t)
+	exchange(t, hook, hello, "bound")
+	exchange(t, hook, poll, "inbox")
+	exchange(t, hook, scan, "recorded")
+	if _, err := l.Reconcile(model.NativeClient, b, a.ActionID); err != nil {
+		t.Fatal(err)
+	}
+	if q := exchange(t, hook, poll, "query"); q.ID != a.ActionID || q.Native != "772" || !q.Content.Equal(r.Content) || q.Permit != permit.Permit {
+		t.Fatal("batch receipt lost original member list")
+	}
+	exchange(t, hook, msg, "denied")
+	report.State = "sent"
+	exchange(t, hook, report, "recorded")
+	if final, replay, err := l.Submit(model.NativeClient, key, r); err != nil || !replay || final.ActionID != a.ActionID || final.State != "sent" {
+		t.Fatal("retry failed to recover batch receipt", err)
+	}
 }

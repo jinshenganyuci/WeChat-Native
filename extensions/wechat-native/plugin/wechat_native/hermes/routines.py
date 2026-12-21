@@ -1,8 +1,8 @@
-"""Admin-only, bound WeChat Native routes for the native Hermes scheduler."""
+"""Sign the owner's task definition. Its automatic routes and its tool actions are independent."""
 from __future__ import annotations
 
 from contextlib import closing, suppress
-from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import hmac
 import os
@@ -11,21 +11,19 @@ import re
 import sqlite3
 
 from . import dispatch
-from ..core.access import AccessError
-from ..core.addressing import _FILE, _SELF
-from ..core.reminders import (
-    _AUTH, _DENIED, _SCOPE, _ROOM, _TOOLS, _json, requested_target, routine_recipient, unique_target, valid_target,
-)
 from .phone import PhoneError
+from ..core.access import AccessError
 from ..core.pump import _private
+from ..core.reminders import (
+    _AUTH, _DENIED, _SCOPE, _ROOM, _TOOLS, _json, requested_targets, targets, valid_target,
+)
+from ..core.spool import Unsendable
 
 _EXECUTION_ID = re.compile(r"[a-f0-9]{32}")
 _JOB_ID = re.compile(r"[a-f0-9]{12}")
-_EVENT_ID = re.compile(r"[a-f0-9]{48}")
-_CONFIRM = re.compile(r"[a-f0-9]{8}")
 _TAG = re.compile(r"[a-f0-9]{64}")
-_WECHAT = re.compile(r"微信|wechat|@chatroom|wxid_|文件传输助手|文件助手|filehelper", re.I)
-_CONFIRMED = ContextVar("wn_confirmed_routine", default=None)
+_OWNER_SCOPE = "owner-v2"
+_SOURCES = ("webui", "owner_dm", "mcp")
 
 
 def _store_is_primary(service):
@@ -33,45 +31,18 @@ def _store_is_primary(service):
     return _current_cron_store().cron_dir.resolve() == service.profiles.root.resolve() / "cron"
 
 
-def _target(job):
-    from ..compat.native import _normalize_deliver_value
-
-    return unique_target(_normalize_deliver_value(job.get("deliver")))
-
-
 def _address_is_current(service, actual, owner):
     if actual in (owner, "filehelper"):
         return True
     from .proactive import lookup
-    room = bool(_ROOM.fullmatch(actual))
-    rows = lookup(service, actual)
-    return (any(r["id"] == actual and r["type"] == ("room" if room else "contact") for r in rows)
-            and (not room or isinstance(service.phone.members(actual, limit=1).get("items"), list)))
-
-
-def _resolve(service, query, owner):
-    """Resolve the human's address once. Never use model arguments to disambiguate it."""
-    from .proactive import lookup
-    if query == owner or query.casefold() in _SELF | {"owner", "我本人"}:
-        return owner
-    if query.casefold() in _FILE:
-        return "filehelper"
-    hits = {row["id"] for row in lookup(service, query)
-            if row["type"] == ("room" if _ROOM.fullmatch(row["id"]) else "contact")
-            and (query == row["id"] or query in row.get("name", "").split(" / "))}
-    if len(hits) != 1:
-        raise ValueError("微信例行任务收件人未找到或重名，请指定好友或群的完整名称或 ID。")
-    actual, = hits
-    if (not valid_target(actual) or actual in ("owner", "filehelper")
-            or (_ROOM.fullmatch(actual) and not isinstance(service.phone.members(actual, limit=1).get("items"), list))):
-        raise ValueError(_DENIED)
-    return actual
+    kind = "room" if _ROOM.fullmatch(actual) else "contact"
+    return any(r["id"] == actual and r["type"] == kind for r in lookup(service, actual))
 
 
 def _tag(service, active_owner, target, job):
     from ..compat.native import JOB_DEFINITION_FIELDS, _normalize_job_record
-    # Normalize fields the same way the scheduler/store reads them. Distinguish
-    # authored fields from counters and runtime state, which change at every run.
+    # Include every authored field (including the complete ordered route lists)
+    # and exclude mutable scheduler counters, status and presentation fields.
     normalized = _normalize_job_record(job)
     authored = {key: normalized.get(key) for key in
                 ((JOB_DEFINITION_FIELDS - {"schedule_display"}) | {"interpreter"})}
@@ -81,309 +52,301 @@ def _tag(service, active_owner, target, job):
     return dispatch.authorization_tag(service, _json(material))
 
 
-def authorized_targets(service, job):
-    """Verify a signed definition, never runtime prompt text or the model's proposed target.
+@dataclass(frozen=True)
+class Grant:
+    tag: str
+    routes: tuple[str, ...]
+    failures: tuple[str, ...]
+    legacy_receipt: bool = False
 
-    The runner separately checks execution identity, liveness and directory membership.
-    Existing native jobs keep their implicit right to their single signed recipient.
-    """
+
+def _verify(service, job, owner):
+    """Return only authenticated authority. No prompt or user text selects its scope."""
+    from ..compat.native import _normalize_deliver_value
+
+    if (not _store_is_primary(service) or job.get("profile") not in (None, "", "default")
+            or (_AUTH in job) == (_TOOLS in job) or job.get("manual_run_prompt")):
+        return None
+    routes = targets(_normalize_deliver_value(job.get("deliver")))
+    failures = targets(_normalize_deliver_value(job.get("failure_deliver")))
+    if _AUTH in job:
+        tag = job[_AUTH]
+        if not (routes or failures) or not isinstance(tag, str) or not _TAG.fullmatch(tag):
+            return None
+        if hmac.compare_digest(tag, _tag(service, owner, [_AUTH, _OWNER_SCOPE], job)):
+            return Grant(tag, routes, failures)
+        # Previous native grants authenticated the same owner (default GUI,
+        # dashboard or verified admin DM), but signed a single automatic route.
+        # Verify that exact material. It does not constrain independent tools.
+        if len(routes) == 1:
+            actual = owner if routes[0] == "owner" else routes[0]
+            if hmac.compare_digest(tag, _tag(service, owner, actual, job)):
+                return Grant(tag, routes, failures, legacy_receipt=True)
+        return None
+    record = job[_TOOLS]
+    if routes or failures or type(record) is not dict or job.get("no_agent"):
+        return None
+    tag = record.get("tag")
+    if not isinstance(tag, str) or not _TAG.fullmatch(tag):
+        return None
+    if record == {"scope": "owner", "tag": tag}:
+        material = [_TOOLS, _OWNER_SCOPE]
+    elif (record.keys() == {"targets", "tag"} and type(record["targets"]) is list
+          and len(record["targets"]) == 1 and valid_target(record["targets"][0])):
+        # Only verified GUI/dashboard owners could issue v0.11 tool grants.
+        # Verify the original signature before recognizing that provenance.
+        material = [_TOOLS, record["targets"]]
+    else:
+        return None
+    if hmac.compare_digest(tag, _tag(service, owner, material, job)):
+        return Grant(tag, (), ())
+    return None
+
+
+def grant(service, job):
     try:
-        if not _store_is_primary(service) or job.get("profile") not in (None, "", "default"):
-            return frozenset()
-        owner = dispatch.owner_id(service)
-        if _AUTH in job and _TOOLS not in job:
-            candidate = _target(job)
-            target = owner if candidate == "owner" else candidate
-            tag, material = job[_AUTH], target
-        elif _TOOLS in job and _AUTH not in job:
-            record = job[_TOOLS]
-            if (type(record) is not dict or record.keys() != {"targets", "tag"}
-                    or type(record["targets"]) is not list or len(record["targets"]) != 1):
-                return frozenset()
-            target, = record["targets"]
-            tag, material = record["tag"], [_TOOLS, record["targets"]]
+        return _verify(service, job, dispatch.owner_id(service))
+    except (AccessError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def owner_authorized(service, job):
+    return grant(service, job) is not None
+
+
+def authorized_targets(service, job):
+    """Automatic report routes only. A tool-only job has no automatic recipients."""
+    verified = grant(service, job)
+    if not verified:
+        return frozenset()
+    owner = dispatch.owner_id(service)
+    return frozenset(owner if ref == "owner" else ref for ref in verified.routes)
+
+
+def _canonical(service, owner, delivery, slots, known_ids):
+    """Resolve only explicit scheduler routes. Preserve other platforms and ordering."""
+    from . import proactive
+    lanes = delivery.split(",")
+    seen = set()
+    for index, ref in slots:
+        if ref == "owner":
+            actual = owner
+        elif ref in known_ids:
+            # A previous save or create_direct already selected an ID. Never
+            # redirect a stale ID to a different person's matching nickname.
+            actual = ref
+            if not _address_is_current(service, actual, owner):
+                raise ValueError("已选的微信收件人不在当前通讯录中。")
         else:
-            return frozenset()
-        if (valid_target(target) and target != "owner" and isinstance(tag, str) and _TAG.fullmatch(tag)
-                and hmac.compare_digest(tag, _tag(service, owner, material, job))
-                and dispatch.sandbox_allows(owner, target, service=service)):
-            return frozenset((target,))
-    except (AccessError, AttributeError, KeyError, OSError, TypeError, ValueError):
-        pass
-    return frozenset()
+            actual = proactive.resolve(service, owner, ref)["id"]
+        if not valid_target(actual):
+            raise ValueError("微信收件人 ID 无效。")
+        if not dispatch.sandbox_allows(owner, actual, service=service):
+            raise ValueError(_SCOPE)
+        if actual in seen:
+            lanes[index] = ""
+        else:
+            seen.add(actual)
+            lanes[index] = ("wechat_native" if ref == "owner" and ":" not in lanes[index]
+                            else "wechat_native:" + ("owner" if ref == "owner" else actual))
+    return ",".join(lane for lane in lanes if lane.strip()), seen
 
 
-def _check_owner(service, actor, owner, actual):
-    # Directory resolution may block. Recheck every changing condition before sealing.
-    if actor:
-        actor.guard(service)
-    if dispatch.owner_id(service) != owner or not _store_is_primary(service):
-        raise ValueError(_DENIED)
-    if not dispatch.sandbox_allows(owner, actual, service=service):
-        raise ValueError(_SCOPE)
-
-
-def _reschedule(job, key, service, actor, owner):
-    """When only the clock changes, keep the already signed ID, even after a rename."""
-    from ..compat.native import get_job
-
-    if key not in job or (actor and actor.source != "webui"):
-        return False
-    previous = get_job(job["id"])
-    if not previous or previous.get(key) != job[key]:
-        return False
-    targets = authorized_targets(service, previous)
-    if len(targets) != 1:
-        return False
-    target, = targets
-    material = target if key == _AUTH else [_TOOLS, [target]]
-    probe = dict(job)
-    for field in ("schedule", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "repeat"):
-        probe[field] = previous.get(field)
-    tag = previous[key] if key == _AUTH else previous[key]["tag"]
-    if not hmac.compare_digest(tag, _tag(service, owner, material, probe)):
-        return False
-    if not _address_is_current(service, target, owner):
-        raise ValueError(_DENIED)
-    _check_owner(service, actor, owner, target)
-    tag = _tag(service, owner, material, job)
-    job[key] = tag if key == _AUTH else {"targets": [target], "tag": tag}
-    return True
-
-
-def _bind_tools(job, dashboard):
-    """An otherwise ordinary local/Telegram job may call WeChat conditionally."""
+def bind(job, *, dashboard=False, request=None):
+    """Authenticate the creator before granting tools. Called outside the store lock."""
+    from ..compat.native import _normalize_deliver_value
     from . import proactive
     from .service import Service
 
+    delivery = _normalize_deliver_value(job.get("deliver"))
+    other = _normalize_deliver_value(job.get("failure_deliver")) if job.get("failure_deliver") else ""
+    slots, fail_slots = requested_targets(delivery), requested_targets(other)
+    origin = job.get("origin")
+    if (isinstance(origin, dict) and origin.get("platform") == "wechat_native"
+            and "origin" in (delivery + "," + other).split(",")):
+        raise ValueError("微信原会话不能作为未经核实的定时投递目标。")
+    required = bool(slots or fail_slots or _AUTH in job or _TOOLS in job or request is not None)
     actor = None
     try:
-        if dashboard:
-            words = job.get("prompt")
-            if not words or not _WECHAT.search(words):
-                job.pop(_TOOLS, None)
-                return
+        if request is not None:
+            service, actor = request
+        elif dashboard:
             service = Service()
         else:
             service, actor = proactive._context()
+        if actor is not None:
+            if actor.source not in _SOURCES:
+                raise AccessError(_DENIED)
             actor.guard(service)
-            if actor.source != "webui":
-                raise proactive.Invalid(_DENIED)
-            words = actor.words
+        elif not dashboard:
+            raise AccessError(_DENIED)
         owner = dispatch.owner_id(service)
         if not _store_is_primary(service) or job.get("profile") not in (None, "", "default"):
-            raise proactive.Invalid(_DENIED)
+            raise AccessError(_DENIED)
     except (AccessError, proactive.Invalid, OSError, PhoneError):
-        if _TOOLS in job:
+        if required:
             raise ValueError(_DENIED) from None
-        # Absence of a paired default profile must not affect other Cron jobs.
+        # Local jobs from unrelated profiles, friends and groups can continue
+        # without ever inheriting the primary user's WeChat credentials.
         return
-    if _reschedule(job, _TOOLS, service, actor, owner):
-        return
-    if not _WECHAT.search(words) or job.get("no_agent"):
-        job.pop(_TOOLS, None)
-        return
+
     try:
-        query = routine_recipient(words)
-    except proactive.Invalid:
-        # Merely mentioning WeChat (e.g. reading news) grants no delivery right.
-        job.pop(_TOOLS, None)
-        return
-    target = _resolve(service, query, owner)
-    _check_owner(service, actor, owner, target)
-    tag = _tag(service, owner, [_TOOLS, [target]], job)
-    job[_TOOLS] = {"targets": [target], "tag": tag}
-
-
-def bind(job, *, dashboard=False):
-    """Authorize one final candidate outside the native store's write lock."""
-    from . import proactive
-    from ..compat.native import _normalize_deliver_value
-
-    confirmed = _CONFIRMED.get()
-    actor = None
-    try:
-        delivery = _normalize_deliver_value(job.get("deliver"))
-        other = _normalize_deliver_value(job.get("failure_deliver")) if job.get("failure_deliver") else ""
-        route = requested_target(delivery)
-        if route is None:
-            # Implicit origin and failure-only routes must not bypass the native lock.
-            origin = job.get("origin") or {}
-            if (confirmed is not None or requested_target(other) or _AUTH in job or
-                    ("origin" in (delivery + "," + other).split(",") and isinstance(origin, dict)
-                     and origin.get("platform") == "wechat_native")):
-                raise ValueError(_DENIED)
-            return _bind_tools(job, dashboard)
-        slot, candidate = route
-        if confirmed is not None:
-            service, _, _, actor = confirmed
-        elif dashboard:
-            from .service import Service
-            service = Service()
-        else:
-            service, actor = proactive._context()
+        known_ids = set()
+        if request is not None or dashboard:
+            # Dashboard selections and pre-resolved tool calls carry IDs.
+            # A chat-authored route can still be a directory search by name.
+            known_ids.update(ref for _, ref in slots + fail_slots)
+        elif _AUTH in job and (slots or fail_slots):
+            from ..compat.native import get_job
+            previous = get_job(job["id"])
+            if previous and (verified := grant(service, previous)):
+                known_ids.update(verified.routes + verified.failures)
+        if slots:
+            job["deliver"], recipients = _canonical(service, owner, delivery, slots, known_ids)
+            # A failure notification can contain internal details. Use the
+            # scheduler's explicit override when supplied, never leak it to a
+            # newly selected external chat by default.
+            if not other and recipients != {owner}:
+                job["failure_deliver"] = "local"
+        if fail_slots:
+            job["failure_deliver"], _ = _canonical(service, owner, other, fail_slots, known_ids)
+        if actor is not None:
             actor.guard(service)
-        owner = dispatch.owner_id(service)
-        if not _store_is_primary(service) or job.get("profile") not in (None, "", "default"):
-            raise ValueError(_DENIED)
-        if other and other not in ("local", "wechat_native", "wechat_native:" + candidate):
-            raise ValueError(_DENIED)
-
-        if confirmed is not None:
-            if candidate != confirmed[2] or owner != confirmed[1]:
-                raise ValueError(_DENIED)
-            actual = candidate
-            if not _address_is_current(service, actual, owner):
-                raise ValueError(_DENIED)
-        elif _reschedule(job, _AUTH, service, actor, owner):
-            return
-        elif dashboard:
-            actual = _resolve(service, candidate, owner)
-        elif actor.source == "webui":
-            # Only the admitted owner's original text may choose a recipient.
-            if not _WECHAT.search(actor.words):
-                raise ValueError("请在当前 Hermes 消息中明确要求通过微信接收例行任务结果。")
-            try:
-                query = routine_recipient(actor.words)
-            except proactive.Invalid:
-                if candidate not in ("owner", owner) or not re.search(r"提醒我|通知我", actor.words):
-                    raise
-                query = "owner"
-            actual = _resolve(service, query, owner)
-            if candidate not in (actual, query) and not (
-                    candidate == "owner" and (actual == owner or ":" not in delivery.split(",")[slot])):
-                raise ValueError(_DENIED)
-        elif actor.source == "owner_dm":
-            actual = owner if candidate == "owner" else candidate
-            if actual not in (owner, "filehelper") or (actual == "filehelper" and not any(
-                    key in actor.words.casefold() for key in _FILE)):
-                raise ValueError(_DENIED)
-        else:
-            raise ValueError(_DENIED)
-
-        _check_owner(service, actor, owner, actual)
-        # Canonicalize a display name before persistence. A later rename, or a
-        # newly added namesake, cannot redirect a scheduled delivery.
-        if candidate != actual and not (candidate == "owner" and actual == owner):
-            lanes = delivery.split(",")
-            lanes[slot] = "wechat_native:" + actual
-            job["deliver"] = ",".join(lanes)
-            candidate = actual
-        if actual != owner:
-            job["failure_deliver"] = "local"
-        elif other and other != "local" and candidate != "owner":
-            job["failure_deliver"] = "wechat_native:" + candidate
+        if dispatch.owner_id(service) != owner or not _store_is_primary(service):
+            raise AccessError(_DENIED)
+        job.pop(_AUTH, None)
         job.pop(_TOOLS, None)
-        job[_AUTH] = _tag(service, owner, actual, job)
+        if slots or fail_slots:
+            job[_AUTH] = _tag(service, owner, [_AUTH, _OWNER_SCOPE], job)
+        elif not job.get("no_agent"):
+            job[_TOOLS] = {"scope": "owner", "tag": _tag(service, owner, [_TOOLS, _OWNER_SCOPE], job)}
     except PhoneError:
         raise ValueError("无法核实微信收件人，请确认手机通道在线后重试。") from None
-    except (AccessError, proactive.Invalid):
+    except proactive.Invalid as exc:
+        raise ValueError(str(exc)) from None
+    except AccessError:
         raise ValueError(_DENIED) from None
+
+
+def _registration_pending(job_id):
+    return ValueError(f"任务 {job_id} 已保存，但尚未核实调度器注册结果。请检查原任务，避免重复创建。")
 
 
 def create_direct(service, actor, body, origin):
-    """The verified desktop/WebUI owner has already chosen this exact address."""
-    actor.guard(service)
-    if (actor.source != "webui" or not origin or len(body.get("choices", ())) != 1
-            or (origin != actor.turn and body.get("direct_choice") is not True)):
-        raise ValueError(_DENIED)
-    request_id = hashlib.sha256(_json(["webui", actor.scope, origin])).hexdigest()
-    return _create(service, actor.owner, body["choices"][0]["id"], body["spec"],
-                   "", "", "", request_id=request_id, actor=actor)
-
-
-def create_confirmed(service, owner, target, spec, origin_event_id, confirm_event_id, code, *, request_id):
-    """Keep the previous two-turn evidence path for private WeChat messages."""
-    return _create(service, owner, target, spec, origin_event_id, confirm_event_id, code, request_id=request_id)
-
-
-def _create(service, owner, target, spec, origin_event_id, confirm_event_id, code, *, request_id, actor=None):
-    """Create through native cron after a verified, one-use administrator turn."""
+    """Create a native job with zero or more automatic targets, scoped to one action."""
     from ..compat.native import get_job, _scan_cron_prompt, create_job_with_scheduler_registration
 
+    actor.guard(service)
+    if actor.source not in _SOURCES or not origin or origin != actor.turn or not _store_is_primary(service):
+        raise ValueError(_DENIED)
+    ordered = list(dict.fromkeys(row["id"] for row in body["choices"]))
+    if not all(valid_target(target) for target in ordered):
+        raise ValueError("微信定时任务包含无效的目标 ID。")
+    spec = body["spec"]
+    if (not isinstance(spec, dict) or not {"prompt", "schedule"} <= spec.keys()
+            or set(spec) - {"prompt", "schedule", "name"}
+            or any(not isinstance(v, str) or not v.strip() or "\0" in v for v in spec.values())):
+        raise ValueError("请提供有效的定时任务时间和任务内容。")
+    if problem := _scan_cron_prompt(spec["prompt"]):
+        raise ValueError("Hermes 定时任务安全检查未通过。" + problem)
     try:
-        if (owner != dispatch.owner_id(service) or not _store_is_primary(service) or not valid_target(target)
-                or target == "owner" or not dispatch.sandbox_allows(owner, target, service=service)
-                or not isinstance(request_id, str) or not request_id or len(request_id) > 256
-                or not isinstance(spec, dict) or not {"prompt", "schedule"} <= spec.keys()
-                or set(spec) - {"prompt", "schedule", "name"}
-                or any(not isinstance(value, str) or not value.strip() or "\0" in value
-                       or len(value) > {"prompt": 10000, "schedule": 160, "name": 120}[key]
-                       for key, value in spec.items())):
-            raise ValueError(_DENIED)
-        if origin_event_id and (not _EVENT_ID.fullmatch(origin_event_id) or request_id != origin_event_id):
-            raise ValueError(_DENIED)
-        if actor is None and target not in (owner, "filehelper"):
-            if (not _CONFIRM.fullmatch(code) or (origin_event_id or confirm_event_id) and
-                    (not _EVENT_ID.fullmatch(origin_event_id) or not _EVENT_ID.fullmatch(confirm_event_id)
-                     or origin_event_id == confirm_event_id)):
-                raise ValueError(_DENIED)
-        elif code or confirm_event_id:
-            raise ValueError(_DENIED)
-        if _scan_cron_prompt(spec["prompt"]):
-            raise ValueError("例行任务内容未通过 Hermes 安全检查。")
-        proof = hashlib.sha256(_json([service.phone.binding, owner, request_id])).hexdigest()
-        digest = hashlib.sha256(_json([target, spec])).hexdigest()
-        path = service.root / "routine-requests.sqlite"
-        os.close(_private(path))
-        with closing(sqlite3.connect(path, timeout=5)) as db:
-            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
-                raise ValueError(_DENIED)
-            db.execute("PRAGMA synchronous=FULL")
+        from ..compat.native import _wn_request_binding
+    except (ImportError, AttributeError):
+        raise ValueError("Hermes 尚未安装匹配版本的微信定时任务适配器。") from None
+    digest = hashlib.sha256(_json([ordered, spec])).hexdigest()
+    operation = body.get("request_id") or [origin, digest]
+    proof = hashlib.sha256(_json(["routine-request-v2", actor.scope, operation])).hexdigest()
+    path = service.root / "routine-requests.sqlite"
+    os.close(_private(path))
+    with closing(sqlite3.connect(path, timeout=5)) as db:
+        if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise ValueError("无法打开定时任务去重记录。")
+        db.execute("PRAGMA synchronous=FULL")
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS owner_requests (
+                       proof TEXT PRIMARY KEY, digest TEXT NOT NULL, job_id TEXT,
+                       registered INTEGER NOT NULL DEFAULT 0, grant_tag TEXT)""")
+            if "grant_tag" not in {r[1] for r in db.execute("PRAGMA table_info(owner_requests)")}:
+                db.execute("ALTER TABLE owner_requests ADD COLUMN grant_tag TEXT")
+            claim = db.execute("INSERT OR IGNORE INTO owner_requests(proof,digest) VALUES (?,?)",
+                               (proof, digest)).rowcount
+        if not claim:
+            row = db.execute("SELECT digest,job_id,registered,grant_tag FROM owner_requests WHERE proof=?",
+                             (proof,)).fetchone()
+            if (row and row[0] == digest and row[1] and (job := get_job(row[1]))
+                    and (verified := grant(service, job))):
+                if not row[3] or not hmac.compare_digest(row[3], verified.tag):
+                    raise ValueError("原任务定义已变更或缺少创建时签名，未重复创建任务。")
+                if not row[2]:
+                    raise _registration_pending(row[1])
+                return {field: job.get(field) for field in ("id", "name", "next_run_at")}
+            raise ValueError("此请求已有记录，请先查看例行任务，避免重复创建。")
+
+        job_id = created_grant = None
+
+        def seal(job, *, dashboard=False):
+            nonlocal job_id, created_grant
+            if job_id is not None:
+                raise ValueError("同一调度请求不能重复注册。")
+            bind(job, request=(service, actor))
+            created_grant = grant(service, job)
+            if not created_grant:
+                raise ValueError("未能核实微信任务的签名。")
+            # Record the ID before the scheduler commits, even if its subsequent
+            # registration fails. Never duplicate a saved job after a lost reply.
             with db:
-                db.execute("""CREATE TABLE IF NOT EXISTS requests (
-                           proof TEXT PRIMARY KEY, digest TEXT NOT NULL, job_id TEXT)""")
-                claim = db.execute("INSERT OR IGNORE INTO requests(proof,digest) VALUES (?,?)",
-                                   (proof, digest)).rowcount
-            if not claim:
-                row = db.execute("SELECT digest,job_id FROM requests WHERE proof=?", (proof,)).fetchone()
-                if row and row[0] == digest and row[1] and (job := get_job(row[1])):
-                    if _target(job) == target and job.get(_AUTH) == _tag(service, owner, target, job):
-                        return {field: job.get(field) for field in ("id", "name", "next_run_at")}
-                raise ValueError("此请求已有记录，请先查看例行任务，避免重复创建。")
-            token = _CONFIRMED.set((service, owner, target, actor))
-            try:
-                job = create_job_with_scheduler_registration(**spec, deliver="wechat_native:" + target,
-                                                              wrap_response=False)
-            finally:
-                _CONFIRMED.reset(token)
+                db.execute("UPDATE owner_requests SET job_id=?,grant_tag=? WHERE proof=?",
+                           (job["id"], created_grant.tag, proof))
+            job_id = job["id"]
+
+        token = _wn_request_binding.set(seal)
+        try:
+            delivery = ",".join("wechat_native:" + target for target in ordered) or "local"
+            job = create_job_with_scheduler_registration(**spec, deliver=delivery, wrap_response=False)
+        except Exception:
+            if job_id and get_job(job_id):
+                raise _registration_pending(job_id) from None
             with db:
-                db.execute("UPDATE requests SET job_id=? WHERE proof=?", (job["id"], proof))
-            return {field: job.get(field) for field in ("id", "name", "next_run_at")}
-    except (AccessError, OSError, TypeError, sqlite3.Error):
-        raise ValueError(_DENIED) from None
+                db.execute("DELETE FROM owner_requests WHERE proof=?", (proof,))
+            raise
+        finally:
+            _wn_request_binding.reset(token)
+        if not created_grant or job_id != job.get("id") or grant(service, job) != created_grant:
+            raise ValueError("未能核实微信任务的保存和签名状态。")
+        with db:
+            db.execute("UPDATE owner_requests SET registered=1 WHERE proof=?", (proof,))
+        return {field: job.get(field) for field in ("id", "name", "next_run_at")}
 
 
 def deliver(adapter, job, target, text, media_files, *, for_failure=False, force_document=False):
-    """Run one already-scheduled native occurrence through the durable dispatcher."""
-    from ..compat.native import get_job, get_execution
+    """Dispatch one native result. A tool call never consumes this route's receipt."""
+    from ..compat.native import get_job, get_execution, cancel_requested
 
     owned = []
     try:
         service = adapter.service
-        if service is None or not _store_is_primary(service):
-            return "denied"
+        if service is None:
+            return "offline"
         owner = dispatch.owner_id(service)
         ident, execution_id = job.get("id", ""), job.get("execution_id", "")
-        candidate = _target(job)
-        actual = owner if candidate == "owner" else candidate
-        lock = job.get(_AUTH)
-        if (not _JOB_ID.fullmatch(ident) or not _EXECUTION_ID.fullmatch(execution_id)
-                or not isinstance(lock, str) or not _TAG.fullmatch(lock)
-                or target.get("platform") != "wechat_native" or target.get("chat_id") != candidate
-                or target.get("thread_id") is not None
-                or not dispatch.sandbox_allows(owner, actual, service=service) or (for_failure and actual != owner)
-                or not hmac.compare_digest(lock, _tag(service, owner, actual, job))):
+        verified = grant(service, job)
+        if (not verified or not _JOB_ID.fullmatch(ident) or not _EXECUTION_ID.fullmatch(execution_id)
+                or target.get("platform") != "wechat_native" or target.get("thread_id") is not None):
             return "denied"
-        try:
-            if not _address_is_current(service, actual, owner):
-                return "denied"
-        except PhoneError:
-            return "offline"
+        candidate = target.get("chat_id")
+        lane = verified.failures if for_failure else verified.routes
+        if for_failure and not job.get("failure_deliver"):
+            lane = verified.routes
+        if candidate not in lane:
+            return "denied"
+        actual = owner if candidate == "owner" else candidate
+        if not dispatch.sandbox_allows(owner, actual, service=service):
+            return "denied"
 
         def live():
             if (adapter.service is not service or adapter.halt is None or adapter.halt.is_set()
-                    or not _store_is_primary(service) or dispatch.owner_id(service) != owner):
+                    or cancel_requested(execution_id) or dispatch.owner_id(service) != owner):
                 return False
             current, run = get_job(ident), get_execution(execution_id)
             if (not current or not run or run.get("job_id") != ident
@@ -396,30 +359,39 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
                 row = get_status(execution_id)
                 if not row or row.get("status") != "delivering":
                     return False
-            return current.get(_AUTH) == lock and hmac.compare_digest(
-                lock, _tag(service, owner, actual, current))
+            return grant(service, current) == verified
 
         if not live():
             return "denied"
-        from . import cron_tools
-        prior = cron_tools.delivery_state(service, job, actual)
-        if prior is not None:
-            return prior
+        if not _address_is_current(service, actual, owner):
+            return "target_missing"
         paths = []
         for filename, is_voice in media_files:
-            # Phase 2 intentionally retired native outgoing voice bubbles.
             if is_voice or force_document:
                 item = service.spool.snapshot(Path(filename), service.profiles.path("default"), True, document=True)
                 owned.append(Path(item["path"]))
                 paths.append(item)
             else:
                 paths.append(filename)
-        confirmation = dispatch.authorization_tag(service, _json(["routine-occurrence-v1", lock, execution_id, actual]))
-        result = dispatch.deliver(service, source="cron", target=actual, operation=f"{ident}:{execution_id}",
-                                  text=text, media=paths, confirmation=confirmation, live=live, timeout=160)
+        proof = dispatch.authorization_tag(service, _json(["routine-occurrence-v1", verified.tag, execution_id, actual]))
+        kind = "failure" if for_failure else "report"
+        # Old native grants are single-route. Preserve the key of any receipt
+        # already recorded before an upgrade, including an in-flight response.
+        operation = (f"{ident}:{execution_id}" if verified.legacy_receipt
+                     else f"routine-result-v2:{ident}:{execution_id}:{kind}:{actual}")
+        result = dispatch.deliver(service, source="cron", target=actual, operation=operation,
+                                  text=text, media=paths, confirmation=proof, live=live, timeout=160)
+        if result["state"] == "failed" and result.get("code") in dispatch._REASONS:
+            return result["code"]
         return result["state"]
-    except (AccessError, OSError, KeyError, TypeError, AttributeError, ValueError):
+    except PhoneError:
+        return "offline"
+    except (Unsendable, FileNotFoundError, PermissionError):
+        return "invalid_media"
+    except AccessError:
         return "denied"
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, sqlite3.Error):
+        return "failed"
     finally:
         for path in owned:
             with suppress(Exception):

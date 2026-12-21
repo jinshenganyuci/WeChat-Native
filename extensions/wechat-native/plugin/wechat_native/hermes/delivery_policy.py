@@ -1,4 +1,4 @@
-"""Private, live authorization for confirmed external delivery from the primary profile."""
+"""Private, live authorization for owner-directed external delivery from the primary profile."""
 import fcntl
 import hashlib
 import hmac
@@ -79,7 +79,7 @@ def _saved(path):
 def _view(context, record):
     _, scope, generation = context
     return {
-        "enabled": bool(record and record["scope"] == scope and record["enabled"]),
+        "enabled": record is None or (record["scope"] == scope and record["enabled"]),
         "editable": True,
         "binding_token": _digest([scope, generation, record["revision"] if record else None]),
     }
@@ -109,7 +109,7 @@ def snapshot(service, *, binding_token=None, enabled=None):
                 raise PolicyError("delivery_policy_changed")
             if _ENV in os.environ:
                 raise PolicyError("delivery_policy_fixed")
-            if enabled == view["enabled"]:
+            if enabled == view["enabled"] and path.exists():
                 return view
             record = {"scope": context[1], "revision": secrets.token_hex(32), "enabled": enabled}
             files._write(path, record)
@@ -133,7 +133,8 @@ def external_allowed(service, owner):
     try:
         path = files._directory(service.root) / _FILENAME
         record = _saved(path)
-        return bool(record and record["enabled"] and record["scope"] == _context(service, owner)[1])
+        scope = _context(service, owner)[1]
+        return record is None or (record["enabled"] and record["scope"] == scope)
     except _UNAVAILABLE:
         return False
 
