@@ -47,12 +47,15 @@ def check(mode):
         assert bool(entry) == active, mode
         if builtin and active:
             adapter = sys.modules[entry.adapter_factory.__module__]
-            assert Path(adapter.__file__).resolve() == builtin_root / 'adapter.py', adapter.__file__
+            assert Path(adapter.__file__).resolve() == builtin_root / 'hermes/adapter.py', adapter.__file__
         assert bool(registry.get_toolset_for_tool('wechat_favorites')) == active, mode
         assert bool(registry.get_toolset_for_tool('wechat_send')) == active, mode
-        for name in ('pre_llm_call', 'transform_llm_output'):
+        if active:
+            assert callable(entry.adapter_factory.file_new_session)
+        for name in ('pre_llm_call', 'transform_llm_output', 'on_tool_start', 'post_tool_call',
+                     'on_human_input_request', 'on_human_input_resolved'):
             callbacks = [c for c in iter_hook_callbacks(name) if 'wechat_native' in c.__module__]
-            assert len(callbacks) == int(active and name == 'transform_llm_output'), (mode, name)
+            assert len(callbacks) == int(active and name != 'pre_llm_call'), (mode, name)
         assert not list(state.iterdir()), 'Discovery must not start the worker'
         print('PASS native plugin discovery', mode)
 

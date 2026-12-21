@@ -1,0 +1,91 @@
+"""Adapt extracted Hermes attachments to a single native outbox batch."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from ..core.spool import Spool, Unsendable, attachment_hint
+
+__all__ = ('Spool', 'Unsendable', 'attachment_hint', 'stage_response', 'has_media')
+
+_MAX_PARTS = 10
+
+
+def has_media(extracted):
+    return bool(extracted.images or extracted.media_files or extracted.local_files)
+
+
+async def _snapshot(spool, *args, **kwargs):
+    # A filesystem copy already running on a worker survives cancellation
+    # of its waiter. Only this pre-commit worker can own the resulting file.
+    task = asyncio.create_task(asyncio.to_thread(spool.snapshot, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        def discard_completed(done):
+            if not done.cancelled() and done.exception() is None:
+                with suppress(OSError):
+                    spool.discard(Path(done.result()["path"]))
+        task.add_done_callback(discard_completed)
+        raise
+
+
+def _commit(service, pump, ticket, parts, owned):
+    if pump.stage_parts(ticket.event, ticket.token, parts):
+        return True
+    for path in owned:
+        service.spool.discard(path)
+    return False
+
+
+async def stage_response(service, ticket, event, extracted, content, *, quote=False):
+    """Snapshot media before Hermes releases tool artifacts. Enqueue one batch even for captions."""
+    from ..compat.native import cache_image_from_url
+
+    pump = service.pump
+    if pump is None or await asyncio.to_thread(service.route, ticket.event) != ticket.token:
+        return False
+    home = service.profiles.path(ticket.profile)
+    display = dict(zip(event.media_urls or [], event.media_filenames or []))
+    # The Gateway may label an explicit user-facing audio attachment as
+    # voice. Keep it as an ordinary document on this platform.
+    document = extracted.force_document_attachments
+    refs = [(p, False, document or voice is True) for p, voice in extracted.media_files]
+    refs.extend((p, False, document) for p in extracted.local_files)
+    refs.extend((url, True, document) for url, _ in extracted.images)
+    parts = [dict(type="quote" if quote else "text", text=content)] if content else []
+    seen = set()
+    staged = []
+    try:
+        for ref, remote, as_document in refs:
+            if ref in seen:
+                continue
+            seen.add(ref)
+            if len(seen) > _MAX_PARTS:
+                parts.append(dict(type="text", text="本次回复最多发送 10 个附件，请分批请求。"))
+                break
+            try:
+                if remote:
+                    if urlsplit(ref).scheme != "https":
+                        raise Unsendable("远程图片只支持 HTTPS 地址。")
+                    ext = Path(urlsplit(ref).path).suffix.lower()
+                    ref = await cache_image_from_url(ref, ext if re.fullmatch(r"\.[a-z0-9]+", ext) else ".jpg", 0)
+                item = await _snapshot(service.spool, Path(ref), home, ticket.owner,
+                                       filename=display.get(ref), image=remote,
+                                       document=as_document)
+                parts.append(item)
+                staged.append(Path(item["path"]))
+            except Exception as exc:
+                hint = attachment_hint(exc)
+                parts.append(dict(type="text", text=hint))
+        # Once the worker thread owns the batch, cancellation must never delete
+        # bytes that may already be referenced by a committed SQLite transaction.
+        owned = staged
+        staged = []
+        return await asyncio.to_thread(_commit, service, pump, ticket, parts, owned)
+    finally:
+        for path in staged:
+            service.spool.discard(path)

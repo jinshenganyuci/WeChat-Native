@@ -53,14 +53,10 @@ def check_plugin():
 
 def check_runtime():
     upstream = Path('/opt/wn-upstream')
-    for name in CRON_FILES:
+    # A locked image must preserve every pristine source independently.
+    # Regeneration from those originals must reproduce every installed byte.
+    for name in RUNTIME_FILES:
         installed_file(upstream / name)
-    # The image's pristine backup need only contain the cron files. The
-    # patcher also recognizes exact, digest-checked project files in place.
-    for name in PROJECT_FILES:
-        candidate = upstream / name
-        if candidate.exists() or candidate.is_symlink():
-            installed_file(candidate)
     with tempfile.TemporaryDirectory(prefix='wn-builtin-runtime-') as tmp:
         expected = Path(tmp)
         subprocess.run([sys.executable, '-B', str(EXTENSION / 'runtime/cron_patch.py'),

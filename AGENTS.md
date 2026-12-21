@@ -2,7 +2,7 @@
 
 ## 完成改动后同步 GitHub
 
-- 本项目的私有仓库为 [jinshenganyuci/WeChat-Native](https://github.com/jinshenganyuci/WeChat-Native)。Docker-Hermes 从本仓库的 `extensions/wechat-native/` 获取微信插件，保持该目录可独立使用。修改插件时在这里维护源代码并验证与 Docker-Hermes 的兼容性。
+- 本项目的公开仓库为 [jinshenganyuci/WeChat-Native](https://github.com/jinshenganyuci/WeChat-Native)。Docker-Hermes 从本仓库的 `extensions/wechat-native/` 获取微信插件，保持该目录可独立使用。修改插件时在这里维护源代码并验证与 Docker-Hermes 的兼容性。
 - 按项目所有者要求，每次完成本项目改动并通过相关验证后，都要提交并推送到上述仓库。仅做查询、评审或用户当次明确要求暂不推送时除外。该约定不授予修改其他仓库、发布镜像或部署线上服务的权限。
 - Mac 负责编写代码和整理提交。构建、完整测试和 GitHub 推送在 Debian 编译测试虚拟机的独立任务目录中执行。推送前核对远端地址、目标分支、待推提交及其与已验证源码的一致性。默认将完成的改动快进同步到 `main`，用户指定其他分支或 PR 流程时遵循当次要求。遇到远端新提交先核对并集成，禁止强推覆盖。
 - 只提交本次相关文件。检查差异并扫描敏感信息，排除配对材料、密钥、设备身份、聊天内容、私人媒体、实测截图、数据库和构建产物。推送后核对远端提交，涉及插件时还要核对远端插件目录。交付时提供提交链接、验证结果和未覆盖项。推送受阻时明确说明尚未同步的内容与原因。

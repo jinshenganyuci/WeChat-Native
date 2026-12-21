@@ -29,6 +29,6 @@
 
 ## 版本对应
 
-配套插件的完整源码维护在本项目的 [extensions/wechat-native](extensions/wechat-native/)，供 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 集成。镜像构建与发布由 Docker-Hermes 维护。请确认所用镜像已集成需要的版本。更换镜像或回滚前请查阅[部署说明](docs/DEPLOY.md)。
+配套插件的完整源码维护在本项目的 [extensions/wechat-native](extensions/wechat-native/)，供 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 集成。镜像按微信插件的完整提交号和清单校验源码，构建与发布由 Docker-Hermes 维护。详见[分层与升级说明](extensions/wechat-native/LAYERS.md)。请确认所用镜像已集成需要的版本。更换镜像或回滚前请查阅[部署说明](docs/DEPLOY.md)。
 
 构建不需要真实微信账号、个人证书、配对令牌或聊天数据。上述内容、设备专属模块包、调试输出和历史联调资料均不入库。有关上游授权请参阅 [Hermes 上游声明](LICENSE.upstream)和[电源模块声明](android/power/src/main/assets/NOTICE.txt)。

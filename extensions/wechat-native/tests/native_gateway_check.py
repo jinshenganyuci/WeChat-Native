@@ -1170,7 +1170,15 @@ async def run(home, state, url, key, calls, media, model_holds):
             return {"binding": self.binding, "state": "synced", "id": "322"}
 
     def register_platform(**kwargs):
-        platform_registry.register(PlatformEntry(**kwargs), scope=platform_registry.current_scope_key())
+        # Mirror PluginContext.register_platform. Registry.register itself returns
+        # None even on success. Verify the exact entry and scope before handing
+        # the isolated adapter a registration result.
+        scope = platform_registry.current_scope_key()
+        entry = PlatformEntry(**kwargs)
+        platform_registry.register(entry, scope=scope)
+        current, loader = platform_registry.snapshot_registration(entry.name, scope=scope)
+        assert current is entry and loader is None
+        return current
 
     def register_tool(**kwargs):
         registry.register(**kwargs, scope=registry.current_scope_key())

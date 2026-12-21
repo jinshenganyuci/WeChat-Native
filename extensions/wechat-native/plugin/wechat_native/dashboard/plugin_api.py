@@ -1,5 +1,4 @@
 """Mounted under the authenticated Hermes dashboard. No separate web listener."""
-from collections.abc import Mapping
 import importlib.util
 import json
 from starlette.concurrency import run_in_threadpool
@@ -18,12 +17,13 @@ if package not in sys.modules:
     module = importlib.util.module_from_spec(spec)
     sys.modules[package] = module
     spec.loader.exec_module(module)
-from _wn_dashboard.service import Service, AccessError, PhoneError
-from _wn_dashboard.access import _person, _label
-from _wn_dashboard.activation import enabled, configured, pairing
-from _wn_dashboard.dispatch import owner_id
-from _wn_dashboard import pairing_manager as manager
-from _wn_dashboard.progress_store import ProgressStore, validate_settings
+from _wn_dashboard.hermes.service import Service, AccessError, PhoneError
+from _wn_dashboard.hermes.rooms import room_session as _room_session
+from _wn_dashboard.core.access import _person, _label
+from _wn_dashboard.hermes.activation import enabled, configured, pairing
+from _wn_dashboard.hermes.progress_store import ProgressStore, validate_settings
+from _wn_dashboard.hermes.dispatch import owner_id
+from _wn_dashboard.hermes import pairing_manager as manager
 
 
 def scope(request: Request, response: Response):
@@ -261,31 +261,6 @@ async def save_progress(request: Request):
     except ValueError:
         raise HTTPException(400, 'invalid_request', headers=_PRIVATE) from None
     return await run_in_threadpool(_progress_snapshot, settings)
-
-
-def _room_session(agent, session_id, identity):
-    from hermes_cli.web_server_sessions import _open_session_db_for_profile
-    from persistence.core.errors import PersistenceError
-
-    try:
-        store = _open_session_db_for_profile(agent, read_only=True)
-        try:
-            row = store.sessions.get(session_id)
-        finally:
-            store.close()
-    except (HTTPException, OSError, PersistenceError):
-        return None
-    if (row is None or row.session_id != session_id or row.hidden or row.source != 'wechat_native'
-            or row.chat_type != 'group' or (row.user_id, row.thread_id) != identity
-            or not isinstance(row.chat_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}@chatroom', row.chat_id)):
-        return None
-    origin = row.origin
-    if (not isinstance(origin, Mapping) or origin.get('platform') != 'wechat_native'
-            or origin.get('chat_type') != 'group' or origin.get('chat_id') != row.chat_id
-            or (origin.get('user_id'), origin.get('thread_id')) != identity
-            or (origin.get('profile') or 'default') != agent):
-        return None
-    return row.chat_id
 
 
 def _session_room_name(session_id, agent):

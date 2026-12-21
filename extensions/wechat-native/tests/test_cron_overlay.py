@@ -168,8 +168,7 @@ class CronOverlayTests(unittest.TestCase):
             self.assertFalse(jobs._wn_dashboard.get())
 
     def test_save_paused_preserves_replay_and_tombstone_without_phone(self):
-        if "_paused_draft" not in inspect.signature(jobs.create_job).parameters:
-            self.skipTest("upstream v1.0.4 does not have the Save Paused draft endpoint")
+        self.assertIn("_paused_draft", inspect.signature(jobs.create_job).parameters)
         from hermes_cli import web_server_cron as web
 
         ident = str(uuid4())
@@ -195,8 +194,7 @@ class CronOverlayTests(unittest.TestCase):
         self.assertFalse(jobs._wn_dashboard.get())
 
     def test_save_paused_rechecks_receipt_after_an_unlocked_phone_lookup(self):
-        if "_paused_draft" not in inspect.signature(jobs.create_job).parameters:
-            self.skipTest("upstream v1.0.4 does not have the Save Paused draft endpoint")
+        self.assertIn("_paused_draft", inspect.signature(jobs.create_job).parameters)
         from hermes_cli import web_server_cron as web
 
         ident = str(uuid4())

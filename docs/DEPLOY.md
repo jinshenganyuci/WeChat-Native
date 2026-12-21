@@ -58,13 +58,13 @@ tools/build-m2.sh panel
 
 ## Hermes 插件
 
-本仓库的 [extensions/wechat-native](../extensions/wechat-native/) 是完整的可编辑目录。需要验证时，先在隔离环境准备固定摘要的 Hermes v1.0.8 Desktop 镜像，再执行插件自带检查。该脚本使用断网容器、模拟模型和模拟手机，不要求个人证书。
+[插件源码](../extensions/wechat-native/) 只跟随 Hermes 官方最新稳定版。每轮在 Docker-Hermes 解析一次上游正式发布和 Desktop 镜像摘要，把同一个带版本和摘要的引用传给所有检查。在 Debian 隔离环境拉取该引用后，使用同一轮解析得到的环境变量执行验证。
 
-```bash
-bash extensions/wechat-native/scripts/check.sh docker.io/nousresearch/hermes-agent:v1.0.8-desktop@sha256:5b209dabce016bec5c3d251b758121cea6e7f91bad7cd6c69b725b51e614a784
-```
+	test -n "$DESKTOP" && bash extensions/wechat-native/scripts/check.sh "$DESKTOP"
 
-部署时使用包含目标插件版本的 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 镜像。配套目录移植时保持相同相对路径，在 Docker-Hermes 检出目录内构建。扩展的 Compose 覆盖文件依赖宿主项目根目录的 `compose.yaml`。只复制 Python 文件无法同时接入 WebUI、消息平台管理和例行任务。
+测试只使用断网容器、模拟模型和模拟手机。任何跳过都不能作为发布依据。上游 Webapp、定时、会话或项目文件发生变化时停止集成，审查修改点并更新本仓库的兼容层后重新验证。保留已有用户数据和证书的迁移检查。
+
+部署时使用包含目标插件版本的 [Docker-Hermes](https://github.com/jinshenganyuci/Docker-Hermes) 镜像。支持源码锁的构建在 Docker-Hermes 更新 wechat-native.lock.json，校验提交与插件目录后构建，详见[插件分层与升级说明](../extensions/wechat-native/LAYERS.md)。扩展的 Compose 覆盖文件依赖宿主项目根目录的 `compose.yaml`。只复制 Python 文件无法同时接入 WebUI、消息平台管理和例行任务。
 
 [工作状态提示](features.md#工作状态提示)随 WeChat Native 0.9.0 插件与配套 WebUI 提供。升级内置版镜像后，在主智能体的 WeChat Native 配置页核对是否有「工作状态提示」。旧版手机可用已有的文字和引用能力。使用原生「正在输入」还需升级分身 Hook 与守护进程。
 

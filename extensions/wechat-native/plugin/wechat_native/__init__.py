@@ -2,8 +2,8 @@
 
 
 def register(ctx):
-    from . import activation
+    from .hermes import activation
     if not activation.configured():
         return
-    from .adapter import register as register_platform
+    from .hermes.adapter import register as register_platform
     register_platform(ctx)
