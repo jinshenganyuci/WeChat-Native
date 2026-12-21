@@ -31,7 +31,8 @@ _NEGATIVE = re.compile(r"别发|别给|不要发|不要给|不用发|先不发|�
                        rf"|{_TO_PERSON}|{_SEND_TO}|(?:把|将){_CLAUSE}{{1,128}}?(?:{_SEND_TO}|发送|推送))", re.I)
 _BODY_DELIMITER = re.compile(r'(?<!\d)[：:]|[：:](?!\d)|[「『“‘"]|(?:正文|内容)(?:是|为)')
 _LABEL_END = re.compile(rf"{_ROOM_LABEL}[ \t]*$", re.I)
-_LABELLED_ROOM = re.compile(rf"[ \t]*{_ROOM_ID}[ \t]*(?:转?发|推送|传送|[@＠]|艾特)", re.I)
+_LABELLED_ROOM = re.compile(
+    rf"[ \t]*(?P<quote>`?)(?P<room>{_ROOM_ID})(?P=quote)[ \t]*(?=转?发|推送|传送|[@＠]|艾特)", re.I)
 _SELF = {"我", "我自己", "我微信", "我的微信", "本人", "管理员", "管理员本人", "自己", "me", "self"}
 _FILE = {"文件传输助手", "文件助手", "filehelper"}
 _MAX_CONTACTS = 16
@@ -50,9 +51,11 @@ def _instructions(text):
     # followed by the action. Keep the next delimiter as the start of the body.
     pos = delimiter.start()
     if (delimiter.group() in ("：", ":") and _LABEL_END.search(text[:pos])
-            and _LABELLED_ROOM.match(text, delimiter.end())):
-        tail = text[delimiter.end():]
-        return text[:pos] + " " + _BODY_DELIMITER.split(tail, maxsplit=1)[0]
+            and (address := _LABELLED_ROOM.match(text, delimiter.end()))):
+        # Desktop may render the ID as inline code. Only normalize that exact
+        # ID for intent detection, so quotes in message bodies stay inert.
+        action = _BODY_DELIMITER.split(text[address.end():], maxsplit=1)[0]
+        return f"{text[:pos]} {address['room']} {action}"
     return text[:pos]
 
 

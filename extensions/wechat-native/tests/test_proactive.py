@@ -174,6 +174,18 @@ class ProactiveTests(unittest.TestCase):
             self.assertIn("当前设置", decision["message"])
         self.send.assert_not_called()
 
+    def test_gui_owner_sees_policy_settings_in_the_same_chat_when_delivery_is_disabled(self):
+        with patch.dict("os.environ", {"WN_DELIVERY_SCOPE": "owner_only"}):
+            denied = self.request("给日报群发：您好", source="webui",
+                                  args=dict(action="send", target="日报群", text="您好"))
+        self.assertEqual(denied["state"], "denied")
+        card = p.web_card(self.base.session, self.base.turn)
+        self.assertEqual(denied["message"], card)
+        self.assertIn("确认后投递到好友和群", card)
+        self.assertIn("主动外发授权", card)
+        self.assertFalse((self.root / "send-approval.sqlite").exists())
+        self.send.assert_not_called()
+
     def test_group_id_label_keeps_the_action_and_excludes_the_body(self):
         words = "你现在向我的微信群 群 ID：555@chatroom 发送一条消息，内容是：明天不要发通知"
         self.assertFalse(p.scheduled_intent(words))
@@ -182,6 +194,15 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(out["state"], "pending")
         self.assertIn("555@chatroom", out["message"])
         self.assertIn("明天不要发通知", out["message"])
+        self.send.assert_not_called()
+
+    def test_inline_code_is_only_removed_around_a_labelled_room_id(self):
+        words = "你现在像我的微信群 群 ID： `555@chatroom` 发送一条消息 说 在"
+        out = self.request(words, source="webui", args=dict(action="send", target="555@chatroom", text="在"))
+        self.assertEqual(out["state"], "pending", out)
+        self.assertIn("555@chatroom", out["message"])
+        self.assertTrue(p.mention_intent("在微信群 群号：`555@chatroom` @小李 报到"))
+        self.assertFalse(p.scheduled_intent("给微信群 群 ID：`555@chatroom` 发送消息：明天早上8点到"))
         self.send.assert_not_called()
 
     def test_hermes_can_forward_results_and_files_to_group_or_friend(self):
@@ -480,6 +501,12 @@ class ProactiveTests(unittest.TestCase):
                            ("不要在日报群发在", "日报群"),
                            ("不要把 UC 网盘的报告下载下来再发给小李", "小李"),
                            ("向微信群 群 ID：555@chatroom-fake 发送通知", "日报群"),
+                           ("微信群 群 ID：`555@chatroom 发送通知", "日报群"),
+                           ("微信群 群 ID：555@chatroom` 发送通知", "日报群"),
+                           ("微信群 群 ID：`555@chatroom 发送通知`", "日报群"),
+                           ("微信群 群 ID：`555@chatroom`-fake 发送通知", "日报群"),
+                           ("只查微信群 群 ID：`555@chatroom` 发送通知", "日报群"),
+                           ("查微信联系人：向微信群 群 ID：`555@chatroom` 发送通知", "日报群"),
                            ("好的", "小李")]:
             data = dict(action="send", target=dest, text="午饭")
             self.assertEqual(self.request(text, args=data)["state"], "denied")

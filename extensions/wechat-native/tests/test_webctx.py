@@ -49,6 +49,7 @@ class WebTurnTests(unittest.TestCase):
         self.cron = Mock(return_value=None)
         self.origin = Mock(return_value=None)
         self.runtime_home = Mock(return_value=self.home)
+        self.submission_id = self.row.request_id
         self.viewer = ContextVar("viewer_turn", default=self.live)
         self.executing = ContextVar("executing_admission", default=True)
         self.author = ContextVar("admission_author", default=None)
@@ -64,7 +65,7 @@ class WebTurnTests(unittest.TestCase):
                 bound_turn_origin=self.origin),
             "gateway.session_cron": module("gateway.session_cron", current_execution=self.cron),
             "gateway.session_display": module("gateway.session_display",
-                                              admission_submission=lambda event: {"submission_id": "submit-test"}),
+                                              admission_submission=lambda event: {"submission_id": self.submission_id}),
             "gateway.session_ingress": module("gateway.session_ingress", admission_author=self.author,
                                               executing_admission=self.executing, viewer_turn=self.viewer),
             "gateway.session_policy": module("gateway.session_policy", active_policy=lambda: self.policy),
@@ -89,8 +90,12 @@ class WebTurnTests(unittest.TestCase):
         from wechat_native.hermes import service
 
         room = "555@chatroom"
-        self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop"}
-        self.row.payload["text"] = f"你现在向我的微信群 群 ID：{room} 发送一条消息 说 在"
+        self.row.payload.update(
+            surface_v1={"client": {"name": "hermes-webapp", "kind": "webapp", "version": "1.0.8"},
+                        "surface": "desktop"},
+            cli_turn_v1={"clarify_batch": True},
+            text=f"你现在像我的微信群 群 ID： `{room}` 发送一条消息 说 在",
+        )
         delegate = module("agent.delegation_context", is_delegated_child_context=lambda: False)
         self.enterContext(patch.dict(sys.modules, {delegate.__name__: delegate}))
         self.enterContext(patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"))
@@ -109,6 +114,7 @@ class WebTurnTests(unittest.TestCase):
         send.assert_not_called()
 
         self.event.message_id = self.row.admission_id = "admission-confirm"
+        self.submission_id = self.row.request_id = "submit-confirm"
         self.live.event_stream.execution["admission_id"] = self.event.message_id
         self.row.payload["text"] = code
         approved = json.loads(proactive._tool({"action": "confirm", "target": "wxid_wrong"}))
@@ -121,11 +127,25 @@ class WebTurnTests(unittest.TestCase):
         self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop", "version": "1.0.8"}
         self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
         self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+        self.row.payload["surface_v1"]["surface"] = "desktop"
+        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
         self.row.principal_id = "uid:3000"
         self.assertIsNone(webctx.current())
         self.row.principal_id = "uid:1000"
         self.authority.pending_stops["local-test"] = 2
         self.assertIsNone(webctx.current())
+
+    def test_reply_format_is_optional_and_never_a_credential(self):
+        client = self.row.payload["surface_v1"]["client"]
+        for fields in ({"surface": "desktop"}, {"surface": "desktop", "client": {}},
+                       {"surface": "desktop", "client": dict(client, name="other")},
+                       *({"surface": value, "client": client} for value in
+                         ("voice-live", "hud", "cli", "webapp", "", None, False, [])),
+                       *({"surface": "desktop", "client": client, key: True} for key in
+                         ("voice_context", "voice_turn", "voice_aside", "interrupted", "override"))):
+            with self.subTest(fields=fields):
+                self.row.payload["surface_v1"] = fields
+                self.assertIsNone(webctx.current())
 
     def test_desktop_browser_batch_capability_is_not_cli_authority(self):
         self.row.payload["cli_turn_v1"] = {"clarify_batch": True}

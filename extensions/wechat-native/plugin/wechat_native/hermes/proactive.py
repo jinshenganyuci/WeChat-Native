@@ -25,8 +25,9 @@ TOOL = "wechat_send"
 _DENIED = "请使用管理员的微信私聊，或在本人登录的 Hermes 桌面端或网页版主智能体中调用微信。"
 _UNAVAILABLE = "无法核实本次请求的结果，请先检查微信或任务记录，避免重复发送。"
 _REVIEW = re.compile(r"/?查看微信草稿[ \t]+([a-fA-F0-9]{32})")
-_RESTRICTED = ("当前设置只允许管理员本人和文件传输助手。请在 Hermes 的 WeChat Native 设置和手机的 Hermes 配对面板"
-               "中分别授权主动投递到好友和群。没有发送或创建任务。")
+_RESTRICTED = ("已识别管理员身份。Hermes 当前设置只允许发给管理员本人和文件传输助手，没有发送或创建任务。"
+               "请在默认智能体的「连接 → 消息平台 → WeChat Native → 微信主动投递」检查「确认后投递到好友和群」，"
+               "并在手机「Hermes 配对」检查「主动外发授权」。开启后可在本对话重新发起。")
 _CARDS = OrderedDict()
 _LOCK = threading.RLock()
 
@@ -399,8 +400,10 @@ def _run(service, actor, args):
     except Invalid as problem:
         result = {"state": "denied", "message": str(problem)}
         # Reject a model's unauthorized tool attempt without replacing an
-        # otherwise ordinary reply. Explicit user decisions still get a receipt.
-        render = _control(actor.words) is not None or _REVIEW.fullmatch(actor.words.strip()) is not None
+        # otherwise ordinary reply. After a verified GUI send request, surface
+        # the policy decision directly so the model cannot mislabel the session.
+        render = (_control(actor.words) is not None or _REVIEW.fullmatch(actor.words.strip()) is not None
+                  or (actor.source == "webui" and str(problem) == _RESTRICTED))
     except AccessError:
         return {"error": _DENIED}
     except Exception:

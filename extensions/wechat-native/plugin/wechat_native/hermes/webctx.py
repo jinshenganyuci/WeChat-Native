@@ -32,7 +32,10 @@ def _submitted_text(row, session_id, admission_id, submission_id, generation, ow
     # The gateway stamps the connection's announced client on the admission. It narrows the
     # surface after owner verification and is never used as an authentication credential.
     surface = payload.get("surface_v1")
-    if not isinstance(surface, dict) or set(surface) != {"client"}:
+    # A regular GUI submission can also specify the desktop reply format.
+    # This is distinct from the authenticated client's kind (including webapp).
+    if (not isinstance(surface, dict) or "client" not in surface
+            or set(surface) - {"client", "surface"} or surface.get("surface", "desktop") != "desktop"):
         return None
     client = surface["client"]
     if not isinstance(client, dict) or (client.get("name"), client.get("kind")) not in _GUI_CLIENTS:

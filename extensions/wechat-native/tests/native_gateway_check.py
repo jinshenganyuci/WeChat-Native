@@ -42,6 +42,7 @@ FAVORITES_CASES = {
     FAVORITES_WRITE: ("write", {"action": "add_text", "text": "FAVORITES_WRITE"}, "322", "FAVORITES_WRITE_OK"),
 }
 SEND_TOOL = "wechat_send"
+GUI_ROOM = "555@chatroom"
 SEND_OWNER = "用微信给我发消息：DELIVERY_SELF"
 SEND_HELPER = "给文件传输助手发消息：DELIVERY_HELPER"
 SEND_OTHER = "用微信给小李发消息：DELIVERY_OTHER"
@@ -578,6 +579,73 @@ async def exercise_proactive(turn, phone, calls, ordinary_tools):
         assert len(phone.deliveries) == 2 and len(phone.uploads) == uploads
 
 
+async def exercise_gui(runner, phone, calls, kind):
+    """Drive the real signed-in client path, including the admission and final reply hook."""
+    from gateway.owner_identity import host_owner_subject
+    from gateway.session_controls import AuthorityConnection
+
+    authority = runner.session_authorities.launch
+    loop = asyncio.get_running_loop()
+    completed = asyncio.Queue()
+
+    class Viewer:
+        client_identity = {"name": f"hermes-{kind}", "kind": kind, "version": "1.0.8"}
+
+        def write(self, frame, **_):
+            event = frame.get("params", {})
+            if event.get("type") == "message.complete":
+                loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
+            return True
+
+    connection = AuthorityConnection(authority, Viewer(), {"provider": "basic", "user_id": "fixture-owner"})
+
+    async def rpc(method, **params):
+        response = await connection.dispatch({"jsonrpc": "2.0", "id": secrets.token_hex(12),
+                                              "method": method, "params": params})
+        assert "result" in response, (method, response.get("error"))
+        return response["result"]
+
+    async def turn(text, action):
+        request_id = secrets.token_hex(16)
+        with patch.dict(SEND_CASES, {text: (kind + "_" + request_id[:12], action)}):
+            receipt = await rpc("prompt.submit", session_id=session["session_id"], submission_id=request_id,
+                                surface="desktop", clarify_batch=True, text=text)
+            aid = receipt["admission_id"]
+            async with asyncio.timeout(90):
+                while (result := await completed.get()).get("admission_id") != aid:
+                    pass
+            row = authority.persistence.admissions.get(admission_id=aid)
+            assert row.principal_id == host_owner_subject() and row.request_id == request_id
+            assert row.payload["surface_v1"] == {"client": Viewer.client_identity, "surface": "desktop"}
+            assert row.payload["cli_turn_v1"] == {"clarify_batch": True}
+            assert result.get("response_transformed"), result.get("text")
+            return result["text"]
+
+    try:
+        session = await rpc("session.create", request_id=secrets.token_hex(16), source="gui",
+                            toolsets=["memory", SEND_TOOL])
+        prior = len(phone.deliveries)
+        prompt = f"你现在像我的微信群 群 ID： `{GUI_ROOM}` 发送一条消息 说 在"
+        proposal = {"action": "send", "target": GUI_ROOM, "text": "在"}
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="owner_only"):
+            blocked = await turn(prompt, proposal)
+            assert "确认后投递到好友和群" in blocked and len(phone.deliveries) == prior, blocked
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            first = len(calls)
+            answer = await turn(prompt, proposal)
+            assert len(phone.deliveries) == prior
+            assert all(term in answer for term in ("微信发送确认单", "测试群", GUI_ROOM)), answer
+            code = re.search(r"确认发送 [0-9a-f]{8}", answer)
+            assert code and all(code[0] not in r[3] for r in calls[first:])
+            answer = await turn(code[0], {"action": "confirm", "target": "wxid_wrong"})
+            assert "微信已确认发送" in answer and len(phone.deliveries) == prior + 1, answer
+            assert phone.deliveries[-1]["target"] == {"type": "room", "id": GUI_ROOM}
+            assert phone.deliveries[-1]["content"] == {"type": "text", "text": "在"}
+            print("PASS GUI confirmation and signed synthetic delivery", kind, flush=True)
+    finally:
+        await connection.close()
+
+
 async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools):
     from cron import jobs
     from wechat_native import routines
@@ -1077,6 +1145,10 @@ async def run(home, state, url, key, calls, media, model_holds):
             return event
 
         def contacts(self, q, cursor, limit):
+            if q == GUI_ROOM:
+                assert not cursor
+                return {"binding": self.binding, "items": [{"target": {"type": "room", "id": GUI_ROOM},
+                                                            "nickname": "测试群"}]}
             if q in ("小李", "wxid_li"):
                 assert not cursor
                 return {"binding": self.binding, "items": [{"target": {"type": "contact", "id": "wxid_li"},
@@ -1096,11 +1168,16 @@ async def run(home, state, url, key, calls, media, model_holds):
                     raise PhoneError(403, "http")
             if "delivery" not in request:
                 return super().submit(key, request)
-            assert request["target"] in ({"type": "contact", "id": "admin"},
-                                         {"type": "contact", "id": "filehelper"})
             proof = request["delivery"]
-            assert proof["channel"] == "owner_dm" and proof["owner_id"] == "admin"
-            assert proof["origin_event_id"] == self.events[-1]["event_id"] and "confirmation" not in proof
+            assert proof["owner_id"] == "admin"
+            if proof["channel"] == "webui":
+                assert request["target"] == {"type": "room", "id": GUI_ROOM}
+                assert "origin_event_id" not in proof and re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
+            else:
+                assert request["target"] in ({"type": "contact", "id": "admin"},
+                                             {"type": "contact", "id": "filehelper"})
+                assert proof["channel"] == "owner_dm"
+                assert proof["origin_event_id"] == self.events[-1]["event_id"] and "confirmation" not in proof
             secret = bytes.fromhex((Path(os.environ["WN_DEVICE"]) / "delivery.key").read_text())
             assert proof["signature"] == _delivery_signature(secret, key, request)
             self.deliveries.append(request)
@@ -1216,6 +1293,8 @@ async def run(home, state, url, key, calls, media, model_holds):
                 for args, kwargs in hooks:
                     context.register_hook(*args, **kwargs)
                 await exercise(runner, phone, service, home, state, url, key, calls, progress, model_holds)
+                for kind in ("webapp", "desktop"):
+                    await exercise_gui(runner, phone, calls, kind)
             finally:
                 await runner.stop()
         finally:
