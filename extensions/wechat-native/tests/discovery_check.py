@@ -1,4 +1,5 @@
 """Real Hermes plugin discovery with an ephemeral identity, no sockets or phone."""
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,41 @@ import socket
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
+
+
+async def check_mcp_draft(home, device):
+    """Use an ephemeral managed pairing. No fake imports or phone in the stdio subprocess."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from wechat_native.hermes import pairing_manager as manager
+    from wechat_native.hermes.service import Service
+
+    root = manager._root(home, create=True)
+    folder = "pair-" + "d" * 32
+    pair = root / folder
+    pair.mkdir(mode=0o700)
+    (pair / "state").mkdir(mode=0o700)
+    shutil.copytree(device, pair / "device")
+    for path in (pair / "device").iterdir():
+        path.chmod(0o600)
+    manager._write(root / "managed.json", dict(folder=folder, generation="c" * 32, cursor=0,
+                                               endpoint="https://192.168.42.17:43210", enabled=True))
+    service = Service()
+    with (patch.object(service.access, "_sync"), patch.object(service.access, "_replace"),
+          patch.object(service.access, "_contact", return_value=("测试", ""))):
+        service.access.owner("wxid_test")
+    server = StdioServerParameters(command=sys.executable, args=["-B", "-P", "-m", "wechat_native.hermes.mcp_server"],
+                                   env={"HERMES_HOME": str(home), "WN_OWNER_HOME": str(home),
+                                        "WN_MCP_ENABLED": "1", "PYTHONPATH": os.environ["PYTHONPATH"]})
+    async with asyncio.timeout(90), stdio_client(server) as (read, write), ClientSession(read, write) as cli:
+        await cli.initialize()
+        reply = await cli.call_tool("wechat_prepare_send", {"target": "文件传输助手", "text": "fixture message"})
+        assert reply.structured_content["state"] == "draft", reply.structured_content
+        assert "fixture message" not in str(reply)
+        assert (service.root / "send-approval.sqlite").exists()
+        assert not (service.root / "dispatch.sqlite").exists()
+    print("PASS real MCP draft with managed owner and no dispatch")
 
 
 def check(mode):
@@ -58,6 +94,8 @@ def check(mode):
             assert len(callbacks) == int(active and name != 'pre_llm_call'), (mode, name)
         assert not list(state.iterdir()), 'Discovery must not start the worker'
         print('PASS native plugin discovery', mode)
+        if active:
+            asyncio.run(check_mcp_draft(home, device))
 
 
 if __name__ == '__main__':

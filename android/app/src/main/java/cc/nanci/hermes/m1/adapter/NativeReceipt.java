@@ -5,6 +5,7 @@ import android.os.Looper;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 
@@ -33,15 +34,9 @@ final class NativeReceipt {
 
     private static String inspect(NativeJob job, long id) throws Exception {
         ClassLoader loader = job.loader;
-        Object lookup = loader.loadClass("pz0.i0").getField("u1").get(null);
-        Object row = loader.loadClass("pz0.h0").getMethod("k", String.class, long.class)
-                .invoke(lookup, job.target, id);
-        if (row == null) return UNKNOWN;
         Class<?> message = loader.loadClass("com.tencent.mm.storage.i9");
-        if (!NativeTarget.outgoing(job.target, id, message.getMethod("N0").invoke(row),
-                (long) message.getMethod("getMsgId").invoke(row),
-                (int) message.getMethod("C0").invoke(row))) return UNKNOWN;
-
+        Object row = outgoingRow(job, id, message);
+        if (row == null) return UNKNOWN;
         int status = (int) message.getMethod("M0").invoke(row);
         long serverId = (long) message.getMethod("G0").invoke(row);
         boolean sent = status == 2 && serverId > 0;
@@ -52,8 +47,8 @@ final class NativeReceipt {
         String rowKind = type == APP_FILE ? "file" : job.kind;
         if (!job.acceptsReceiptKind(rowKind)) return UNKNOWN;
         boolean matches = switch (rowKind) {
-            case "text" -> type == 1 && job.text != null && !job.text.isEmpty()
-                    && job.text.equals(message.getMethod("K1").invoke(row));
+            case "text" -> textMatches(job.text, type, message, row);
+            case "mention" -> textMatches(job.text, type, message, row) && mentionMatches(job, row);
             case "image" -> type == 3 && imageMatches(job, id, serverId, sent);
             case "native_gif" -> gifMatches(job, type, row);
             case "file" -> type == APP_FILE && fileMatches(job, id, appMessage(loader, row), sent);
@@ -63,6 +58,35 @@ final class NativeReceipt {
         };
         if (!matches) return UNKNOWN;
         return sent ? "sent" : "failed";
+    }
+
+    private static Object outgoingRow(NativeJob job, long id, Class<?> message) throws Exception {
+        ClassLoader loader = job.loader;
+        Object lookup = loader.loadClass("pz0.i0").getField("u1").get(null);
+        Object row = loader.loadClass("pz0.h0").getMethod("k", String.class, long.class)
+                .invoke(lookup, job.target, id);
+        if (row == null || !NativeTarget.outgoing(job.target, id, message.getMethod("N0").invoke(row),
+                (long) message.getMethod("getMsgId").invoke(row),
+                (int) message.getMethod("C0").invoke(row))) return null;
+        return row;
+    }
+
+    static boolean preparedMentionMatches(NativeJob job, long id) throws Exception {
+        job.check();
+        Class<?> message = job.loader.loadClass("com.tencent.mm.storage.i9");
+        Object row = outgoingRow(job, id, message);
+        return row != null && textMatches(job.text, (int) message.getMethod("getType").invoke(row), message, row)
+                && mentionMatches(job, row);
+    }
+
+    private static boolean textMatches(String text, int type, Class<?> message, Object row) throws Exception {
+        return type == 1 && text != null && !text.isEmpty() && text.equals(message.getMethod("K1").invoke(row));
+    }
+
+    private static boolean mentionMatches(NativeJob job, Object row) throws Exception {
+        Field source = job.loader.loadClass("tm.d8").getDeclaredField("G");
+        source.setAccessible(true);
+        return NativeMention.matchesSource(source.get(row), job.memberId);
     }
 
     private static boolean imageMatches(NativeJob job, long id, long serverId, boolean sent)

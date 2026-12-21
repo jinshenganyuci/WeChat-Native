@@ -83,6 +83,21 @@ def _people(ids):
     return ids
 
 
+def _valid_mention(room, member, text):
+    from .access import _person
+
+    if (not isinstance(room, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", room)
+            or not _person(member) or not isinstance(text, str) or len(text) > 8000):
+        return False
+    prefix, separator, body = text.partition("\u2005")
+    label = prefix[1:]
+    return bool(separator and prefix.startswith("@") and 0 < len(label) <= 128
+                and label.strip() == label and label.casefold() not in {"所有人", "全体成员", "everyone", "all"}
+                and not any(c in "@＠\u2028\u2029" or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in label)
+                and body.strip() and "\u2005" not in body
+                and not any(unicodedata.category(c) in ("Cc", "Cs") and c not in "\r\n\t" for c in body))
+
+
 def _delivery_signature(secret: bytes, key: str, body: dict) -> str:
     """The paired daemon authenticates these same UTF-8 fields before granting a permit."""
     binding, proof = body["binding"], body["delivery"]
@@ -96,6 +111,9 @@ def _delivery_signature(secret: bytes, key: str, body: dict) -> str:
               content["type"], hashlib.sha256(content.get("text", "").encode()).hexdigest(),
               content.get("media_id", ""), content.get("sha256", ""), str(int(expires.timestamp())),
               body.get("offline_policy", "reject"), body.get("depends_on_action_id", "")]
+    if content["type"] == "mention":
+        fields[0] = "wn-delivery-mention-v1"
+        fields.append(content["member_id"])
     _require(all(isinstance(v, str) and "\n" not in v and "\r" not in v for v in fields), "invalid_delivery")
     return hmac.digest(secret, "\n".join(fields).encode(), "sha256").hex()
 
@@ -237,8 +255,9 @@ class Phone:
         return obj
 
     def require_capability(self, kind: str, direction: str, **limits) -> dict:
-        """Never reuse Phase 2 negotiation across Hook disconnects or account changes."""
-        _require(kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"), "invalid_request")
+        """Negotiate each action against the current binding and Hook connection."""
+        _require((kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"))
+                 or (kind, direction) == ("room_mention", "send"), "invalid_request")
         if kind == "voice" and direction == "send":
             raise PhoneError(422, "unsupported_capability")
         state = self.status(**limits)
@@ -429,6 +448,20 @@ class Phone:
         content = request.get("content")
         if isinstance(content, dict) and content.get("type") == "voice":
             raise PhoneError(422, "unsupported_capability")
+        if isinstance(content, dict) and content.get("type") == "mention":
+            target, proof = request.get("target"), request.get("delivery")
+            _require(request.get("action") == "send" and request.get("offline_policy", "reject") == "reject"
+                     and request.keys() <= {"action", "binding", "target", "content", "delivery",
+                                            "deadline", "offline_policy"}
+                     and isinstance(target, dict) and target.keys() == {"type", "id"} and target["type"] == "room"
+                     and content.keys() == {"type", "text", "member_id"}
+                     and _valid_mention(target["id"], content["member_id"], content["text"])
+                     and isinstance(proof, dict) and proof.get("channel") in ("owner_dm", "webui")
+                     and isinstance(proof.get("confirmation"), str) and bool(proof["confirmation"])
+                     and isinstance(proof.get("signature"), str) and re.fullmatch("[a-f0-9]{64}", proof["signature"]),
+                     "invalid_mention")
+        elif isinstance(content, dict) and "member_id" in content:
+            raise PhoneError(0, "invalid_mention")
         if isinstance(content, dict) and content.get("type") == "quote":
             # Resolve the quoted message only at the paired phone from the
             # authenticated origin. No user- or model-supplied quote object.
@@ -449,7 +482,7 @@ class Phone:
         self._check(request.get("binding"))
         _require(request.get("action") == "send" and "reply_to_event_id" not in request
                  and "delivery" not in request and channel in ("owner_dm", "webui", "cron")
-                 and request["content"]["type"] in ("text", "image", "native_gif", "file", "video"),
+                 and request["content"]["type"] in ("text", "image", "native_gif", "file", "video", "mention"),
                  "invalid_delivery")
         proof = {"channel": channel, "owner_id": owner_id}
         if origin_event_id:

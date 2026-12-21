@@ -48,11 +48,15 @@ func normalize(r model.ActionRequest) (model.ActionRequest, error) {
 			return r, model.ErrInvalid
 		}
 		if strings.TrimSpace(c.Text) == "" || !utf8.ValidString(c.Text) || utf8.RuneCountInString(c.Text) > 8000 ||
-			c.MediaID != "" || c.SHA256 != "" {
+			c.MediaID != "" || c.SHA256 != "" || c.MemberID != "" {
+			return r, model.ErrInvalid
+		}
+	case "mention":
+		if r.OfflinePolicy != "reject" || !model.ValidRoomMention(r.Target, c) {
 			return r, model.ErrInvalid
 		}
 	case "image", "native_gif", "file", "video":
-		if c.Text != "" || !validID(c.MediaID) || !digestPattern.MatchString(c.SHA256) {
+		if c.Text != "" || c.MemberID != "" || !validID(c.MediaID) || !digestPattern.MatchString(c.SHA256) {
 			return r, model.ErrInvalid
 		}
 	default:

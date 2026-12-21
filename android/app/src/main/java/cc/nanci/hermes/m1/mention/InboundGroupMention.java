@@ -105,6 +105,13 @@ public final class InboundGroupMention {
         }
     }
 
+    /** Match a recorded outbound row to its approved single-member action. */
+    public static boolean hasSingleNativeRecipient(String source, String expectedRecipient) {
+        if (!isRecipientId(expectedRecipient)) return false;
+        Set<String> recipients = parseNativeSource(source);
+        return recipients.size() == 1 && recipients.contains(expectedRecipient);
+    }
+
     private static boolean containsOnlySupportedMarkup(String source) {
         // Preflight before instantiating a parser. The supported format has no DTD, character
         // references, declarations, comments, or processing instructions. CDATA is allowed.

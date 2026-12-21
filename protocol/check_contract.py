@@ -323,7 +323,7 @@ def check_phase2_quote(doc):
     request, quote = schemas["ActionRequest"], schemas["Quote"]
     choices = request["properties"]["content"]["oneOf"]
     text = quote["properties"]["text"]
-    require({item["$ref"].split("/")[-1] for item in choices} == {"Text", "Quote", "Attachment"}
+    require({item["$ref"].split("/")[-1] for item in choices} == {"Text", "Quote", "Attachment", "RoomMention"}
             and set(quote["required"]) == quote["properties"].keys() == {"type", "text"}
             and not quote["additionalProperties"] and quote["properties"]["type"]["const"] == "quote"
             and text["maxLength"] == 8000 and re.search(text["pattern"], "引用回复")
@@ -413,7 +413,7 @@ def check_m5(doc):
     capability = doc["components"]["schemas"]["Capability"]
     rules = capability["allOf"]
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
-    require(names.keys() == directions.keys() | {"typing"} and len(rules) == len(directions) + 1
+    require(names.keys() == directions.keys() | {"typing", "room_mention"} and len(rules) == len(directions) + 2
             and names["voice"]["properties"] == {"direction": {"const": "receive"},
                                                   "max_bytes": False, "mime_types": False}
             and all(names[k]["properties"]["direction"]["enum"] == directions[k]
@@ -597,6 +597,53 @@ def check_admin_delivery(doc):
                 "offline_policy", "depends_on_action_id"], "signed binding, target, approval and payload")
 
 
+def check_room_mention(doc):
+    profile = doc["x-room-mention"]
+    require(doc["info"]["version"] == "1.0.0-draft.11" and profile["since"] == "0.10.0"
+            and profile["extends"] == "x-admin-delivery"
+            and profile["peer-requires"] == ["m3", "m4", "phase2", "room_mention"]
+            and profile["capability"] == {"name": "room_mention", "direction": "send"}
+            and profile["external-delivery-required"] is True and profile["max-members"] == 1
+            and all(profile[prop] is False for prop in ("allow-self", "allow-all", "allow-offline-queue",
+                                                        "allow-text-fallback")),
+            "native room mention requires negotiation and external delivery")
+    schemas = doc["components"]["schemas"]
+    caps = [rule["then"]["properties"] for rule in schemas["Capability"]["allOf"]
+            if rule["if"]["properties"]["name"] == {"const": "room_mention"}]
+    require(caps == [{"direction": {"const": "send"}, "max_bytes": False, "mime_types": False}],
+            "room mention capability is send-only and contains no media bounds")
+    schema = schemas["RoomMention"]
+    props = schema["properties"]
+    require(schema["type"] == "object" and schema["additionalProperties"] is False
+            and set(schema["required"]) == props.keys() == {"type", "text", "member_id"}
+            and props["type"] == {"const": "mention"} and resolve(doc, props["member_id"]) == schemas["PersonId"]
+            and not {"member_id", "mentions"} & schemas["Text"]["properties"].keys(),
+            "native mention is a separate closed single-member content type")
+    text = props["text"]
+    valid = ["@测试成员\u2005请检查。", "@Alpha Beta\u2005\n说明如下\n", "@📄\u2005x"]
+    invalid = ["@测试成员 请检查。", "@甲\u2005　\n", "@甲\u2005内容\u2005尾巴", "@甲乙 \u2005a",
+               "@ 甲乙\u2005a", "@\u2005a", "@@甲\u2005a", "@所有人\u2005a", "@ALL\u2005a",
+               "@甲\n乙\u2005a", "@甲\u2005a\0", "@" + "测" * 129 + "\u2005b"]
+    require(text["type"] == "string" and text["minLength"] == 4 and text["maxLength"] == 8000
+            and all(re.fullmatch(text["pattern"], v) for v in valid)
+            and not any(re.fullmatch(text["pattern"], v) for v in invalid),
+            "native mention text must contain an exact prefix and nonblank body")
+    request = schemas["ActionRequest"]
+    rule = [entry["then"] for entry in request["allOf"]
+            if entry["if"]["properties"]["content"]["properties"]["type"] == {"const": "mention"}]
+    require(rule == [{"required": ["delivery"], "properties": {
+                "target": {"properties": {"type": {"const": "room"}}},
+                "delivery": {"required": ["confirmation"], "properties": {
+                    "channel": {"enum": ["owner_dm", "webui"]},
+                }},
+                "offline_policy": {"const": "reject"},
+            }}], "native mention needs a confirmed, online-only admin room delivery")
+    mac, base = profile["signature"], doc["x-admin-delivery"]["signature"]
+    require(all(mac[k] == base[k] for k in ("algorithm", "encoding", "key-bytes"))
+            and mac["fields"] == ["wn-delivery-mention-v1", *base["fields"][1:], "content.member_id"],
+            "native mention signature is distinct and binds the exact member ID")
+
+
 def check_delivery(doc):
     rules = doc["x-delivery"]
     require(rules["authority"] == "phone" and rules["durable-before-response"] is True,
@@ -679,8 +726,9 @@ def main():
     check_favorites(doc)
     check_typing(doc)
     check_admin_delivery(doc)
+    check_room_mention(doc)
     check_fixture(doc, read("fixtures/m1.json"))
-    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, admin delivery, typing)")
+    print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, admin delivery, typing, room mention)")
 
 
 if __name__ == "__main__":

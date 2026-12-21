@@ -105,3 +105,41 @@ def invalidate_scope(service, scope):
         db.execute("UPDATE approvals SET body=NULL,code=NULL WHERE scope=?", (scope,))
     for row in old:
         discard(service, json.loads(row[0]))
+
+
+def _draft_scope(owner, binding):
+    # A draft is never an approval. No MCP client can choose the destination session.
+    return digest(["mcp-draft-v1", owner, binding])
+
+
+def draft(service, owner, binding, body):
+    handle = secrets.token_hex(16)
+    scope = _draft_scope(owner, binding)
+    with _db(service) as db:
+        if db.execute("SELECT count(*) FROM approvals WHERE scope=? AND body IS NOT NULL", (scope,)).fetchone()[0] >= 32:
+            raise Invalid("待审草稿过多，请先处理已有草稿。")
+        db.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?)",
+                   (scope, handle, handle, None, time.time() + TTL, json.dumps(body), digest(body)))
+    return handle
+
+
+def adopt(service, actor, handle):
+    """Move a draft to one live owner admission, issuing a fresh, private approval code."""
+    if actor.source != "webui":
+        raise Invalid(_INVALID)
+    scope = _draft_scope(actor.owner, actor.binding)
+    with _db(service) as db:
+        row = db.execute("SELECT body, checksum, expires FROM approvals WHERE scope=? AND origin=? AND code IS NULL",
+                         (scope, handle)).fetchone()
+        if not row or not row[0] or row[2] <= time.time():
+            raise Invalid("草稿不存在、已领取或已过期。请重新创建。")
+        body = json.loads(row[0])
+        if digest(body) != row[1]:
+            raise Invalid(_INVALID)
+        if db.execute("SELECT 1 FROM approvals WHERE scope=? AND origin=?", (actor.scope, actor.turn)).fetchone():
+            raise Invalid("本条消息已有确认单，请在新消息中查看草稿。")
+        code = secrets.token_hex(4)
+        db.execute("""UPDATE approvals SET scope=?,origin=?,issued_by=?,code=?,expires=?
+                      WHERE scope=? AND origin=?""",
+                   (actor.scope, actor.turn, actor.turn, code, time.time() + TTL, scope, handle))
+    return body, code

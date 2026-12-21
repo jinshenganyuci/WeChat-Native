@@ -10,7 +10,8 @@ services:
       WN_DEVICE: /opt/wn-device
       WN_STATE: /opt/wn-state
       WN_CRON_HOME: owner
-      WN_DELIVERY_SCOPE: "${WN_DELIVERY_SCOPE:-owner_only}"
+      # Unset allows the paired administrator to opt in through Hermes.
+      WN_DELIVERY_SCOPE:
     volumes:
       - type: bind
         source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/plugin

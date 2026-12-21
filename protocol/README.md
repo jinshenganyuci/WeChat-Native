@@ -1,6 +1,6 @@
 # 手机端 /v1 契约与各阶段能力
 
-[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.10` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)。0.9.0 新增[私聊输入状态](#私聊输入状态)，共 26 个操作。`https://phone.invalid/v1` 仅作占位。
+[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.11` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)。0.9.0 新增[私聊输入状态](#私聊输入状态)。0.10.0 在现有主动发送接口增加[原生单人群提及](#原生单人群提及)，仍为 26 个操作。`https://phone.invalid/v1` 仅作占位。
 
 M5 的浏览器控制台单独监听 HTTPS 端口 `38444`。控制台页面及其登录接口不属于 `/v1`，本契约不提供浏览器登录或管理路由。Hermes 仍须使用配对证书。
 
@@ -86,7 +86,7 @@ M5 继承 M4 的客户端权限、绑定和事件类型。守护进程与分身 
 
 ## 管理员主动发送与例行任务
 
-管理员私聊、管理员 WebUI 的 `default` 主智能体、已授权的管理员例行任务共用受控发送路径。好友、独立档案、群聊中的请求均无权调用。授权接收助手回复与成为主动发送的收件人分开管理。不得为临时投递改写 `PUT /people`。
+管理员微信私聊、管理员本人登录 Hermes 官方桌面端或网页版后使用的 `default` 主智能体、已授权的管理员例行任务共用受控发送路径。好友、独立档案、群聊中的请求均无权调用。授权接收助手回复与成为主动发送的收件人分开管理。不得为临时投递改写 `PUT /people`。
 
 **隔离环境仅允许管理员本人和 `filehelper`。** 插件和手机各自核验。手机的目标限制也适用于普通回复，测试中确认其他目标不会放行。目标用 `contact` 加稳定微信 ID，或 `room` 加完整群 ID。名称只用于搜索。本人和文件传输助手免二次确认。
 
@@ -96,23 +96,42 @@ M5 继承 M4 的客户端权限、绑定和事件类型。守护进程与分身 
 2. 确认单列出名称或备注、完整 ID、拟发文字及附件信息。用户在原管理员会话另发 `确认发送 <代码>` 或 `取消发送 <代码>`，允许加前缀 `/`。代码为 8 位十六进制字符，10 分钟有效。工具参数、引用中的指令和跨渠道输入都不能替代确认。
 3. 例行任务在创建时核对目标与任务规格。WebUI 勾选 WeChat Native 对应 `wechat_native`，默认管理员私聊。指定目标使用 `wechat_native:<完整 ID>`。锁定后到点静默执行，不按名称重新搜索，不依赖旧私聊事件，也不再次询问。当前沙箱不允许向第三方实发。
 
+标准 stdio MCP 提供 `wechat_prepare_send` 和 `wechat_prepare_schedule`，用于准备待确认草稿。管理员可在 Hermes 的 `default` 会话中说「查看微信草稿 <编号>」，核对确认单后另发确认指令。MCP 调用不具备会话确认权限。
+
 ### 请求与签名
 
-`POST /actions` 正文增加 `delivery` 对象，顶层仍须有 `binding`、`target`、`action=send`、`content`、`deadline`，请求头仍须有 `Idempotency-Key`。仅接受 `wechat-native` 的 `actions.send`、`people.manage`、`delivery.send` 三项权限齐备的请求。内容支持文字、静图、原生 GIF、文件和视频。不得混入 `reply_to_event_id` 或 `quote`。主动发送给文件传输助手也须签名。
+`POST /actions` 正文增加 `delivery` 对象，顶层仍须有 `binding`、`target`、`action=send`、`content`、`deadline`，请求头仍须有 `Idempotency-Key`。仅接受 `wechat-native` 的 `actions.send`、`people.manage`、`delivery.send` 三项权限齐备的请求。内容支持文字、静图、原生 GIF、文件、视频及已协商的原生单人群提及。不得混入 `reply_to_event_id` 或 `quote`。主动发送给文件传输助手也须签名。
 
 `delivery` 必填 `channel`、`owner_id` 和 `signature`。手机核对管理员绑定摘要与有效授权。下表中不适用的可选字段均省略。
 
 | channel | origin_event_id | confirmation |
 | --- | --- | --- |
 | `owner_dm` | 原始请求的管理员私聊入站事件 ID | 发给他人时为 `确认事件ID:确认码`。前者 48 位，后者 8 位，均为小写十六进制。手机另核对同一管理员稍后发来的文字确认命令，两条事件均须在最近一小时内 |
-| `webui` | 省略 | 发给他人时提供已验证的确认凭据，64 位小写十六进制 |
+| `webui`（Hermes 桌面端或网页版的默认智能体） | 省略 | 发给他人时提供已验证的确认凭据，64 位小写十六进制 |
 | `cron` | 省略 | 每次执行均须提供已锁定任务的执行凭据，64 位小写十六进制，发给本人也必填 |
 
 配对时另行安全配置独立的 `delivery.key`，两端各自私有目录保存相同的 32 字节随机密钥，文件使用 64 位小写十六进制，权限 0600。不得把密钥放入模型输入、日志、HTTP 消息或任务定义。管理员绑定摘要沿用 `favorites.owner`。隔离环境保留默认发送限制，不创建手机端 `delivery.external`，也不启用插件的 `WN_DELIVERY_SCOPE=confirmed`。
 
-签名输入以 [OpenAPI](openapi.json) 中 `x-admin-delivery.signature.fields` 的 19 项为准。首项是固定字符串，取实际请求的对应字段，用 LF 连接后编码为 UTF-8。缺省可选字段保留空位，只有 `offline_policy` 缺省取 `reject`。末项为空时连接符仍保留。文字先取原始 UTF-8 字节的 SHA-256 小写十六进制，附件使用空文字摘要。截止时间为 UTC 整秒，签名时用十进制 Unix 秒。用解码后的密钥计算 HMAC-SHA256，结果的小写十六进制填入 `signature`。字段格式错误可能返回 400，权限、目标或凭据校验不通过返回 403。
+普通投递的签名输入以 [OpenAPI](openapi.json) 中 `x-admin-delivery.signature.fields` 的 19 项为准。首项是固定字符串，取实际请求的对应字段，用 LF 连接后编码为 UTF-8。缺省可选字段保留空位，只有 `offline_policy` 缺省取 `reject`。末项为空时连接符仍保留。文字先取原始 UTF-8 字节的 SHA-256 小写十六进制，附件使用空文字摘要。截止时间为 UTC 整秒，签名时用十进制 Unix 秒。用解码后的密钥计算 HMAC-SHA256，结果的小写十六进制填入 `signature`。字段格式错误可能返回 400，权限、目标或凭据校验不通过返回 403。
 
 长文分段和附件各有独立的发送键与签名。后续动作依赖前一段的手机动作 ID。插件在提交前持久记录该段，结果不明时只按原键或动作 ID 补查，禁止再次提交或换渠道发送。
+
+### 原生单人群提及
+
+先核对当前绑定的 `GET /capabilities` 是否启用了 `room_mention/send`。只有同时支持 `m3`、`m4`、`phase2` 和 `room_mention` 的在线 Hook 才能协商此能力。没有该能力时拒绝动作，可返回 422 `unsupported_capability`。已协商的 Hook 中途离线时可返回 503。插件不得改用普通文字补发。`offline_policy` 省略或设为 `reject`。
+
+目标必须为 `room`，`delivery.channel` 只接受 `webui` 或 `owner_dm`。继续使用现有外部投递授权和独立确认单，确认单锁定群、成员、显示名和正文。先在指定群按稳定 ID 查询成员。手机再次核对当前群成员和显示名称，拒绝提及全体成员、内置账号和当前分身自己。普通回复、附件和例行任务不能提交原生提及。
+
+以下只示范动作的目标与内容。完整请求仍需管理员凭据、绑定、动作及截止时间。`text` 必须以 ASCII `@`、成员当前显示名及 `U+2005` 开头，之后是非空白的正文。整条消息最多 8000 个 Unicode 码点。
+
+```json
+{
+  "target": {"type": "room", "id": "555@chatroom"},
+  "content": {"type": "mention", "member_id": "wxid_fixture_member", "text": "@测试成员\u2005请检查更新日志。"}
+}
+```
+
+按 `x-room-mention.signature.fields` 签名。将普通投递的固定首项换成 `wn-delivery-mention-v1`，在最后追加 `content.member_id`，其余字段顺序和编码保留。包括提及前缀在内的完整 `text` 都进入文字摘要。保持一次原生提交和原键补查。`sent` 只表示发送侧已确认，无法证明接收侧已显示提醒。
 
 ## 发送与恢复
 

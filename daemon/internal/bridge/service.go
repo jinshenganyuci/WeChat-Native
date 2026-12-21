@@ -104,6 +104,9 @@ func (s *Service) Capabilities() []model.Capability {
 		if s.current.typings != nil {
 			list = append(list, model.Capability{Name: "typing", Direction: "send"})
 		}
+		if s.current.roomMention {
+			list = append(list, model.Capability{Name: "room_mention", Direction: "send"})
+		}
 	}
 	s.mu.Unlock()
 	for i := range list {
@@ -139,6 +142,26 @@ func (s *Service) Submit(client, key string, r model.ActionRequest) (model.Actio
 	if _, err := s.ByKey(client, r.Binding, key); errors.Is(err, model.ErrNotFound) {
 		if time.Until(r.Deadline) > time.Hour {
 			return model.Action{}, false, model.ErrInvalid
+		}
+		if r.Content.Type == "mention" {
+			// Keep the live negotiated peer pinned through acceptance. A
+			// later reconnect is fenced again when selecting and permitting work.
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if r.Binding != s.bound {
+				return model.Action{}, false, model.ErrBinding
+			}
+			if s.current == nil || !s.current.roomMention {
+				return model.Action{}, false, model.ErrUnsupported
+			}
+			if time.Since(s.last) >= 14*time.Second {
+				return model.Action{}, false, model.ErrOffline
+			}
+			a, replay, err := s.SubmitReady(client, key, r, true)
+			if err == nil && !replay {
+				s.signal()
+			}
+			return a, replay, err
 		}
 		if model.RequiresPhase2(r.Content.Type) {
 			s.mu.Lock()
@@ -183,6 +206,14 @@ func (s *Service) Reconcile(client string, b model.Binding, id string) (model.Ac
 	}
 	if s.Status().Hook != "ready" {
 		return a, model.ErrOffline
+	}
+	if w.Request.Content.Type == "mention" {
+		s.mu.Lock()
+		recoverable := s.current != nil && s.current.roomMention
+		s.mu.Unlock()
+		if !recoverable {
+			return a, model.ErrUnsupported
+		}
 	}
 	select {
 	case s.manual <- w:

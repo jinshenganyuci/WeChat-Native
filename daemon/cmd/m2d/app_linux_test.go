@@ -32,11 +32,11 @@ func TestPairSocketRequiresExactKernelUID(t *testing.T) {
 	if appPeer(conn, uid+1) || appPeer(conn, uid+100000) {
 		t.Fatal("accepted a neighboring UID or the same app ID in another Android user")
 	}
-	if _, err := client.Write([]byte("status\n")); err != nil {
+	if _, err := client.Write([]byte("external_on 0123456789abcdef0123456789abcdef\n")); err != nil {
 		t.Fatal(err)
 	}
 	appRequest(conn, uid+100000, nil, func() string {
-		t.Fatal("unauthorized request reached the status handler")
+		t.Fatal("unauthorized request reached the command handler")
 		return ""
-	})
+	}, appDelivery{})
 }

@@ -12,12 +12,38 @@ import java.util.regex.Pattern;
 /** Bounded, small local pairing protocol. It never accepts arbitrary commands. */
 final class PairingWire {
     enum Command {
-        STATUS("status"), ISSUE("issue"), REVOKE("revoke");
+        STATUS("status"), ISSUE("issue"), REVOKE("revoke"),
+        EXTERNAL_ON("external_on"), EXTERNAL_OFF("external_off");
 
-        final byte[] request;
+        private final String name;
 
         Command(String name) {
-            request = (name + "\n").getBytes(StandardCharsets.US_ASCII);
+            this.name = name;
+        }
+
+        byte[] request(String marker) throws IOException {
+            if (this == EXTERNAL_ON) {
+                if (!marker.matches("[0-9a-f]{32}")) throw new IOException("Missing local approval marker");
+                return (name + " " + marker + "\n").getBytes(StandardCharsets.US_ASCII);
+            }
+            if (!marker.isEmpty()) throw new IOException("Unexpected local approval marker");
+            return (name + "\n").getBytes(StandardCharsets.US_ASCII);
+        }
+    }
+
+    enum External {
+        UNSUPPORTED, UNAVAILABLE, OFF, ON, INACTIVE, BLOCKED;
+
+        static External parse(String value) throws IOException {
+            switch (value) {
+                case "": return UNSUPPORTED;
+                case "unavailable": return UNAVAILABLE;
+                case "off": return OFF;
+                case "on": return ON;
+                case "inactive": return INACTIVE;
+                case "blocked": return BLOCKED;
+                default: throw new IOException("Invalid local authorization state");
+            }
         }
     }
 

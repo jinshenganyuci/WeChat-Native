@@ -138,6 +138,9 @@ func (p *DeliveryPolicy) authorizeTarget(tx *sql.Tx, client, key string, r model
 	if r.Delivery != nil {
 		return "", p.authorizeDelivery(tx, now, client, key, r)
 	}
+	if r.Content.Type == "mention" {
+		return "", model.ErrForbidden
+	}
 	quote := r.Content.Type == "quote"
 	if r.Target == (model.Target{Type: "contact", ID: "filehelper"}) {
 		if client != model.NativeClient && r.ReplyToEventID == "" && !quote {

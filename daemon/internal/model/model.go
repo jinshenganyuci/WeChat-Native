@@ -31,10 +31,11 @@ type Target struct {
 	ID   string `json:"id"`
 }
 type Content struct {
-	Type    string `json:"type"`
-	Text    string `json:"text,omitempty"`
-	MediaID string `json:"media_id,omitempty"`
-	SHA256  string `json:"sha256,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MediaID  string `json:"media_id,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	MemberID string `json:"member_id,omitempty"`
 }
 
 func RequiresPhase2(kind string) bool {

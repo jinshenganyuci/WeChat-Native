@@ -18,12 +18,14 @@ from typing import Callable
 
 from ..core.access import AccessError, _person
 from . import pairing_manager as manager
+from .delivery_policy import sandbox_allows
 from .outbound import Unsendable
 from ..core.outbox import prepare_parts
+from ..core.phone import _valid_mention
 from .phone import PhoneError
 from ..core.pump import _digest
 from ..core.receipts import (
-    _DENIED, _PROOF, _journal, _probe, _proof_ok, _row, _submit, _upload, sandbox_allows,
+    _DENIED, _PROOF, _journal, _probe, _proof_ok, _row, _submit, _upload,
 )
 
 def _private_dir(root):
@@ -113,7 +115,8 @@ def reconcile_pending(service):
 
 
 def deliver(service, *, source: str, target: str, operation: str, text: str = "", media=(),
-            event_id: str = "", confirmation: str = "", live: Callable[[], bool], timeout: float = 35) -> dict:
+            event_id: str = "", confirmation: str = "", member_id: str = "",
+            live: Callable[[], bool], timeout: float = 35) -> dict:
     """Synchronous API for an already authorized request. Run in a worker.
 
     The caller owns any supplied Spool snapshots and can discard them on return.
@@ -123,17 +126,20 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
     result = {"state": "denied", "sent": 0, "parts": 0}
     try:
         owner = owner_id(service)
-        if (not sandbox_allows(owner, target) or not isinstance(operation, str) or not operation.strip()
+        if (not sandbox_allows(owner, target, service=service) or not isinstance(operation, str) or not operation.strip()
                 or len(operation) > 2048 or not 0 < timeout <= 600
                 or not _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation)
                 or not callable(live) or not live()):
+            return result
+        if not isinstance(member_id, str) or (member_id and (
+                source not in ("owner_dm", "webui") or media or not _valid_mention(target, member_id, text))):
             return result
         _secret()  # Fail closed before copying or uploading media when the deployment is not provisioned.
         binding, phone = service.phone.binding, service.phone
 
         def allowed():
             return (live() and service.phone is phone and phone.binding == binding
-                    and sandbox_allows(owner, target) and owner_id(service) == owner)
+                    and sandbox_allows(owner, target, service=service) and owner_id(service) == owner)
 
         if (not isinstance(media, (list, tuple)) or len(media) > 10 or not isinstance(text, str)
                 or len(text) > 256_000 or "\0" in text):
@@ -146,13 +152,17 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
             if item.keys() != {"type", "path", "sha256", "filename"}:
                 return {**result, "state": "failed", "code": "invalid_media"}
             items.append(item)
-        parts = prepare_parts(items, service.spool.root)
+        # A mention is a single native operation. Splitting or a text fallback
+        # would change what the user approved and discard the mention metadata.
+        mention = {"type": "mention", "member_id": member_id, "text": text} if member_id else None
+        parts = [mention] if mention is not None else prepare_parts(items, service.spool.root)
         if not parts or len(parts) > 100:
             return {**result, "state": "failed", "code": "invalid_payload"}
         result["parts"] = len(parts)
         # Pin one complete plan before uploading any bytes, including attachment
         # order and hashes. A caller cannot replace just the tail after a crash.
-        summary = [p if isinstance(p, str) else (p["type"], p["sha256"], p["filename"]) for p in parts]
+        summary = ([mention] if mention is not None else
+                   [p if isinstance(p, str) else (p["type"], p["sha256"], p["filename"]) for p in parts])
         digest = _digest(target, summary, confirmation)
         op = event_id if source == "owner_dm" else operation
         keys = [_digest("wn-delivery-v1", binding, source, owner, op, i) for i in range(len(parts))]
@@ -176,7 +186,9 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                     continue
                 if not allowed() or time.time() >= expires:
                     return result
-                if isinstance(part, str):
+                if mention is not None:
+                    payloads[k] = mention
+                elif isinstance(part, str):
                     payloads[k] = {"type": "text", "text": part}
                 else:
                     payloads[k] = _upload(db, phone, k, part,
@@ -192,9 +204,20 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                         return {**result, "state": "failed", "code": "expired"}
                     if not allowed():
                         return result
+                    if mention is not None:
+                        try:
+                            phone.require_capability("room_mention", "send", timeout=2)
+                        except PhoneError as exc:
+                            if exc.code == "unsupported_capability":
+                                return {**result, "state": "failed", "code": exc.code}
+                            return {**result, "state": "failed"}
+                        if not allowed():
+                            return result
+                        if time.time() >= expires or time.monotonic() >= until:
+                            return {**result, "state": "failed", "code": "expired"}
                     request = {"binding": binding, "action": "send", "content": payloads[key],
                                "target": {"type": "room" if target.endswith("@chatroom") else "contact", "id": target},
-                               "offline_policy": "queue_until_deadline",
+                               "offline_policy": "reject" if mention is not None else "queue_until_deadline",
                                "deadline": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
                     if result["sent"]:
                         request["depends_on_action_id"] = result["action_id"]

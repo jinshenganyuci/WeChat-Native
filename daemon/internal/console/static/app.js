@@ -6,7 +6,7 @@ const all = selector => document.querySelectorAll(selector)
 const compact = matchMedia('(max-width: 760px)')
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const pages = { overview: '总览', contacts: '通讯录', tasks: '任务', settings: '设置' }
-const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员' }
+const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员', mention: '群内提及', room_mention: '群内提及' }
 const groups = {
   pending: ['待发送', 'info', 'pending'], unknown: ['待确认', 'warn', 'question'],
   sent: ['已确认', 'good', 'ok'], failed: ['失败', 'bad', 'error']
@@ -375,7 +375,7 @@ function codeLine(value, label) {
 function taskTitle(item) { return media[item.kind] || '发送任务' }
 function recipient(item) { return item.target === 'filehelper' ? '文件传输助手' : item.target || '未标记' }
 function taskIcon(item) {
-  const glyph = {text:'text',quote:'text',image:'image',native_gif:'native_gif',file:'file',voice:'pulse',video:'monitor'}[item.kind]
+  const glyph = {text:'text',quote:'text',mention:'text',image:'image',native_gif:'native_gif',file:'file',voice:'pulse',video:'monitor'}[item.kind]
   return tile(glyph || 'tasks', {text:'good',image:'info',native_gif:'warn'}[item.kind] || 'neutral')
 }
 function taskButton(item, click) {

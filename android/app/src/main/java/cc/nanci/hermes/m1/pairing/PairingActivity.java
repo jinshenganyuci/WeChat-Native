@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -61,8 +62,11 @@ public final class PairingActivity extends Activity {
     private long tokenExpires;
 
     private TextView badge, address, summary, feedback, tokenText, countdown;
+    private TextView externalStatus;
     private Button copyAddress, issue, revoke, refresh, copyToken;
-    private LinearLayout tokenCard;
+    private Button externalToggle;
+    private LinearLayout tokenCard, externalCard;
+    private AlertDialog externalDialog;
 
     private final Runnable poll = () -> send(PairingWire.Command.STATUS, false);
     private final Runnable tick = new Runnable() {
@@ -114,6 +118,7 @@ public final class PairingActivity extends Activity {
         lifecycle++;
         requestRunning = false;
         ui.removeCallbacks(poll);
+        if (externalDialog != null) externalDialog.dismiss();
         clearToken(false);
         super.onStop();
     }
@@ -124,20 +129,25 @@ public final class PairingActivity extends Activity {
     }
 
     private void send(PairingWire.Command command, boolean manual) {
+        send(command, manual, "");
+    }
+
+    private void send(PairingWire.Command command, boolean manual, String expected) {
         if (!inForeground || !PairingClient.allowedUser()) return;
         ui.removeCallbacks(poll);
         if (requestRunning) return;
         requestRunning = true;
         if (command == PairingWire.Command.ISSUE) clearToken(true);
         if (manual) setFeedback(command == PairingWire.Command.STATUS ? "正在检查连接…"
-                : command == PairingWire.Command.ISSUE ? "正在生成 Token…" : "正在解除所有配对…", false);
+                : command == PairingWire.Command.ISSUE ? "正在生成 Token…"
+                : command == PairingWire.Command.REVOKE ? "正在解除所有配对…" : "正在更新主动外发授权…", false);
         switchControls();
         final int owner = lifecycle;
         final long started = SystemClock.elapsedRealtime();
         worker.execute(() -> {
             PairingClient.Reply value = null;
             try {
-                value = client.request(command);
+                value = client.request(command, expected);
             } catch (IOException | RuntimeException ignored) {
                 // Never print a connect/JSON error or any part of a reply.
             }
@@ -159,11 +169,12 @@ public final class PairingActivity extends Activity {
             } else {
                 setFeedback(command == PairingWire.Command.ISSUE
                         ? "暂时无法生成。请确认" + WECHAT + "已启动且手机已连接局域网。"
-                        : "暂时无法确认是否已解除所有配对。请刷新状态后重试。", true);
+                        : command == PairingWire.Command.REVOKE ? "暂时无法确认是否已解除所有配对。请刷新状态后重试。"
+                        : "暂时无法确认授权是否已更新。请刷新状态后重试。", true);
             }
         } else {
             PairingClient.Reply previous = response;
-            response = new PairingClient.Reply(value.address, value.paired, value.connected, value.label, "", 0);
+            response = value.withoutToken();
             if (previous != null && (previous.paired != value.paired || !previous.address.equals(value.address))) {
                 clearToken(true);
             }
@@ -183,12 +194,16 @@ public final class PairingActivity extends Activity {
             } else if (command == PairingWire.Command.REVOKE) {
                 clearToken(true);
                 setFeedback("已解除所有 Hermes 配对。", false);
+            } else if (command == PairingWire.Command.EXTERNAL_ON) {
+                setFeedback("已开启主动外发授权。", false);
+            } else if (command == PairingWire.Command.EXTERNAL_OFF) {
+                setFeedback(value.legacy ? "已关闭面板授权。旧版独立授权仍启用。" : "已关闭主动外发授权。", false);
             } else if (manual || first) {
                 setFeedback(value.address.isEmpty() ? "连接同一局域网后，这里会显示手机地址。" : "", false);
             }
         }
         drawStatus();
-        ui.postDelayed(poll, POLL_MS);
+        if (externalDialog == null) ui.postDelayed(poll, POLL_MS);
     }
 
     private void drawStatus() {
@@ -211,7 +226,31 @@ public final class PairingActivity extends Activity {
         issue.setText(token != null ? "重新生成 Token"
                 : response != null && response.paired ? "生成新配对 Token" : "生成配对 Token");
         revoke.setVisibility(response != null && response.paired ? View.VISIBLE : View.GONE);
+        drawExternal();
         switchControls();
+    }
+
+    private void drawExternal() {
+        PairingWire.External external = response == null ? PairingWire.External.UNSUPPORTED : response.external;
+        externalCard.setVisibility(external == PairingWire.External.UNSUPPORTED ? View.GONE : View.VISIBLE);
+        String detail;
+        switch (external) {
+            case ON: detail = "已开启 · 适用于当前 Hermes 配对。"; break;
+            case OFF: detail = "已关闭 · 可在本机开启。"; break;
+            case INACTIVE: detail = "面板授权当前无效。可移除原授权。"; break;
+            case BLOCKED: detail = "无法读取面板授权。为安全起见，面板不会更改现有配置。"; break;
+            default: detail = "需要当前 Hermes 配对、管理员授权和投递密钥。";
+        }
+        if (response != null && response.legacy) detail += "\n旧版独立授权仍启用，不受此开关影响。";
+        externalStatus.setText(detail);
+        externalToggle.setVisibility(canChangeExternal(external) ? View.VISIBLE : View.GONE);
+        externalToggle.setText(external == PairingWire.External.OFF ? "开启主动外发"
+                : external == PairingWire.External.INACTIVE ? "移除原授权" : "关闭主动外发");
+    }
+
+    private static boolean canChangeExternal(PairingWire.External value) {
+        return value == PairingWire.External.ON || value == PairingWire.External.OFF
+                || value == PairingWire.External.INACTIVE;
     }
 
     // The daemon encodes paused bindings in the existing label to preserve
@@ -241,6 +280,7 @@ public final class PairingActivity extends Activity {
         issue.setEnabled(ready && !requestRunning);
         revoke.setEnabled(response != null && response.paired && !requestRunning);
         refresh.setEnabled(PairingClient.allowedUser() && !requestRunning);
+        externalToggle.setEnabled(response != null && canChangeExternal(response.external) && !requestRunning);
     }
 
     private void clearToken(boolean removeCopiedToken) {
@@ -323,6 +363,34 @@ public final class PairingActivity extends Activity {
         if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+
+    private void changeExternal() {
+        if (!inForeground || requestRunning || response == null || !canChangeExternal(response.external)) return;
+        if (response.external != PairingWire.External.OFF) {
+            send(PairingWire.Command.EXTERNAL_OFF, true);
+            return;
+        }
+        ui.removeCallbacks(poll);
+        String shownMarker = response.marker;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("开启主动外发授权？")
+                .setMessage("当前配对的 Hermes 可在你确认后给其他微信好友或群发送消息和文件。"
+                        + "你在 Hermes 中确认并锁定的定时任务也能按计划发送。"
+                        + "可以在此关闭外发授权，已经开始发送的消息可能仍会送达。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("授权当前配对", (d, which) -> send(PairingWire.Command.EXTERNAL_ON, true, shownMarker))
+                .create();
+        externalDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            externalDialog = null;
+            if (inForeground && !requestRunning) ui.postDelayed(poll, POLL_MS);
+        });
+        if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
+        Button approve = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        approve.setFilterTouchesWhenObscured(true);
+        approve.setOnTouchListener((v, event) -> (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
     }
 
     private void createScreen() {
@@ -420,6 +488,17 @@ public final class PairingActivity extends Activity {
         revoke.setVisibility(View.GONE);
         add(content, refresh, 15);
         add(content, revoke, 8);
+        externalCard = card(CARD, STROKE);
+        externalCard.setVisibility(View.GONE);
+        TextView externalTitle = label("主动外发授权", 16, INK, true);
+        externalTitle.setAccessibilityHeading(true);
+        add(externalCard, externalTitle, 0);
+        externalStatus = label("", 14, SUBTLE, false);
+        externalStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(externalCard, externalStatus, 6);
+        externalToggle = button("开启主动外发", false, v -> changeExternal());
+        add(externalCard, externalToggle, 10);
+        add(content, externalCard, 15);
         switchControls();
         setContentView(scroll);
         scroll.requestApplyInsets();

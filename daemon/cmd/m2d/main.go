@@ -70,6 +70,10 @@ func validProcess() bool {
 // Check the opened descriptor, not the name. Never follow links or block on
 // a FIFO. Restrict the amount read even if the file grows after fstat.
 func privateFile(name string, limit int64) ([]byte, bool) {
+	return privateFileAs(name, limit, serviceID, serviceID)
+}
+
+func privateFileAs(name string, limit int64, uid, gid uint32) ([]byte, bool) {
 	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, false
@@ -81,7 +85,7 @@ func privateFile(name string, limit int64) ([]byte, bool) {
 		return nil, false
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != serviceID || stat.Gid != serviceID || stat.Nlink != 1 {
+	if !ok || stat.Uid != uid || stat.Gid != gid || stat.Nlink != 1 {
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
@@ -200,17 +204,49 @@ func run(parent context.Context) int {
 		pin, _ := hexFile("favorites.owner", 64)
 		return pin
 	}
+	deliveryKey := func() string {
+		key, _ := hexFile("delivery.key", 64)
+		return key
+	}
+	legacyExternal := func(pin string) bool {
+		value, ok := hexFile("delivery.external", 64)
+		return ok && pin == value
+	}
+	var enrollment *pairing.Manager
+	proactive := appDelivery{
+		path: "delivery.proactive", read: privateFile,
+		snapshot: func() string { return enrollment.ActiveLocalLease() },
+		active: func(apply func(model.Binding, string) error) error {
+			return enrollment.WithActiveLocalBinding(apply)
+		},
+		eligible: func(binding model.Binding) (string, string) {
+			pin, key := ownerPin(), deliveryKey()
+			if pin == "" || key == "" {
+				return "", ""
+			}
+			people, err := store.People(model.NativeClient, binding)
+			if err == nil {
+				for _, person := range people {
+					if ledger.FavoriteOwner(binding, person) == pin {
+						return pin, key
+					}
+				}
+			}
+			return "", ""
+		},
+		legacy: func() bool { return legacyExternal(ownerPin()) },
+	}
 	service.ConfigureFavorites(ownerPin)
 	store.ConfigureDelivery(func() ledger.DeliveryPolicy {
 		pin := ownerPin()
-		secret, _ := hexFile("delivery.key", 64)
+		secret := deliveryKey()
 		// Independent, binding-specific opt-ins. A room reply must never
 		// enable a proactive delivery or a reply to another sender.
-		external, ok := hexFile("delivery.external", 64)
 		room, roomOK := hexFile("reply.owner-room", 64)
 		return ledger.DeliveryPolicy{
-			OwnerPin: pin, KeyHex: secret, AllowExternal: ok && pin == external,
-			AllowOwnerRoomReplies: roomOK && pin == room,
+			OwnerPin: pin, KeyHex: secret, AllowExternal: legacyExternal(pin),
+			AllowProactiveExternal: proactive.permits(pin, secret),
+			AllowOwnerRoomReplies:  roomOK && pin == room,
 		}
 	})
 	// On a phone already using enrollment, never restore the old Hermes
@@ -218,7 +254,6 @@ func run(parent context.Context) int {
 	const pairingDir = "pairing"
 	_, pairingDirErr := os.Lstat(pairingDir)
 	pairingRequested := options.AppID != 0 || !errors.Is(pairingDirErr, os.ErrNotExist)
-	var enrollment *pairing.Manager
 	if pairingRequested {
 		host := options.address()
 		if host == "" {
@@ -231,10 +266,7 @@ func run(parent context.Context) int {
 			return status.Binding != nil && *status.Binding == binding && status.Hook == "ready" && status.Service == "ready"
 		}
 		enrollment, err = pairing.New(pairingDir, host, options.PairPort, store.Current,
-			func() string {
-				key, _ := hexFile("delivery.key", 64)
-				return key
-			}, func(binding model.Binding) (int64, error) {
+			deliveryKey, func(binding model.Binding) (int64, error) {
 				if !readyBinding(binding) {
 					return 0, model.ErrOffline
 				}
@@ -295,7 +327,7 @@ func run(parent context.Context) int {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			if err := serveApp(ctx, options, enrollment, active.address); err != nil && ctx.Err() == nil {
+			if err := serveApp(ctx, options, enrollment, active.address, proactive); err != nil && ctx.Err() == nil {
 				events.Print("event=pairing_app_listener_stopped")
 			}
 		}()
@@ -317,7 +349,7 @@ func run(parent context.Context) int {
 				// Each interface address has its own Host/Origin checks and a
 				// separate browser listener. It cannot authorize /v1 calls.
 				panel, err := console.New(service, console.Config{Host: address, DataDir: dataDir,
-					NativePaired: creds.pluginPin != "", Version: "0.9.0", Media: files})
+					NativePaired: creds.pluginPin != "", Version: "0.10.0", Media: files})
 				if err != nil {
 					return nil, err
 				}

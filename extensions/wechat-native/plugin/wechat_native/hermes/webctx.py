@@ -1,4 +1,4 @@
-"""Authorize proactive tools in a live, authenticated Hermes WebUI turn."""
+"""Authorize proactive tools in a live Hermes Desktop or WebUI owner turn."""
 from __future__ import annotations
 
 import logging
@@ -8,6 +8,7 @@ from pathlib import Path
 
 logger = logging.getLogger("wechat_native.webctx")
 _WEB_PAYLOAD_FIELDS = {"text", "attachments_v1", "surface_v1", "display_v1", "finite", "cli_turn_v1"}
+_GUI_CLIENTS = (("hermes-webapp", "webapp"), ("hermes-desktop", "desktop"))
 
 
 def _submitted_text(row, session_id, admission_id, submission_id, generation, owner, same_owner):
@@ -22,7 +23,7 @@ def _submitted_text(row, session_id, admission_id, submission_id, generation, ow
             or payload.get("finite", False) is not False or submission_id.startswith("hosted:")
             or (payload.get("display_v1") or {}).get("kind")):
         return None
-    # The WebUI declares support for batched clarify questions on every turn.
+    # Both GUI clients can declare support for batched clarify questions.
     # Reject all other cli flags, including authors, automation and tool overrides.
     if "cli_turn_v1" in payload:
         flags = payload["cli_turn_v1"]
@@ -30,10 +31,11 @@ def _submitted_text(row, session_id, admission_id, submission_id, generation, ow
             return None
     # The gateway stamps the connection's announced client on the admission. It narrows the
     # surface after owner verification and is never used as an authentication credential.
-    surface = payload.get("surface_v1") or {}
-    client = surface.get("client") or {}
-    if (set(surface) != {"client"} or client.get("name") != "hermes-webapp"
-            or client.get("kind") != "webapp"):
+    surface = payload.get("surface_v1")
+    if not isinstance(surface, dict) or set(surface) != {"client"}:
+        return None
+    client = surface["client"]
+    if not isinstance(client, dict) or (client.get("name"), client.get("kind")) not in _GUI_CLIENTS:
         return None
     value = payload.get("text")
     return value if isinstance(value, str) and value.strip() else None
@@ -115,7 +117,7 @@ def current() -> tuple[str, str, str] | None:
     try:
         return _current()
     except Exception as exc:
-        logger.debug("webui context unavailable (%s)", type(exc).__name__)
+        logger.debug("Hermes GUI context unavailable (%s)", type(exc).__name__)
         return None
 
 

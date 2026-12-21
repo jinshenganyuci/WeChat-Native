@@ -238,6 +238,47 @@ class PhoneTests(unittest.TestCase):
                          [("GET", "/v1/status"), ("GET", "/v1/capabilities")] * 2)
         self.assertTrue(all(call.kwargs["timeout"] == 2 for call in self.client.call_args_list))
 
+    def test_room_mention_capability_is_directional(self):
+        ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
+        active = {"name": "room_mention", "direction": "send", "enabled": True}
+        self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [active]}),
+                                            Reply(ready), Reply({"binding": BINDING, "items": []})]
+        with self.assertRaises(PhoneError):
+            self.phone.require_capability("room_mention", "receive")
+        self.conn.request.assert_not_called()
+        self.assertEqual(self.phone.require_capability("room_mention", "send"), active)
+        with self.assertRaises(PhoneError) as err:
+            self.phone.require_capability("room_mention", "send")
+        self.assertEqual(err.exception.code, "unsupported_capability")
+        self.assertEqual([call.args for call in self.conn.request.call_args_list],
+                         [("GET", "/v1/status"), ("GET", "/v1/capabilities")] * 2)
+
+    def test_mention_post_requires_a_proof_and_a_single_room(self):
+        request = {"action": "send", "binding": BINDING, "target": {"type": "room", "id": "123@chatroom"},
+                   "content": {"type": "mention", "member_id": "wxid_member", "text": "@演示\u2005测试"},
+                   "offline_policy": "reject", "deadline": "2027-01-15T08:00:00+00:00"}
+        proof = dict(channel="webui", owner_id="wxid_owner", confirmation="b" * 64,
+                     origin_event_id="", secret=bytes([161]) * 32)
+        with self.assertRaises(PhoneError):
+            self.phone.submit("key", request)
+        for attempt in ({"channel": "cron"}, {"confirmation": ""}):
+            with self.assertRaises(PhoneError):
+                self.phone.submit_delivery("key", request, **{**proof, **attempt})
+        for update in ({"target": {"type": "contact", "id": "wxid_member"}},
+                       {"offline_policy": "queue_until_deadline"}, {"depends_on_action_id": "other"},
+                       {"content": {**request["content"], "type": "text"}},
+                       {"content": {**request["content"], "member_id": "all"}}):
+            with self.assertRaises(PhoneError):
+                self.phone.submit_delivery("key", {**request, **update}, **proof)
+        self.conn.request.assert_not_called()
+        self.reply(ACTION, status=202)
+        self.assertEqual(self.phone.submit_delivery("key", request, **proof), ACTION)
+        _, body = self.request("POST", "actions", bound=False)
+        sent = json.loads(body)
+        self.assertEqual(sent["content"], request["content"])
+        self.assertRegex(sent["delivery"]["signature"], "^[a-f0-9]{64}$")
+        self.conn.request.assert_called_once()
+
     def typing_event(self):
         return {**EVENT, "data": {"direction": "incoming", "sender_id": "friend",
                                   "conversation": {"type": "contact", "id": "friend"}}}

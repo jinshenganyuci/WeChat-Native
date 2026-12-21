@@ -80,7 +80,7 @@ def bind(job, *, dashboard=False):
         actual = owner if candidate == "owner" else candidate
         if confirmed is not None and confirmed[1:] != (owner, actual):
             raise ValueError(_DENIED)
-        if not dispatch.sandbox_allows(owner, actual):
+        if not dispatch.sandbox_allows(owner, actual, service=service):
             raise ValueError(_SCOPE)
         if actual not in (owner, "filehelper"):
             if not (confirmed is not None or dashboard) or not _address_is_current(service, actual, owner):
@@ -92,12 +92,12 @@ def bind(job, *, dashboard=False):
                 raise ValueError(_DENIED)
             if actor.source == "webui" and ("微信" not in actor.words and
                                              "wechat" not in actor.words.casefold()):
-                raise ValueError("请在当前 WebUI 消息明确要求通过微信接收例行任务结果。")
+                raise ValueError("请在当前 Hermes 消息中明确要求通过微信接收例行任务结果。")
             actor.guard(service)
         # A slow phone lookup must not leave a stale owner or destination
         # policy attached to an otherwise valid definition.
         if (dispatch.owner_id(service) != owner or not _store_is_primary(service)
-                or not dispatch.sandbox_allows(owner, actual)):
+                or not dispatch.sandbox_allows(owner, actual, service=service)):
             raise ValueError(_DENIED)
         from ..compat.native import _normalize_deliver_value
         other = _normalize_deliver_value(job.get("failure_deliver")) if job.get("failure_deliver") else ""
@@ -120,7 +120,7 @@ def create_confirmed(service, owner, target, spec, origin_event_id, confirm_even
 
     try:
         if (owner != dispatch.owner_id(service) or not _store_is_primary(service) or not valid_target(target)
-                or target == "owner" or not dispatch.sandbox_allows(owner, target)
+                or target == "owner" or not dispatch.sandbox_allows(owner, target, service=service)
                 or not isinstance(request_id, str) or not request_id or len(request_id) > 256
                 or not isinstance(spec, dict) or not {"prompt", "schedule"} <= spec.keys()
                 or set(spec) - {"prompt", "schedule", "name"}
@@ -189,7 +189,7 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
                 or not isinstance(lock, str) or not _TAG.fullmatch(lock)
                 or target.get("platform") != "wechat_native" or target.get("chat_id") != candidate
                 or target.get("thread_id") is not None
-                or not dispatch.sandbox_allows(owner, actual) or (for_failure and actual != owner)
+                or not dispatch.sandbox_allows(owner, actual, service=service) or (for_failure and actual != owner)
                 or not hmac.compare_digest(lock, _tag(service, owner, actual, job))):
             return "denied"
         try:

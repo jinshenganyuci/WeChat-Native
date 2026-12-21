@@ -545,10 +545,118 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
       {showManager && (
         <>
           <Manager key={status?.account_id || 'legacy'} />
+          {!loading && <DeliveryPanel key={JSON.stringify([status?.endpoint, status?.account_id])}
+            route={route} stillTargeted={stillTargeted} />}
           <ProgressPanel key={'progress:' + (status?.account_id || 'legacy')} route={route} stillTargeted={stillTargeted} />
         </>
       )}
     </>
+  )
+}
+
+const deliveryPolicyPath = '/api/plugins/wechat_native/delivery/policy?profile=default'
+type DeliveryPolicy = { enabled: boolean; editable: boolean; binding_token: string }
+
+function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTargeted: () => boolean }) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const [snapshot, setSnapshot] = useState<DeliveryPolicy>()
+  const [refresh, setRefresh] = useState(0)
+  const [confirm, setConfirm] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const generation = useRef(0)
+  const writing = useRef(false)
+
+  const request = useCallback(async (body?: { binding_token: string; enabled: boolean }) => {
+    if (!stillTargeted()) throw new Error()
+    const next = await hermesApiAs<DeliveryPolicy>({ connectionId: route, profile: 'default' }, {
+      path: deliveryPolicyPath, method: body ? 'POST' : 'GET', body, timeoutMs: 6000
+    })
+    if (!next || typeof next.enabled !== 'boolean' || typeof next.editable !== 'boolean' ||
+        typeof next.binding_token !== 'string' || (next.editable ? !/^[a-f0-9]{64}$/.test(next.binding_token) : next.binding_token !== '')) {
+      throw new Error()
+    }
+    return next
+  }, [route, stillTargeted])
+
+  useEffect(() => {
+    if (!open) return
+    const current = ++generation.current
+    const accepts = () => generation.current === current && stillTargeted()
+    void request().then(next => {
+      if (accepts()) { setSnapshot(next); setError('') }
+    }).catch(() => {
+      if (accepts()) setError('无法读取投递设置。请确认微信已配对并已选择管理员。')
+    })
+    return () => { generation.current++ }
+  }, [open, refresh, request, stillTargeted])
+
+  async function save(enabled: boolean) {
+    if (!snapshot?.editable || writing.current || !stillTargeted()) return
+    const current = generation.current
+    const accepts = () => generation.current === current && stillTargeted()
+    writing.current = true
+    setSaving(true)
+    setConfirm(false)
+    setError('')
+    try {
+      const next = await request({ binding_token: snapshot.binding_token, enabled })
+      if (accepts()) setSnapshot(next)
+    } catch {
+      if (accepts()) {
+        setSnapshot(undefined)
+        setError('未能确认设置已保存。请刷新并核对当前绑定和设置。')
+      }
+    } finally {
+      writing.current = false
+      if (accepts()) setSaving(false)
+    }
+  }
+
+  return (
+    <details className="mt-5 min-w-0 rounded-xl border border-border bg-background text-sm text-foreground"
+      onToggle={event => {
+        const next = event.currentTarget.open
+        if (!next) {
+          generation.current++
+          setSnapshot(undefined); setError(''); setConfirm(false); setSaving(false)
+        }
+        setOpen(next)
+      }}>
+      <summary className="cursor-pointer rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:outline-primary">
+        <span className="ml-1 font-semibold">微信主动投递</span>
+      </summary>
+      {open && (
+        <div className="grid min-w-0 gap-3 border-t border-border p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <label className="text-xs font-medium" htmlFor={id}>确认后投递到好友和群</label>
+              <p className={caption}>在 Hermes 确认收件人和内容后，主智能体可代你发消息或文件。</p>
+            </div>
+            <Switch checked={snapshot?.enabled === true} disabled={!snapshot?.editable || saving} id={id}
+              onCheckedChange={enabled => enabled ? setConfirm(true) : void save(false)} size="xs" />
+          </div>
+          <p className={caption}>还需在手机 App 的「Hermes 配对」中为当前连接授权向其他好友和群发送。</p>
+          {snapshot?.editable === false && <p className={caption}>此设置由服务环境固定。</p>}
+          {!snapshot && !error && <p className={caption} role="status">正在读取…</p>}
+          {confirm && (
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button onClick={() => setConfirm(false)} size="sm" type="button" variant="ghost">取消</Button>
+              <Button onClick={() => void save(true)} size="sm" type="button">确认开启好友和群投递</Button>
+            </div>
+          )}
+          {error && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs text-destructive" role="alert">{error}</p>
+              <Button onClick={() => { setError(''); setRefresh(value => value + 1) }} size="sm" type="button" variant="outline">
+                刷新投递设置
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </details>
   )
 }
 

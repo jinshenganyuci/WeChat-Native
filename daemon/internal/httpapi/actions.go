@@ -14,10 +14,11 @@ type actionBody struct {
 	Target  model.Target  `json:"target"`
 	Action  string        `json:"action"`
 	Content struct {
-		Type    string  `json:"type"`
-		Text    *string `json:"text"`
-		MediaID *string `json:"media_id"`
-		SHA256  *string `json:"sha256"`
+		Type     string  `json:"type"`
+		Text     *string `json:"text"`
+		MediaID  *string `json:"media_id"`
+		SHA256   *string `json:"sha256"`
+		MemberID *string `json:"member_id"`
 	} `json:"content"`
 	Deadline          time.Time       `json:"deadline"`
 	OfflinePolicy     *string         `json:"offline_policy"`
@@ -65,6 +66,10 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, client Client, 
 	default:
 		allowed = helper && body.ReplyToEventID == nil && body.Content.Type != "quote"
 	}
+	if body.Content.Type == "mention" {
+		allowed = allowed && body.Delivery != nil && body.Target.Type == "room" &&
+			(body.Delivery.Channel == "webui" || body.Delivery.Channel == "owner_dm")
+	}
 	if !allowed {
 		fail(w, 403, "target_denied")
 		return
@@ -106,14 +111,24 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, client Client, 
 	request.Content.Type = c.Type
 	switch c.Type {
 	case "text", "quote":
-		if c.Text == nil || *c.Text == "" || c.MediaID != nil || c.SHA256 != nil ||
+		if c.Text == nil || *c.Text == "" || c.MediaID != nil || c.SHA256 != nil || c.MemberID != nil ||
 			(c.Type == "quote" && body.ReplyToEventID == nil) {
 			fail(w, 422, "invalid_content")
 			return
 		}
 		request.Content.Text = *c.Text
+	case "mention":
+		if c.Text == nil || c.MemberID == nil || c.MediaID != nil || c.SHA256 != nil || request.OfflinePolicy != "reject" {
+			fail(w, 422, "invalid_content")
+			return
+		}
+		request.Content.Text, request.Content.MemberID = *c.Text, *c.MemberID
+		if !model.ValidRoomMention(request.Target, request.Content) {
+			fail(w, 422, "invalid_content")
+			return
+		}
 	case "image", "native_gif", "file", "video":
-		if c.Text != nil || c.MediaID == nil || !resourceID.MatchString(*c.MediaID) ||
+		if c.Text != nil || c.MemberID != nil || c.MediaID == nil || !resourceID.MatchString(*c.MediaID) ||
 			c.SHA256 == nil || !hashPattern.MatchString(*c.SHA256) {
 			fail(w, 422, "invalid_content")
 			return

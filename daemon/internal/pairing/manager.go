@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -77,6 +78,7 @@ type diskState struct {
 // current, latest and acked must use the same ledger and cannot call the Manager.
 type Manager struct {
 	mu                            sync.Mutex
+	localLease                    atomic.Pointer[lease]
 	dir, host                     string
 	port                          int
 	current                       func() (model.Binding, error)
@@ -127,6 +129,7 @@ func New(dir, host string, port int, current func() (model.Binding, error), deli
 		}
 	}
 	m.state = s
+	m.localLease.Store(s.Pair)
 	m.newContextLocked()
 	if s.Host == m.host {
 		m.server, err = loadServer(s.ServerPEM, s.ServerKey, m.issuer.cert, m.host)
@@ -243,6 +246,9 @@ func (m *Manager) persistLocked(next diskState) (bool, error) {
 		return false, err
 	}
 	old := m.state.Pair
+	// Published leases are immutable. Keep readers outside the enrollment
+	// mutex even when refreshing certificates or changing the active client.
+	m.localLease.Store(next.Pair)
 	m.state = next
 	if old != next.Pair {
 		m.newContextLocked()
@@ -381,17 +387,25 @@ func (m *Manager) Superseded() bool {
 }
 
 func (m *Manager) Snapshot() (paired, connected bool, label string) {
+	paired, connected, label, _ = m.LocalSnapshot()
+	return
+}
+
+// LocalSnapshot includes the lease shown to the user so that a separate
+// consent query cannot silently target a pairing with a different label.
+// The opaque lease ID stays inside the daemon.
+func (m *Manager) LocalSnapshot() (paired, connected bool, label, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, paused := m.state.Pair, m.state.Paused
 	if p == nil {
 		switch len(paused) {
 		case 0:
-			return false, false, ""
+			return false, false, "", ""
 		case 1:
-			return true, false, "已暂停 " + wireLabel(paused[0].Label, 28)
+			return true, false, "已暂停 " + wireLabel(paused[0].Label, 28), ""
 		default:
-			return true, false, "已暂停 " + wireLabel(paused[0].Label, 12) + " 和 " + wireLabel(paused[1].Label, 12)
+			return true, false, "已暂停 " + wireLabel(paused[0].Label, 12) + " 和 " + wireLabel(paused[1].Label, 12), ""
 		}
 	}
 	b, err := m.current()
@@ -400,7 +414,41 @@ func (m *Manager) Snapshot() (paired, connected bool, label string) {
 	if len(paused) > 0 {
 		label = wireLabel(p.Label, 15) + " 已暂停 " + wireLabel(paused[0].Label, 12)
 	}
-	return true, err == nil && p.Binding == b && (m.active > 0 || recent), label
+	return true, err == nil && p.Binding == b && (m.active > 0 || recent), label, p.ID
+}
+
+// ActiveLocalLease is safe inside a bridge operation. Never take m.mu here:
+// enrollment holds it while consulting the bridge for stream boundaries.
+func (m *Manager) ActiveLocalLease() string {
+	if m == nil {
+		return ""
+	}
+	p := m.localLease.Load()
+	if p == nil {
+		return ""
+	}
+	current, err := m.current()
+	if err != nil || current != p.Binding || p != m.localLease.Load() {
+		return ""
+	}
+	return p.ID
+}
+
+// WithActiveLocalBinding identifies the current active lease without depending
+// on network presence. The callback must not call Manager methods. Holding the
+// mutex through the callback fences a local consent change against re-pairing.
+func (m *Manager) WithActiveLocalBinding(apply func(model.Binding, string) error) error {
+	if m == nil {
+		return errUnavailable
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	binding, err := m.current()
+	p := m.state.Pair
+	if err != nil || p == nil || p.Binding != binding {
+		return errUnavailable
+	}
+	return apply(binding, p.ID)
 }
 
 // Keep the local Android wire contract's 32 UTF-16 units and allowed alphabet.

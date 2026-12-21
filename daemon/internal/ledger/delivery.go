@@ -14,12 +14,13 @@ import (
 )
 
 // DeliveryPolicy is a snapshot of the phone's private deployment policy.
-// The owner and both opt-ins are set locally, never over HTTP.
+// Only the local phone can opt into external delivery.
 type DeliveryPolicy struct {
-	OwnerPin              string
-	KeyHex                string
-	AllowExternal         bool
-	AllowOwnerRoomReplies bool
+	OwnerPin               string
+	KeyHex                 string
+	AllowExternal          bool
+	AllowOwnerRoomReplies  bool
+	AllowProactiveExternal bool
 }
 
 // ConfigureDelivery is installed once before the daemon starts serving.
@@ -58,13 +59,18 @@ var (
 func deliveryMAC(secret []byte, key string, r model.ActionRequest) string {
 	d, b, c := r.Delivery, r.Binding, r.Content
 	text := sha256.Sum256([]byte(c.Text))
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(strings.Join([]string{
+	fields := []string{
 		"wn-delivery-v1", b.LedgerID, b.InstallationID, b.AccountID, strconv.FormatInt(b.Epoch, 10),
 		key, d.Channel, d.OwnerID, d.OriginEventID, d.Confirmation, r.Target.Type, r.Target.ID,
 		c.Type, hex.EncodeToString(text[:]), c.MediaID, c.SHA256,
 		strconv.FormatInt(r.Deadline.Unix(), 10), r.OfflinePolicy, r.DependsOnActionID,
-	}, "\n")))
+	}
+	if c.Type == "mention" {
+		fields[0] = "wn-delivery-mention-v1"
+		fields = append(fields, c.MemberID)
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(strings.Join(fields, "\n")))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -75,11 +81,14 @@ func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, ke
 	if client != model.NativeClient || r.Action != "send" || r.ReplyToEventID != "" ||
 		r.Content.Type == "quote" || r.Deadline.Nanosecond() != 0 || !keyPattern.MatchString(key) ||
 		!model.ValidPerson(d.OwnerID) || !digestPattern.MatchString(p.KeyHex) || !digestPattern.MatchString(d.Signature) ||
-		!p.isOwner(r.Binding, d.OwnerID) || !p.permitsTarget(r) {
+		!p.isOwner(r.Binding, d.OwnerID) || (!p.AllowProactiveExternal && !p.permitsTarget(r)) {
 		return model.ErrForbidden
 	}
 	self := target.Type == "contact" && (target.ID == d.OwnerID || target.ID == "filehelper")
 	if !self && !(target.Type == "contact" && model.ValidPerson(target.ID) || target.Type == "room" && model.ValidRoom(target.ID)) {
+		return model.ErrForbidden
+	}
+	if r.Content.Type == "mention" && (target.Type != "room" || (d.Channel != "webui" && d.Channel != "owner_dm")) {
 		return model.ErrForbidden
 	}
 	secret, err := hex.DecodeString(p.KeyHex)

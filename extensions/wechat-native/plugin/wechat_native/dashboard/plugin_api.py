@@ -2,7 +2,6 @@
 import importlib.util
 import json
 from starlette.concurrency import run_in_threadpool
-import os
 from pathlib import Path
 import re
 import sys
@@ -23,7 +22,7 @@ from _wn_dashboard.core.access import _person, _label
 from _wn_dashboard.hermes.activation import enabled, configured, pairing
 from _wn_dashboard.hermes.progress_store import ProgressStore, validate_settings
 from _wn_dashboard.hermes.dispatch import owner_id
-from _wn_dashboard.hermes import pairing_manager as manager
+from _wn_dashboard.hermes import delivery_policy, pairing_manager as manager
 
 
 def scope(request: Request, response: Response):
@@ -130,7 +129,7 @@ def delivery_targets(change: Lookup):
                           "nickname": _label(row.get("nickname")), "remark": _label(row.get("remark"))})
     if not admin or owner_id(service) != admin:
         raise HTTPException(403, "管理员已变更")
-    result = {"items": items, "restricted": os.environ.get("WN_DELIVERY_SCOPE") != "confirmed"}
+    result = {"items": items, "restricted": not delivery_policy.external_allowed(service, admin)}
     if page.get("next_cursor"):
         result["next_cursor"] = page["next_cursor"]
     return result
@@ -226,6 +225,25 @@ def _progress_owner(request: Request):
             or sites not in ([], ['none'], ['same-origin']) or len(origins) > 1
             or (origins and sites != ['same-origin'] and origins != [f'{base.scheme}://{base.netloc}'])):
         raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+
+
+def _delivery_snapshot(**change):
+    try:
+        return delivery_policy.snapshot(Service(), **change)
+    except delivery_policy.PolicyError as exc:
+        detail = str(exc)
+        raise HTTPException(503 if detail == 'delivery_policy_unavailable' else 409, detail, headers=_PRIVATE) from None
+
+
+@business.get('/delivery/policy', dependencies=[Depends(_progress_owner)])
+def get_delivery_policy():
+    return _delivery_snapshot()
+
+
+@business.post('/delivery/policy', dependencies=[Depends(_progress_owner)])
+async def save_delivery_policy(request: Request):
+    fields = await _fields(request, binding_token=str, enabled=bool)
+    return await run_in_threadpool(_delivery_snapshot, **fields)
 
 
 def _progress_snapshot(settings=None):

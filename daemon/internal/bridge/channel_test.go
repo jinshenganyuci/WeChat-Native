@@ -159,6 +159,8 @@ type hookResponse struct {
 	QuoteMessageID                        string                `json:"quote_message_id"`
 	Favorites                             bool                  `json:"favorites"`
 	Typing                                bool                  `json:"typing"`
+	RoomMention                           bool                  `json:"room_mention"`
+	MemberID                              string                `json:"member_id"`
 	Active                                *bool                 `json:"active"`
 	Expires                               int64                 `json:"expires"`
 	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`

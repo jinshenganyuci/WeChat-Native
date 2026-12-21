@@ -34,7 +34,7 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, voiceText, favorites, preSubmitFailure, typing;
+    private boolean phase2, voiceText, favorites, preSubmitFailure, typing, roomMention;
     private final NativeTyping typingState = new NativeTyping();
     private HookChannel link;
 
@@ -61,9 +61,10 @@ final class CloneWorker {
                     try(HookChannel c=new HookChannel(pin,secret)) {
                         link=c;
                         boolean typingAvailable=NativeTyping.available(ctx.getClassLoader());
+                        boolean roomMentionAvailable=NativeJob.roomMentionAvailable(ctx.getClassLoader());
                         JSONObject result=c.call(new JSONObject().put("op","hello").put("uid",Process.myUid())
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
-                                .put("favorites",true).put("typing",typingAvailable)
+                                .put("favorites",true).put("typing",typingAvailable).put("room_mention",roomMentionAvailable)
                                 .put("build",3240).put("account",account));
                         require("bound".equals(result.getString("op")));
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
@@ -71,6 +72,7 @@ final class CloneWorker {
                         favorites=Boolean.TRUE.equals(result.opt("favorites"));
                         preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
                         typing=typingAvailable && Boolean.TRUE.equals(result.opt("typing"));
+                        roomMention=phase2 && roomMentionAvailable && Boolean.TRUE.equals(result.opt("room_mention"));
                         binding=result.getJSONObject("binding");
                         require(account.equals(binding.getString("account_id")) && binding.getLong("binding_epoch")>0);
                         PowerLease.update(ctx,true);
@@ -294,15 +296,18 @@ final class CloneWorker {
         checkBinding(task);
         JSONObject content=task.getJSONObject("content");
         String kind=content.getString("type");
-        require(NativeJob.supported(kind,phase2));
+        require(NativeJob.supported(kind,phase2,roomMention));
         long quoted=NativeJob.quoteId(kind,target,task.opt("quote_message_id"));
         String sha=content.optString("sha256","");
         long limit=NativeJob.mediaLimit(kind);
         if(limit==0) {
             require(content.opt("text") instanceof String && sha.isEmpty() && !content.has("media_id"));
+            if("mention".equals(kind)) require(content.length()==3 && !content.has("sha256"));
         } else {
             require(!content.has("text") && content.opt("sha256") instanceof String && sha.matches("[a-f0-9]{64}"));
         }
+        String text=content.optString("text","");
+        String member=NativeJob.mentionMemberId(kind,target,user,text,content.opt("member_id"));
         File source=NativeJob.needsFile(kind,query)?download(task,id,sha,limit):null;
         identity();
         final String permit;
@@ -311,11 +316,16 @@ final class CloneWorker {
             // A short-lived progress notice may expire in transit. Poll again
             // so the daemon can expire it without disconnecting the worker.
             if(System.currentTimeMillis()>=until)return;
-            if(controlled && !NativeTarget.room(target)) {
-                boolean friend=false;
-                try { friend=NativeDirectory.friend(ctx.getClassLoader(),user,target); }
-                catch (Exception|LinkageError unavailable) { Log.w(TAG,"friend check unavailable"); }
-                if(!friend) {
+            boolean mention=!member.isEmpty();
+            if(mention || controlled && !NativeTarget.room(target)) {
+                boolean current=false;
+                try {
+                    current=mention?NativeJob.currentMentionMember(ctx.getClassLoader(),user,target,member,text)
+                            :NativeDirectory.friend(ctx.getClassLoader(),user,target);
+                } catch (Exception|LinkageError unavailable) {
+                    Log.w(TAG,mention?"member check unavailable":"friend check unavailable");
+                }
+                if(!current) {
                     identity();
                     require("recorded".equals(link.call(message("decline").put("id",id)).getString("op")));
                     return;
@@ -326,14 +336,15 @@ final class CloneWorker {
             require("permit".equals(res.getString("op"))&&id.equals(res.getString("id")));
             require(target.equals(res.getString("target")) && controlled==res.getBoolean("controlled"));
             require(quoted==NativeJob.quoteId(kind,target,res.opt("quote_message_id")));
+            require(member.equals(NativeJob.mentionMemberId(kind,target,user,text,res.opt("member_id"))));
             permit=res.getString("permit");
         } else permit=task.getString("permit");
         require(permit.matches("[a-f0-9]{48}"));
         long existing=query?Long.parseLong(task.getString("native")):0;
         if(query)require(existing>0);
-        NativeJob job=new NativeJob(ctx,user,id,kind,content.optString("text",""),source,sha,
+        NativeJob job=new NativeJob(ctx,user,id,kind,text,source,sha,
                 query?System.currentTimeMillis()+20000:until,existing,
-                query?null:local -> report(id,permit,local,"submitting",""),target,quoted);
+                query?null:local -> report(id,permit,local,"submitting",""),target,quoted,member);
         String result="unknown";
         stage=query?"receipt":"submit";
         try {

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from wechat_native import proactive as p, dispatch
+from wechat_native.core import addressing
 from wechat_native.outbound import Spool
 
 OWNER = "wxid_owner"
@@ -106,6 +107,18 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(result["state"], "denied")
         self.assertEqual(self.send.call_count, 2)
 
+    def test_explicit_personal_wechat_addressee_in_hermes(self):
+        for turn, words in enumerate(("发条微信给我：你好", "把查询结果发到我微信", "把查询结果发到我的微信里",
+                                      "往我微信发消息：你好", "给我的微信发一条消息：你好")):
+            with self.subTest(words=words):
+                self.send.reset_mock()
+                out = self.request(words, str(turn), source="webui",
+                                   args={"action": "send", "target": "我", "text": "你好"})
+                self.assertEqual(out["state"], "sent", out)
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.kwargs["target"], OWNER)
+                self.assertEqual(self.send.call_args.kwargs["confirmation"], "")
+
     def test_context_or_body_cannot_select_an_exempt_recipient(self):
         for words, target in [
             ("给他发个消息", "我"),
@@ -116,6 +129,14 @@ class ProactiveTests(unittest.TestCase):
             ("给他发个消息：文件助手", "filehelper"),
             ("发个消息给他，内容是给我发张图", "我"),
             ("从文件助手里取内容，再给他发个消息", "filehelper"),
+            ("发条消息给我：你好", "我"),
+            ("给我微信好友发条消息", "我"),
+            ("把查询结果发到我的微信群里", "我"),
+            ("发条微信给我同事", "我"),
+            ("给小李发条消息，内容是把结果发到我微信里", "我"),
+            ("别发条微信给我", "我"),
+            ("不要往我微信发消息", "我"),
+            ("不要把查询结果发到我的微信里", "我"),
         ]:
             with self.subTest(words=words, target=target):
                 result = self.request(words, args=dict(action="send", target=target, text="午饭"))
@@ -151,6 +172,165 @@ class ProactiveTests(unittest.TestCase):
         with patch.dict("os.environ", {"WN_DELIVERY_SCOPE": "owner_only"}):
             decision = self.request("确认发送 " + code_from(out), "b")
             self.assertIn("当前设置", decision["message"])
+        self.send.assert_not_called()
+
+    def test_group_id_label_keeps_the_action_and_excludes_the_body(self):
+        words = "你现在向我的微信群 群 ID：555@chatroom 发送一条消息，内容是：明天不要发通知"
+        self.assertFalse(p.scheduled_intent(words))
+        out = self.request(words, source="webui", args={"action": "send", "target": "555@chatroom",
+                                                       "text": "明天不要发通知"})
+        self.assertEqual(out["state"], "pending")
+        self.assertIn("555@chatroom", out["message"])
+        self.assertIn("明天不要发通知", out["message"])
+        self.send.assert_not_called()
+
+    def test_hermes_can_forward_results_and_files_to_group_or_friend(self):
+        filename = self.home / "workspace" / "会议报告.txt"
+        filename.write_text("仿真报告", encoding="utf-8")
+        for turn, words, target, extra in [
+            ("a", "帮我在日报群发在", "日报群", {"text": "在"}),
+            ("b", "帮我给小李发文件", "小李", {"media": [str(filename)]}),
+            ("c", "帮我把 Alist 里的报告文件发给日报群", "日报群", {"media": [str(filename)]}),
+            ("d", "帮我查一下云店的昨日销售数据发给小李", "小李", {"text": "昨日销售数据"}),
+            ("e", "帮我把 UC 网盘的会议报告下载下来再发给日报群", "日报群", {"media": [str(filename)]}),
+        ]:
+            with self.subTest(words=words):
+                out = self.request(words, turn, source="webui", args={"action": "send", "target": target, **extra})
+                self.assertEqual(out["state"], "pending", out)
+                self.assertIn(target, out["message"])
+                self.assertIn(extra.get("text", filename.name), out["message"])
+        self.send.assert_not_called()
+
+    def test_group_mention_intent_is_not_a_plain_send_request(self):
+        for words in ("帮我让微信去日报群@小李", "帮我在日报群里艾特小李", "在微信群 群号:555@chatroom ＠小李",
+                      "给日报群@小王，正文是明天开会", "给微信群里 @ 小王 发送提醒", "在日报群中 @小王",
+                      "给日报群发一条消息并@小王", "在日报群内发送一条消息，同时艾特小王"):
+            with self.subTest(words=words):
+                self.assertTrue(addressing.mention_intent(words))
+                self.assertTrue(p.intent(words))
+                out = self.request(words, source="webui", args={"action": "send", "target": "日报群", "text": "@小李"})
+                self.assertEqual(out["state"], "denied")
+        for words in ("查询微信联系人：去日报群@小李", "不要在日报群@小李", "在 555@chatroom", "只查日报群@小李",
+                      "不要给日报群发一条消息并@小王", "别给日报群@小王", "给日报群发一条消息：并@小王",
+                      "给日报群发消息，内容是给日报群@小王", "给日报群发「在群中 @小王」", "给日报群发消息 @小王",
+                      '给日报群发消息 "在群中 @小王"', "给 555@chatroom 发消息，正文是 @小王"):
+            with self.subTest(words=words):
+                self.assertFalse(addressing.mention_intent(words))
+        self.send.assert_not_called()
+
+    def test_member_search_and_real_mention_lock_id_without_disclosing_notes(self):
+        phone = self.service.phone
+        phone.require_capability = Mock()
+        member = entry("wxid_member", "小王", "仅自己可见的备注", friend=False)
+        phone.members = Mock(return_value={"items": [member]})
+        args = {"action": "members", "target": "日报群", "member": "小王"}
+        search = self.request("查一下微信群日报群的群成员小王", "s", source="webui", args=args)
+        self.assertEqual(search["items"], [{"id": "wxid_member", "name": "小王"}])
+        args.update(action="send", text="请看日报")
+        card = self.request("给日报群发一条消息并@小王，内容是请看日报", source="webui", args=args)
+        self.assertEqual(card["state"], "pending", card)
+        self.assertNotIn("仅自己可见", card["message"])
+        self.assertIn("@小王\u2005请看日报", card["message"])
+        self.assertIn("wxid_member", card["message"])
+        self.send.assert_not_called()
+        confirmed = self.request("确认发送 " + code_from(card), "b", source="webui",
+                                 args={**args, "member": "wxid_other"})
+        self.assertEqual(confirmed["state"], "sent")
+        self.assertEqual(self.send.call_args.kwargs["member_id"], "wxid_member")
+        self.assertEqual(self.send.call_args.kwargs["text"], "@小王\u2005请看日报")
+        self.assertEqual(self.send.call_args.kwargs["target"], "555@chatroom")
+        phone.members.assert_called_with("555@chatroom", q="wxid_member", cursor="", limit=100)
+
+    def test_mention_requires_current_member_unambiguous_target_and_native_support(self):
+        phone = self.service.phone
+        member = entry("wxid_member", "小王")
+        phone.require_capability = Mock()
+        phone.members = Mock(return_value={"items": [member]})
+        words = "去日报群@小王，发一条通知"
+        args = {"action": "send", "target": "日报群", "member": "小王", "text": "请看日报"}
+        card = self.request(words, args=args)
+        phone.members.return_value = {"items": []}
+        self.assertEqual(self.request("确认发送 " + code_from(card), "b")["state"], "denied")
+        phone.members.return_value = {"items": [member, entry("wxid_other", "小王")]}
+        self.assertIn("重名", self.request(words, "c", args=args)["message"])
+        for change in ({"member": "所有人"}, {"target": "小李"}, {"media": ["not-a-file"]}, {"member": ""}):
+            self.assertEqual(self.request(words, "d", args={**args, **change})["state"], "denied")
+        self.assertEqual(self.request("给日报群发文字", "e", args=args)["state"], "denied")
+        phone.require_capability.side_effect = p.mentions.PhoneError(422, "unsupported_capability")
+        self.assertIn("不支持原生群 @", self.request(words, "f", args=args)["message"])
+        self.send.assert_not_called()
+
+    def test_mcp_draft_needs_real_gui_review_then_a_different_turn_and_preserves_bytes(self):
+        path = self.home / "workspace" / "报告.txt"
+        path.write_text("before")
+        args = {"action": "send", "target": "日报群", "media": [str(path)], "text": "请查收"}
+        with (patch.dict("os.environ", WN_MCP_ENABLED="1"),
+              patch("wechat_native.hermes.service.Service", return_value=self.service)):
+            draft = p.prepare_draft(args)
+        self.assertEqual(draft["state"], "draft", draft)
+        self.assertNotIn("555@chatroom", str(draft))
+        self.assertNotIn(path.name, str(draft))
+        path.write_text("after")
+        notice = "查看微信草稿 " + draft["draft_id"]
+        self.assertEqual(self.request(notice)["state"], "denied")
+        forged = self.request("好的", source="webui", args={"action": "review", "draft_id": draft["draft_id"]})
+        self.assertEqual(forged["state"], "denied")
+        card = self.request(notice, source="webui", args={"action": "review"})
+        self.assertIn("日报群", card["message"])
+        self.assertIn(path.name, card["message"])
+        self.assertEqual(self.request(notice, "b", source="webui")["state"], "denied")
+        approve = "确认发送 " + code_from(card)
+        self.assertEqual(self.request(approve, source="webui")["state"], "denied")
+        self.assertEqual(self.request(approve, "c", source="webui", session="other")["state"], "denied")
+        self.send.assert_not_called()
+
+        def check(_, **kw):
+            self.assertEqual(Path(kw["media"][0]["path"]).read_text(), "before")
+            self.assertEqual(kw["target"], "555@chatroom")
+            self.assertEqual(kw["text"], "请查收")
+            return {"state": "sent", "sent": 2}
+
+        self.send.side_effect = check
+        self.assertEqual(self.request(approve, "d", source="webui")["state"], "sent")
+        self.assertEqual(self.request(approve, "e", source="webui")["state"], "denied")
+        self.send.assert_called_once()
+        self.assertFalse(list(self.service.spool.root.iterdir()))
+
+    def test_mcp_requires_opt_in_owner_binding_and_fresh_review(self):
+        args = {"action": "send", "target": "文件传输助手", "text": "草稿"}
+        with patch("wechat_native.hermes.service.Service", return_value=self.service) as service:
+            with patch.dict("os.environ", WN_MCP_ENABLED="0"):
+                self.assertEqual(p.prepare_draft(args)["state"], "denied")
+                service.assert_not_called()
+            with patch.dict("os.environ", WN_MCP_ENABLED="1"):
+                self.assertEqual(p.prepare_draft({**args, "confirmed": True})["state"], "denied")
+                self.assertEqual(p.prepare_draft({**args, "media": ["https://example.invalid/secret"]})["state"], "denied")
+                draft = p.prepare_draft(args)
+        notice = "查看微信草稿 " + draft["draft_id"]
+        self.service.phone.binding["binding_epoch"] += 1
+        self.assertEqual(self.request(notice, source="webui")["state"], "denied")
+        self.service.phone.binding["binding_epoch"] -= 1
+        self.owner.return_value = "wxid_other"
+        self.assertEqual(self.request(notice, source="webui")["state"], "denied")
+        self.owner.return_value = OWNER
+        with patch.object(p.pending.time, "time", return_value=10_000_000_000):
+            self.assertEqual(self.request(notice, source="webui")["state"], "denied")
+        self.send.assert_not_called()
+
+    def test_mcp_schedule_requires_explicit_approval_of_saved_spec(self):
+        args = {"action": "schedule", "target": "日报群", "schedule": "0 9 * * *", "prompt": "整理昨天的更新日志"}
+        with (patch.dict("os.environ", WN_MCP_ENABLED="1"),
+              patch("wechat_native.hermes.service.Service", return_value=self.service),
+              patch("wechat_native.routines.create_confirmed", return_value={"id": "fixture"}) as create):
+            draft = p.prepare_draft(args)
+            card = self.request("查看微信草稿 " + draft["draft_id"], source="webui")
+            self.assertIn(args["prompt"], card["message"])
+            self.assertIn(args["schedule"], card["message"])
+            create.assert_not_called()
+            result = self.request("确认发送 " + code_from(card), "b", source="webui", args={"action": "cancel"})
+            self.assertEqual(result["state"], "scheduled")
+            self.assertEqual(create.call_args.args[2], "555@chatroom")
+            self.assertEqual(create.call_args.args[3]["prompt"], args["prompt"])
         self.send.assert_not_called()
 
     def test_natural_private_routine_intent_and_literal_immediate_body(self):
@@ -295,6 +475,11 @@ class ProactiveTests(unittest.TestCase):
     def test_no_schedule_bypass_or_send_from_lookup_only_turn(self):
         for text, dest in [("每天给他发：立即发送", "小李"), ("不要给他发消息", "小李"),
                            ("查一下微信好友小李", "小李"), ("查微信联系人：发送通知", "小李"),
+                           ("查微信联系人：向微信群 群 ID：555@chatroom 发送通知", "日报群"),
+                           ("只查微信群 群 ID：555@chatroom 发送通知", "日报群"),
+                           ("不要在日报群发在", "日报群"),
+                           ("不要把 UC 网盘的报告下载下来再发给小李", "小李"),
+                           ("向微信群 群 ID：555@chatroom-fake 发送通知", "日报群"),
                            ("好的", "小李")]:
             data = dict(action="send", target=dest, text="午饭")
             self.assertEqual(self.request(text, args=data)["state"], "denied")

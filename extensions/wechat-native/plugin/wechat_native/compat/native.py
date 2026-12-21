@@ -18,6 +18,7 @@ _MODULES = {
     'cron.scheduler': ('create_job_with_scheduler_registration',),
     'cron.scheduler_delivery': ('_normalize_deliver_value',),
     'gateway.config': ('Platform',),
+    'gateway.media_policy': ('apply_media_policy_env',),
     'gateway.owner_identity': ('host_owner_subject', 'same_owner'),
     'gateway.platforms.base': (
         'BasePlatformAdapter',

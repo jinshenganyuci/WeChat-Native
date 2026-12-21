@@ -36,6 +36,7 @@ type message struct {
 	NextCursor                                     string          `json:"next_cursor"`
 	Favorites                                      bool            `json:"favorites"`
 	Typing                                         bool            `json:"typing"`
+	RoomMention                                    bool            `json:"room_mention"`
 	Result                                         json.RawMessage `json:"result"`
 }
 type reply map[string]any
@@ -63,6 +64,8 @@ type peer struct {
 	nextScan  time.Time
 	typings   chan *typingCall
 	typing    *typingCall
+
+	roomMention bool
 }
 
 var accountPattern = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -204,6 +207,7 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 			p.fetches = make(chan *fetchCall, 4)
 			p.phase2 = m.Phase2
 			p.voiceText = p.phase2 && m.VoiceText
+			p.roomMention = p.phase2 && m.RoomMention
 			if m.Favorites {
 				p.favorites = make(chan *favoriteCall, 4)
 			}
@@ -212,7 +216,8 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	s.power = "unverified"
 	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
 	return reply{"op": "bound", "binding": b, "phase2": p.phase2, "voice_text": p.voiceText,
-		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil}, nil
+		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
+		"room_mention": p.roomMention}, nil
 }
 
 func (p *peer) handle(ctx context.Context, m message) (reply, error) {
@@ -328,13 +333,17 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !p.validWork(w) || w.Request.Target != p.task.Request.Target || w.Client != p.task.Client || w.QuoteMessageID != p.task.QuoteMessageID {
+		if !p.validWork(w) || w.Request.Target != p.task.Request.Target || w.Request.Content != p.task.Request.Content ||
+			w.Client != p.task.Client || w.QuoteMessageID != p.task.QuoteMessageID {
 			return nil, model.ErrBinding
 		}
 		p.task = w
 		resp := reply{"op": "permit", "id": m.ID, "permit": w.Permit, "target": w.Request.Target.ID, "controlled": !isHelper(w.Request.Target)}
 		if w.QuoteMessageID != "" {
 			resp["quote_message_id"] = w.QuoteMessageID
+		}
+		if w.Request.Content.Type == "mention" {
+			resp["member_id"] = w.Request.Content.MemberID
 		}
 		return resp, nil
 	}
@@ -378,7 +387,7 @@ func (p *peer) poll(ctx context.Context) (reply, error) {
 	p.lastRead = p.query
 	if !p.query {
 		var e error
-		w, e = s.PrepareCompatible(p.b, p.phase2)
+		w, e = s.PrepareCompatible(p.b, p.phase2, p.roomMention)
 		if errors.Is(e, model.ErrNotFound) {
 			return p.wait(ctx)
 		}
@@ -387,7 +396,7 @@ func (p *peer) poll(ctx context.Context) (reply, error) {
 		}
 	}
 	r := w.Request
-	if (!p.m3 && !isHelper(r.Target)) || (!p.phase2 && model.RequiresPhase2(r.Content.Type)) {
+	if (!p.m3 && !isHelper(r.Target)) || !p.supportsContent(r.Content.Type) {
 		// Do not expose any controlled work to a legacy peer.
 		return p.wait(ctx)
 	}

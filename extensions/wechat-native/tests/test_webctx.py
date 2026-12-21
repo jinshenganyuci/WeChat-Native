@@ -1,5 +1,8 @@
+import json
 import os
+import re
 import sys
+import tempfile
 import threading
 import unittest
 from contextvars import ContextVar
@@ -81,6 +84,49 @@ class WebTurnTests(unittest.TestCase):
         self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
         self.read.assert_called_once_with(admission_id="admission-test")
 
+    def test_desktop_proposes_and_owner_confirms_in_a_fresh_gui_turn(self):
+        from wechat_native import dispatch, proactive
+        from wechat_native.hermes import service
+
+        room = "555@chatroom"
+        self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop"}
+        self.row.payload["text"] = f"你现在向我的微信群 群 ID：{room} 发送一条消息 说 在"
+        delegate = module("agent.delegation_context", is_delegated_child_context=lambda: False)
+        self.enterContext(patch.dict(sys.modules, {delegate.__name__: delegate}))
+        self.enterContext(patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        phone = SimpleNamespace(binding={"account_id": "test"}, contacts=Mock(return_value={
+            "items": [{"target": {"type": "room", "id": room}, "nickname": "日报群"}]}))
+        self.enterContext(patch.object(service, "Service", return_value=SimpleNamespace(root=root, phone=phone)))
+        self.enterContext(patch.object(dispatch, "owner_id", return_value="wxid_owner"))
+        send = self.enterContext(patch.object(dispatch, "deliver", return_value={"state": "sent", "sent": 1}))
+        result = json.loads(proactive._tool({"action": "send", "target": room, "text": "在"}))
+        self.assertEqual(result.get("state"), "pending", result)
+        card = webctx._transform_llm_output()
+        self.assertIn(room, card)
+        code = re.search(r"确认发送 [a-f0-9]{8}", card)[0]
+        self.assertNotIn(code, result["message"])
+        send.assert_not_called()
+
+        self.event.message_id = self.row.admission_id = "admission-confirm"
+        self.live.event_stream.execution["admission_id"] = self.event.message_id
+        self.row.payload["text"] = code
+        approved = json.loads(proactive._tool({"action": "confirm", "target": "wxid_wrong"}))
+        self.assertEqual(approved.get("state"), "sent", approved)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["target"], room)
+        self.assertEqual(send.call_args.kwargs["text"], "在")
+
+    def test_native_desktop_requires_the_same_active_owner_admission(self):
+        self.row.payload["surface_v1"]["client"] = {"name": "hermes-desktop", "kind": "desktop", "version": "1.0.8"}
+        self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
+        self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
+        self.row.principal_id = "uid:3000"
+        self.assertIsNone(webctx.current())
+        self.row.principal_id = "uid:1000"
+        self.authority.pending_stops["local-test"] = 2
+        self.assertIsNone(webctx.current())
+
     def test_desktop_browser_batch_capability_is_not_cli_authority(self):
         self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
         self.assertEqual(webctx.current(), ("local-test", "admission-test", "确认发送 abcdef01"))
@@ -130,7 +176,10 @@ class WebTurnTests(unittest.TestCase):
         payload = self.row.payload
         for extra in ({"display_v1": {"kind": "hidden"}}, {"finite": True}, {"local_operator_v1": {}},
                       {"cli_turn_v1": {}}, {"kanban_card_v1": {}}, {"surface_v1": {}},
-                      {"surface_v1": {"client": {"name": "hermes-desktop", "kind": "desktop"}}}):
+                      {"surface_v1": {"client": {"name": "hermes-desktop", "kind": "webapp"}}},
+                      {"surface_v1": {"client": {"name": "hermes-webapp", "kind": "desktop"}}},
+                      {"surface_v1": {"client": {"name": "third-party", "kind": "desktop"}}},
+                      {"surface_v1": {"client": {"name": "hermes-desktop", "kind": "desktop"}, "author": {}}}):
             with self.subTest(extra=extra):
                 self.row.payload = {**payload, **extra}
                 self.assertIsNone(webctx.current())

@@ -160,6 +160,72 @@ func enroll(t *testing.T, c *http.Client, endpoint, token, csr string) enrollmen
 	return grant
 }
 
+func TestLocalLeaseReadDoesNotAcquireEnrollmentMutex(t *testing.T) {
+	binding := fakeBinding
+	dir := filepath.Join(t.TempDir(), "pairing")
+	m := newTestManager(t, dir, "127.0.0.1", func() (model.Binding, error) { return binding, nil })
+	_, csr := testCSR(t, elliptic.P256())
+	if _, err := m.enroll(map[string]string{"token": issue(t, m), "csr_pem": csr, "label": "Hermes"}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	got := make(chan string, 1)
+	go func() { got <- m.ActiveLocalLease() }()
+	select {
+	case id := <-got:
+		m.mu.Unlock()
+		if id == "" || id != m.state.Pair.ID {
+			t.Fatal("unexpected active lease")
+		}
+	case <-time.After(2 * time.Second):
+		m.mu.Unlock()
+		t.Fatal("delivery policy blocked behind enrollment")
+	}
+	binding.Epoch++
+	if m.ActiveLocalLease() != "" {
+		t.Fatal("accepted a stale ledger binding")
+	}
+	binding = fakeBinding
+	reopened := newTestManager(t, dir, "127.0.0.1", nil)
+	if reopened.ActiveLocalLease() != m.state.Pair.ID {
+		t.Fatal("persisted lease missing after restart")
+	}
+	if err := reopened.Revoke(); err != nil || reopened.ActiveLocalLease() != "" {
+		t.Fatal("published an already revoked lease", err)
+	}
+}
+
+func TestActiveLocalBindingRequiresCurrentUnpausedLease(t *testing.T) {
+	current := fakeBinding
+	m := newTestManager(t, filepath.Join(t.TempDir(), "pairing"), "127.0.0.1", func() (model.Binding, error) {
+		return current, nil
+	})
+	p := lease{ID: "test-lease", Binding: fakeBinding}
+	assertUnavailable := func() {
+		t.Helper()
+		if err := m.WithActiveLocalBinding(func(model.Binding, string) error {
+			t.Fatal("exposed an unavailable lease")
+			return nil
+		}); !errors.Is(err, errUnavailable) {
+			t.Fatal("wrong missing lease error", err)
+		}
+	}
+	assertUnavailable()
+	m.state.Paused = []lease{p}
+	assertUnavailable()
+	m.state.Paused, m.state.Pair = nil, &p
+	if err := m.WithActiveLocalBinding(func(b model.Binding, id string) error {
+		if b != fakeBinding || id != p.ID {
+			t.Fatal("wrong active lease")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current.Epoch++
+	assertUnavailable()
+}
+
 func TestEnrollmentUsesPinnedTLSAndCredentialReplacement(t *testing.T) {
 	m := newTestManager(t, filepath.Join(t.TempDir(), "pairing"), "127.0.0.1", nil)
 	s := testServer(t, m, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))

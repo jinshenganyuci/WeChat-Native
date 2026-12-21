@@ -6,23 +6,27 @@ from collections import OrderedDict
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import threading
 import time
 
-from ..core import proactive_pending as pending
+from ..core import mentions, proactive_pending as pending
 from . import favorites
 from ..core.access import AccessError
 from ..core.addressing import (
     _FILE, _NEGATIVE, _SELF, _SEND, _addresses, _control, _display, _instructions,
-    _value, intent, is_command, lookup, scheduled_intent,
+    _value, intent, is_command, lookup, mention_intent, scheduled_intent,
 )
 from .outbound import Unsendable, attachment_hint
 from ..core.proactive_pending import Invalid, digest
 
 TOOL = "wechat_send"
-_DENIED = "只有管理员的微信私聊和 WebUI 主智能体可以使用主动发送。"
+_DENIED = "请使用管理员的微信私聊，或在本人登录的 Hermes 桌面端或网页版主智能体中调用微信。"
 _UNAVAILABLE = "无法核实本次请求的结果，请先检查微信或任务记录，避免重复发送。"
+_REVIEW = re.compile(r"/?查看微信草稿[ \t]+([a-fA-F0-9]{32})")
+_RESTRICTED = ("当前设置只允许管理员本人和文件传输助手。请在 Hermes 的 WeChat Native 设置和手机的 Hermes 配对面板"
+               "中分别授权主动投递到好友和群。没有发送或创建任务。")
 _CARDS = OrderedDict()
 _LOCK = threading.RLock()
 
@@ -112,6 +116,7 @@ def _context():
         raise Invalid(_DENIED)
     sid, turn_id, words = evidence
     service = Service()
+    # Both Hermes GUI clients use the existing signed webui delivery channel.
     return service, Actor("webui", dispatch.owner_id(service), sid, turn_id, words, service.phone.binding,
                           lambda: webctx.current() == evidence)
 
@@ -149,17 +154,19 @@ def _spec(args):
     return spec
 
 
-def _payload(service, actor, args, choices):
+def _payload(service, args, choices):
     if args["action"] == "schedule":
-        if not scheduled_intent(actor.words):
-            raise Invalid("请在本轮明确要求创建定时任务。")
         return dict(choices=choices, spec=_spec(args))
-    if set(args) - {"action", "target", "text", "media"}:
+    if args["action"] != "send" or set(args) - {"action", "target", "text", "media", "member"}:
         raise Invalid("发送参数不正确。")
     text = _value(args.get("text", ""), 32000, optional=True, multiline=True)
     files = args.get("media", [])
     if not isinstance(files, list) or len(files) > 10 or (not text.strip() and not files):
         raise Invalid("请提供要发送的文字或最多 10 个附件。")
+    if "member" in args:
+        if len(choices) != 1 or files:
+            raise Invalid("原生 @ 需要唯一的目标群和一条文字消息，请分开发送附件。")
+        return mentions.prepare(service, choices[0], args["member"], text)
     payload = dict(choices=choices, text=text, media=[])
     if not files:
         return payload
@@ -167,7 +174,9 @@ def _payload(service, actor, args, choices):
         # A tool argument hasn't passed through the Gateway's MEDIA extractor.
         from ..compat.native import validate_media_delivery_path
         for filename in files:
-            path = Path(_value(filename, 4096)).expanduser().absolute()
+            path = Path(_value(filename, 4096)).expanduser()
+            if not path.is_absolute():
+                raise Unsendable("请先用来源工具把文件下载到 Hermes 可读的目录，再提供本地绝对路径。")
             resolved = validate_media_delivery_path(str(path))
             if not resolved:
                 raise Unsendable("文件不存在，或 Hermes 的媒体策略不允许发送此文件。")
@@ -177,6 +186,45 @@ def _payload(service, actor, args, choices):
         pending.discard(service, payload)
         raise Invalid(attachment_hint(exc)) from None
     return payload
+
+
+def prepare_draft(args):
+    """MCP can stage bytes, never authorize delivery or mint a confirmation code."""
+    from . import dispatch
+    from .service import Service
+    denied = {"state": "denied", "message": "无法创建草稿。请检查主智能体、微信配对、目标和参数。"}
+    if os.environ.get("WN_MCP_ENABLED") != "1":
+        return {"state": "denied", "message": "尚未为主智能体启用微信 MCP 草稿服务。"}
+    body = None
+    try:
+        service = Service()
+        owner = dispatch.owner_id(service)
+        binding = service.phone.binding.copy()
+        query = _value(args.get("target"), 128)
+        if query in _SELF or query == owner:
+            choices = [{"id": owner, "type": "contact", "name": "管理员本人"}]
+        elif query.casefold() in _FILE:
+            choices = [{"id": "filehelper", "type": "contact", "name": "文件传输助手"}]
+        elif "member" in args:
+            choices = [mentions.room(service, query)]
+        else:
+            choices = lookup(service, query)
+        if not choices:
+            return denied
+        body = _payload(service, args, choices)
+        if dispatch.owner_id(service) != owner or service.phone.binding != binding:
+            return denied
+        handle = pending.draft(service, owner, binding, body)
+        body = None  # The ledger now owns the attachment snapshots.
+        return {"state": "draft", "draft_id": handle, "message": (
+            f"草稿已保存，尚未发送或创建任务。请在 10 分钟内向 Hermes 默认智能体发送“查看微信草稿 {handle}”，"
+            "核对后另行确认。")}
+    except Exception:
+        # Never pass directory matches, file details or exceptions to the MCP client.
+        return denied
+    finally:
+        if body is not None:
+            pending.discard(service, body)
 
 
 def _preview(body, code):
@@ -193,6 +241,9 @@ def _preview(body, code):
         lines += ["任务名称　" + spec.get("name", "未命名"), "执行时间　" + spec["schedule"],
                   "任务内容", spec["prompt"], "确认后将按上述目标定时投递，无需再次确认。"]
     else:
+        if "member" in body:
+            member = body["member"]
+            lines += [f"原生 @ 群成员　{member['name']}（{member['id']}）"]
         if body["text"]:
             lines += ["拟发送正文", body["text"]]
         for file in body["media"]:
@@ -217,8 +268,10 @@ def _deliver(service, actor, body, origin, code=""):
         current = [item for item in lookup(service, target) if item["id"] == target]
         if current != [row]:
             raise Invalid("联系人已变更或已不在通讯录中。没有发送，请重新核实。")
-    if not dispatch.sandbox_allows(actor.owner, target):
-        raise Invalid("当前设置只允许管理员本人和文件传输助手。本次未发送，也没有创建定时任务。")
+    if not dispatch.sandbox_allows(actor.owner, target, service=service):
+        raise Invalid(_RESTRICTED)
+    if "member" in body:
+        mentions.verify(service, target, body["member"])
     if code:
         # The approved bytes are bound to the immutable copy, never to the
         # original path. Detect corruption before dispatch starts any upload.
@@ -247,7 +300,8 @@ def _deliver(service, actor, body, origin, code=""):
     result = dispatch.deliver(service, source=actor.source, target=target,
                               operation=origin if private else digest([actor.scope, origin]),
                               text=body["text"], media=body["media"], event_id=origin if private else "",
-                              confirmation=confirmation, live=actor.live)
+                              confirmation=confirmation, live=actor.live,
+                              **({"member_id": body["member"]["id"]} if "member" in body else {}))
     state = result["state"]
     if state == "sent":
         reply = f"微信已确认发送给{_display(row)}，共 {result['sent']} 条。"
@@ -257,6 +311,8 @@ def _deliver(service, actor, body, origin, code=""):
         reply = "微信拒绝了这次发送，请检查权限和目标。"
     elif state == "conflict":
         reply = "本次请求已被使用，请先检查原发送结果。"
+    elif result.get("code") == "unsupported_capability":
+        reply = "手机未就绪或不支持原生群 @，没有改发普通文字。"
     else:
         reply = f"微信发送未全部完成，已确认 {result.get('sent', 0)} 条。请先检查微信。"
     return {"state": state, "message": reply}
@@ -281,26 +337,46 @@ def _request(service, actor, args):
     if control:
         # Neither code nor selection nor the confirm/cancel decision comes from the model.
         return _control_request(service, actor, control)
-    if not isinstance(args, dict) or args.get("action") not in ("send", "search", "schedule"):
+    review = _REVIEW.fullmatch(actor.words.strip())
+    if review:
+        # Only a committed GUI message can claim a draft. Tool parameters are ignored.
+        body, code = pending.adopt(service, actor, review[1].lower())
+        return {"state": "choose" if len(body["choices"]) > 1 else "pending", "message": _preview(body, code)}
+    if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members", "schedule"):
         raise Invalid("请在原对话中单独回复确认单上的完整指令。")
     query = _value(args.get("target"), 128)
     if not intent(actor.words):
         raise Invalid("请先明确要求查找微信联系人或发送微信消息。")
+    if args["action"] == "members":
+        row = mentions.room(service, query)
+        rows = mentions.members(service, row["id"], args.get("member"))
+        actor.guard(service)
+        return {"state": "members", "items": rows, "message": _display(row) + "\n" +
+                ("\n".join(f"{m['name']}（{m['id']}）" for m in rows) or "没有找到匹配的群成员。")}
     if args["action"] == "search":
         rows = lookup(service, query)
         actor.guard(service)
         return {"state": "contacts", "items": rows, "message":
                 ("微信通讯录匹配项\n" + "\n".join(_display(row) for row in rows)) if rows else "没有找到匹配的好友或群。"}
     instruction = _instructions(actor.words)
-    if not _SEND.search(instruction) or _NEGATIVE.search(instruction):
+    mention = mention_intent(actor.words)
+    if _NEGATIVE.search(instruction) or not (_SEND.search(instruction) or mention):
         raise Invalid("本轮没有明确的微信发送请求。")
+    if mention != ("member" in args) or (mention and args["action"] != "send"):
+        raise Invalid("请在本轮明确指定微信群、被 @ 的一位成员和正文，使用 member 参数。不能改发普通文字。")
+    if args["action"] == "schedule" and not scheduled_intent(actor.words):
+        raise Invalid("请在本轮明确要求创建定时任务。")
     if scheduled_intent(actor.words) and args["action"] == "send" and not re.search(r"现在就发|立即发送", instruction):
         raise Invalid("检测到定时要求，不能立即发送。请改用定时任务。")
-    choices = _resolve(service, actor, query)
+    choices = [mentions.room(service, query)] if mention else _resolve(service, actor, query)
     if not choices:
         raise Invalid("没有找到符合条件的微信好友或群，没有发送。")
     actor.guard(service)
-    body = _payload(service, actor, args, choices)
+    from . import dispatch
+    if actor.source == "webui" and not any(
+            dispatch.sandbox_allows(actor.owner, row["id"], service=service) for row in choices):
+        raise Invalid(_RESTRICTED)
+    body = _payload(service, args, choices)
     saved = False
     try:
         actor.guard(service)
@@ -324,7 +400,7 @@ def _run(service, actor, args):
         result = {"state": "denied", "message": str(problem)}
         # Reject a model's unauthorized tool attempt without replacing an
         # otherwise ordinary reply. Explicit user decisions still get a receipt.
-        render = _control(actor.words) is not None
+        render = _control(actor.words) is not None or _REVIEW.fullmatch(actor.words.strip()) is not None
     except AccessError:
         return {"error": _DENIED}
     except Exception:
@@ -363,19 +439,25 @@ def _tool(args, **_):
 
 
 def register_tool(ctx):
-    description = ("仅供管理员主动发微信或搜索分身通讯录。本轮须明确要求发送或查找。target 可使用本轮或会话上文明确的"
+    description = ("管理员在 Hermes 桌面端、网页版默认智能体或本人微信私聊中主动发微信或搜索分身通讯录。"
+                   "本轮须明确要求发送或查找。target 可使用本轮或会话上文明确的"
                    "姓名、备注、微信 ID、群名或群 ID。重名时使用原始称呼，由用户选择。用户已明确选择候选时使用该候选的 ID。"
                    "只有本轮明确要求发给本人或文件传输助手，才使用这两个收件人。"
-                   "send 支持文字及附件，图片、GIF 和视频优先原生发送，不兼容时保留原文件。"
-                   "发给其他好友和群时，系统会显示确认单。选择、确认和取消由用户在原对话中另发一条消息完成。"
+                   "用 search 查好友和群，members 按 target 群、member 姓名或 ID 查群成员。"
+                   "send 支持文字及附件。转发 AList、UC 等网盘文件时先用来源工具下载到 Hermes，再传本地绝对路径。"
+                   "发送查询结果时先调用对应工具，将结果整理为正文或文件。图片、GIF 和视频优先原生发送，不兼容时保留原文件。"
+                   "原生群 @ 用 send，member 指定一名成员，text 仅填 @ 之后的正文，不混附件，不得改用普通文字冒充提醒。"
+                   "发给其他好友和群时，系统会显示确认单。收到用户单独发送的查看微信草稿、选择发送、确认发送或取消发送指令，"
+                   "分别调用 review、select、confirm 或 cancel，只传 action，由系统读取原消息。"
                    "指定好友或群定时投递用 schedule，指定本人用原生 cronjob。回执未知时先核实，避免重发或宣称成功。")
     ctx.register_tool(name=TOOL, toolset=TOOL, description=description, handler=_tool,
         default_platforms=("cli", "desktop", "wechat_native_owner_turn"),
         schema={"name": TOOL, "description": description, "parameters": {
             "type": "object", "required": ["action"], "additionalProperties": False,
             "properties": {
-                "action": {"type": "string", "enum": ["search", "send", "schedule", "select", "confirm", "cancel"]},
+                "action": {"type": "string", "enum": ["search", "members", "send", "schedule", "review", "select", "confirm", "cancel"]},
                 "target": {"type": "string", "maxLength": 128},
+                "member": {"type": "string", "maxLength": 128, "description": "群成员昵称或微信 ID。仅用于群内 @ 或查询成员。"},
                 "text": {"type": "string", "maxLength": 32000},
                 "media": {"type": "array", "maxItems": 10, "items": {"type": "string"},
                           "description": "要发送的普通文件的绝对路径数组。"},

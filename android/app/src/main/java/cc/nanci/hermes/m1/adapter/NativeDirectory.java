@@ -114,6 +114,22 @@ public final class NativeDirectory {
         return memberIds(raw, self);
     }
 
+    static boolean mentionMember(ClassLoader loader, String self, String room, String id, String label)
+            throws Exception {
+        if (!NativeTarget.room(room) || !personal(id, self) || !roster(loader, self, room).contains(id)) {
+            return false;
+        }
+        if (label.equals(id)) return true;
+        // Private contact remarks must never be exposed as a mention's visible text.
+        String nickname = CurrentStore.read(loader, self, "SELECT substr(nickname,1,128) FROM rcontact "
+                + "WHERE username COLLATE BINARY=? LIMIT 2", new String[]{id}, rows -> {
+                    if (!rows.next()) return "";
+                    String value = rows.text(0);
+                    return rows.next() ? "" : value;
+                });
+        return NativeMention.matchesLabel(label, id, nickname);
+    }
+
     private static void members(ClassLoader loader, String self, String room, String q, String after,
                                 Page page) throws Exception {
         SortedSet<String> roster = roster(loader, self, room);

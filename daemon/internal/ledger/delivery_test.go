@@ -91,6 +91,30 @@ func TestDeliverySandboxAndNoUnsignedProactive(t *testing.T) {
 	denied(t, s, native, signDelivery("denied", deliveryRequest(b, "webui", "friend")))
 }
 
+func TestProactiveOptInNeverGrantsOrdinaryReplies(t *testing.T) {
+	s, b, _ := setup(t)
+	events := favoriteEvents(t, s, b)
+	p := testDeliveryPolicy(s, b)
+	p.AllowProactiveExternal = true
+	r := deliveryRequest(b, "webui", "123@chatroom")
+	denied(t, s, native, signDelivery("denied", r))
+	r.Delivery.Confirmation = strings.Repeat("a", 64)
+	a := submitReply(t, s, "authorized-gui", signDelivery("authorized-gui", r))
+	r.Delivery = nil
+	r.ReplyToEventID = events[2].EventID
+	denied(t, s, native, r)
+	r.Target = model.Target{Type: "contact", ID: "second"}
+	r.ReplyToEventID = events[1].EventID
+	denied(t, s, native, r)
+	if _, err := s.Prepare(b); err != nil {
+		t.Fatal(err)
+	}
+	p.AllowProactiveExternal = false
+	if w, err := s.Permit(b, a.ActionID); !errors.Is(err, model.ErrForbidden) || w.Permit != "" {
+		t.Fatal("revocation was not checked at permit", err)
+	}
+}
+
 func TestDeliverySignedFieldsAndPrivateOrigins(t *testing.T) {
 	s, b, _ := setup(t)
 	events := favoriteEvents(t, s, b)

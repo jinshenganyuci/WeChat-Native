@@ -38,7 +38,7 @@ class DispatchTests(unittest.TestCase):
             return self.receipt(f"act-{len(self.sent)}", "sent")
 
         self.phone = NS(binding=self.binding, submit_delivery=submit, by_key=Mock(return_value=None),
-                        reconcile=Mock(), upload_media=Mock())
+                        reconcile=Mock(), upload_media=Mock(), require_capability=Mock())
         profiles = NS(root=self.home, path=lambda name: self.home, identity=lambda name, **kw: "default-id")
         grant = dict(wxid=self.admin, profile="default", identity="default-id")
 
@@ -101,6 +101,71 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.sent[0][1]["target"], {"id": room, "type": "room"})
         self.assertEqual(self.send(source="cron", target=room, confirmation="9" * 64)["state"], "sent")
         self.assertEqual(self.send(source="webui", target="alice", confirmation="c" * 64)["state"], "sent")
+
+    def test_daemon_mention_signature_binds_member_and_text(self):
+        body = {"binding": self.binding, "deadline": "2027-01-15T08:00:00+00:00",
+                "delivery": dict(channel="webui", owner_id=self.admin, confirmation="b" * 64),
+                "target": dict(type="room", id="123@chatroom"), "offline_policy": "reject",
+                "content": dict(type="mention", member_id="wxid_sample", text="@演示\u2005测试\nhello")}
+        secret = bytes([161]) * 32
+        signature = _delivery_signature(secret, "part-1", body)
+        self.assertEqual(signature, "28272ffb00536644d0d3585805390d01cdf7251b9dd733fba05322c624bc5bca")
+        for field, change in (("member_id", "wxid_wrong"), ("text", "@别人\u2005测试\nhello")):
+            changed = {**body, "content": {**body["content"], field: change}}
+            self.assertNotEqual(signature, _delivery_signature(secret, "part-1", changed))
+
+    def test_confirmed_mention_is_one_room_action_and_payload_is_locked(self):
+        text = "@演示\u2005" + "文" * 4200
+        args = dict(target="123@chatroom", member_id="wxid_member", text=text, confirmation="b" * 64)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            first = self.send(**args)
+            self.assertEqual(first, {"state": "sent", "sent": 1, "parts": 1, "action_id": "act-1"})
+            self.assertEqual(self.send(**args), first)
+            for update in ({"member_id": "wxid_other"}, {"text": text + "改"}, {"member_id": ""}):
+                self.assertEqual(self.send(**{**args, **update})["state"], "conflict")
+        self.phone.require_capability.assert_called_once_with("room_mention", "send", timeout=2)
+        self.phone.upload_media.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+        _, request, channel = self.sent[0]
+        self.assertEqual(channel, "webui")
+        self.assertEqual(request["target"], {"id": "123@chatroom", "type": "room"})
+        self.assertEqual(request["content"], {"type": "mention", "member_id": "wxid_member", "text": text})
+        self.assertEqual(request["offline_policy"], "reject")
+        self.assertNotIn("depends_on_action_id", request)
+
+    def test_mention_does_not_send_from_wrong_source_target_or_payload(self):
+        args = dict(target="123@chatroom", member_id="wxid_member", text="@演示\u2005测试", confirmation="b" * 64)
+        self.assertEqual(self.send(**args)["state"], "denied")
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            for update in ({"confirmation": ""}, {"source": "cron"}, {"target": "wxid_target"},
+                           {"media": [Path("invalid")]}, {"member_id": "all"}, {"member_id": "filehelper"},
+                           {"member_id": "wxid_one,wxid_two"}, {"member_id": None},
+                           {"text": "@所有人\u2005测试"}, {"text": "@第一个@第二个\u2005正文"},
+                           {"text": "@演示 测试"}, {"text": "@演示\u2005 "},
+                           {"text": "@演示\u2005额外\u2005分隔"}, {"text": "@演示\u2005" + "文" * 8000}):
+                with self.subTest(update=list(update)):
+                    self.assertEqual(self.send(**{**args, **update})["state"], "denied")
+        self.assertFalse(self.sent)
+        self.phone.require_capability.assert_not_called()
+        self.phone.upload_media.assert_not_called()
+
+    def test_mention_capability_must_be_fresh_before_post_but_replay_only_probes(self):
+        args = dict(target="123@chatroom", member_id="wxid_member", text="@演示\u2005测试", source="owner_dm",
+                    event_id="a" * 48, confirmation="e" * 48 + ":12345678", timeout=0.05)
+        self.phone.require_capability.side_effect = PhoneError(422, "unsupported_capability")
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            self.assertEqual(self.send(**args)["code"], "unsupported_capability")
+            self.assertFalse(self.sent)
+            self.phone.require_capability.side_effect = None
+            self.phone.submit_delivery = Mock(side_effect=PhoneError(0, "transport"))
+            self.assertEqual(self.send(**args)["state"], "unknown")
+            self.phone.require_capability.side_effect = PhoneError(503, "not_ready")
+            self.assertEqual(self.send(**args)["state"], "unknown")
+            self.phone.by_key.return_value = self.receipt("act", "sent")
+            self.assertEqual(self.send(**args)["state"], "sent")
+        self.assertEqual(self.phone.require_capability.call_count, 2)
+        self.phone.submit_delivery.assert_called_once()
+        self.assertEqual(self.phone.submit_delivery.call_args.kwargs["channel"], "owner_dm")
 
     def test_denies_named_profile_group_delegation_and_world_readable_key(self):
         self.active = self.home / "profiles" / "alice"

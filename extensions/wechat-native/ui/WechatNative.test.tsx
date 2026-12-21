@@ -277,6 +277,62 @@ describe('WeChat Native App pairing', () => {
   })
 })
 
+const deliveryPolicyPath = '/api/plugins/wechat_native/delivery/policy?profile=default'
+const editableDelivery = { enabled: false, editable: true, binding_token: 'a'.repeat(64) }
+
+function openDelivery() {
+  const panel = screen.getByText('微信主动投递').closest('details')!
+  panel.open = true
+  fireEvent(panel, new Event('toggle'))
+}
+
+describe('WeChat Native external delivery setting', () => {
+  it('requires confirmation before enabling and pins the current binding to the default profile', async () => {
+    const enabled = { ...editableDelivery, enabled: true, binding_token: 'b'.repeat(64) }
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(editableDelivery)
+      .mockResolvedValueOnce(enabled).mockResolvedValueOnce(editableDelivery)
+    render(<WechatNative />)
+    await screen.findByText('微信主动投递')
+    expect(api.mock.calls).toHaveLength(1)
+    openDelivery()
+    const toggle = await screen.findByRole('switch', { name: '确认后投递到好友和群' }) as HTMLButtonElement
+    await waitFor(() => expect(toggle.disabled).toBe(false))
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText(/手机 App 的「Hermes 配对」/)).toBeTruthy()
+    fireEvent.click(toggle)
+    expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: '确认开启好友和群投递' }))
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      path: deliveryPolicyPath, method: 'POST', body: { binding_token: 'a'.repeat(64), enabled: true }
+    }))
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'))
+    expect(api).toHaveBeenLastCalledWith({ connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      path: deliveryPolicyPath, method: 'POST', body: { binding_token: 'b'.repeat(64), enabled: false }
+    }))
+  })
+
+  it('makes the service setting read-only and discards a pending enable on connection change', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(editableDelivery)
+      .mockResolvedValueOnce(paired).mockResolvedValueOnce({ enabled: false, editable: false, binding_token: '' })
+    render(<WechatNative />)
+    await screen.findByText('微信主动投递')
+    openDelivery()
+    const toggle = await screen.findByRole('switch', { name: '确认后投递到好友和群' }) as HTMLButtonElement
+    await waitFor(() => expect(toggle.disabled).toBe(false))
+    fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: '确认开启好友和群投递' })).toBeTruthy()
+    setOwner('test-b')
+    await screen.findByText('微信主动投递')
+    expect(screen.queryByRole('button', { name: '确认开启好友和群投递' })).toBeNull()
+    openDelivery()
+    await screen.findByText('此设置由服务环境固定。')
+    expect((screen.getByRole('switch', { name: '确认后投递到好友和群' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(0)
+  })
+})
+
 const progressPath = '/api/plugins/wechat_native/progress?profile=default'
 const progressSettings = {
   dm_mode: 'smart', group_mode: 'simple', delay_seconds: 10, interval_seconds: 30,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,14 +39,17 @@ type appStatus struct {
 	Label     string `json:"label"`
 	Token     string `json:"token,omitempty"`
 	TTL       int    `json:"ttl_seconds,omitempty"`
+	External  string `json:"external,omitempty"`
+	Marker    string `json:"external_marker,omitempty"`
+	Legacy    bool   `json:"external_legacy,omitempty"`
 }
 
-func appRequest(c *net.UnixConn, uid int, m *pairing.Manager, address func() string) {
+func appRequest(c *net.UnixConn, uid int, m *pairing.Manager, address func() string, delivery appDelivery) {
 	defer c.Close()
 	if !appPeer(c, uid) || c.SetDeadline(time.Now().Add(2*time.Second)) != nil {
 		return
 	}
-	req, err := bufio.NewReaderSize(c, 16).ReadSlice('\n')
+	req, err := bufio.NewReaderSize(c, 48).ReadSlice('\n')
 	if err != nil {
 		return
 	}
@@ -63,15 +67,24 @@ func appRequest(c *net.UnixConn, uid int, m *pairing.Manager, address func() str
 		}
 	case "revoke\n":
 		err = m.Revoke()
+	case "external_off\n":
+		err = delivery.disable()
 	default:
-		return
+		marker, ok := strings.CutPrefix(string(req[:len(req)-1]), "external_on ")
+		if !ok || len(marker) != 32 {
+			return
+		}
+		err = delivery.enable(marker)
 	}
 	out.OK = err == nil
-	out.Paired, out.Connected, out.Label = m.Snapshot()
+	var visibleLease string
+	out.Paired, out.Connected, out.Label, visibleLease = m.LocalSnapshot()
+	out.External, out.Marker = delivery.stateFor(visibleLease)
+	out.Legacy = delivery.legacy()
 	_ = json.NewEncoder(c).Encode(out)
 }
 
-func serveApp(ctx context.Context, options lanOptions, m *pairing.Manager, address func() string) error {
+func serveApp(ctx context.Context, options lanOptions, m *pairing.Manager, address func() string, delivery appDelivery) error {
 	if options.AppID == 0 {
 		return nil
 	}
@@ -94,6 +107,6 @@ func serveApp(ctx context.Context, options lanOptions, m *pairing.Manager, addre
 			}
 			return err
 		}
-		appRequest(c, uid, m, address)
+		appRequest(c, uid, m, address, delivery)
 	}
 }

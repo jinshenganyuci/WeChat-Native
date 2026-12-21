@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 
-from .access import AccessError, _person
+from .access import AccessError
 from .phone import PhoneError, _action_id
 from .pump import _private
 
@@ -23,12 +23,6 @@ _DENIED = "当前身份没有主动投递权限。"
 _PROOF = re.compile("[a-f0-9]{64}")
 _EVENT = re.compile("[a-f0-9]{48}")
 _ROOM = re.compile("[A-Za-z0-9_-]{1,128}@chatroom")
-
-
-def sandbox_allows(owner: str, target: str) -> bool:
-    return bool(_person(owner) and isinstance(target, str) and (
-        target in (owner, "filehelper") or (
-            os.environ.get("WN_DELIVERY_SCOPE") == "confirmed" and (_person(target) or _ROOM.fullmatch(target)))))
 
 
 def _proof_ok(source, external, event_id, confirmation):

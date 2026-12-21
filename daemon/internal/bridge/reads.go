@@ -13,6 +13,13 @@ func isHelper(target model.Target) bool {
 	return target == (model.Target{Type: "contact", ID: "filehelper"})
 }
 
+func (p *peer) supportsContent(kind string) bool {
+	if kind == "mention" {
+		return p.phase2 && p.roomMention
+	}
+	return p.phase2 || !model.RequiresPhase2(kind)
+}
+
 // The ledger verifies current authority at prepare and permit. These checks
 // additionally fence the wire format and preserve read-only receipt recovery
 // after revocation, which must never require a new permit.
@@ -21,7 +28,11 @@ func (p *peer) validWork(w model.Work) bool {
 	if r.Binding != p.b || w.Action.Binding != p.b || r.Action != "send" || r.Content.Type == "voice" {
 		return false
 	}
-	if model.RequiresPhase2(r.Content.Type) && !p.phase2 {
+	if !p.supportsContent(r.Content.Type) {
+		return false
+	}
+	if r.Content.Type == "mention" && (r.Delivery == nil || r.ReplyToEventID != "" ||
+		(r.Delivery.Channel != "webui" && r.Delivery.Channel != "owner_dm") || !model.ValidRoomMention(r.Target, r.Content)) {
 		return false
 	}
 	if r.Content.Type == "quote" {

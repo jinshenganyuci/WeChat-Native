@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.HashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -19,9 +20,26 @@ final class NativeText {
 
     private NativeText() {}
 
+    static boolean mentionAvailable(ClassLoader loader) {
+        try {
+            Class<?> builder = Class.forName("i81.s1", false, loader);
+            field(builder, "h", Object.class, false);
+            field(builder, "f", int.class, false);
+            field(builder, "i", int.class, false);
+            Class<?> row = Class.forName("tm.d8", false, loader);
+            field(row, "G", String.class, false);
+            Class.forName("i81.s0", false, loader).getDeclaredConstructor(
+                    String.class, String.class, int.class, int.class, Object.class, String.class);
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
     static void send(NativeJob job) throws Exception {
         if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("worker_required");
-        if (!"text".equals(job.kind) || job.text == null || job.text.trim().isEmpty()
+        boolean mention = NativeMention.KIND.equals(job.kind);
+        if ((!"text".equals(job.kind) && !mention) || job.text == null || job.text.trim().isEmpty()
                 || job.text.codePointCount(0, job.text.length()) > 8000) {
             throw new IllegalArgumentException("invalid_text");
         }
@@ -58,8 +76,24 @@ final class NativeText {
         method(builder, "g", builder, false, String.class).invoke(args, job.target);
         method(builder, "e", builder, false, String.class).invoke(args, job.text);
         method(builder, "h", builder, false, int.class).invoke(args, type);
-        field(builder, "f", int.class, false).setInt(args, 0);
-        field(builder, "i", int.class, false).setInt(args, 4);
+        Field flags = field(builder, "f", int.class, false);
+        Field mode = field(builder, "i", int.class, false);
+        if (mention) {
+            // The 3240 chat component uses mode 5 and flag 1 when passing its
+            // single atuserlist entry to this same native text factory.
+            Field metadata = field(builder, "h", Object.class, false);
+            HashMap<String, String> at = NativeMention.metadata(job.memberId);
+            metadata.set(args, at);
+            flags.setInt(args, NativeMention.FLAG);
+            mode.setInt(args, NativeMention.BUILDER_MODE);
+            if (metadata.get(args) != at || flags.getInt(args) != NativeMention.FLAG
+                    || mode.getInt(args) != NativeMention.BUILDER_MODE || !job.currentMentionMember()) {
+                throw new IllegalStateException("mention_arguments_changed");
+            }
+        } else {
+            flags.setInt(args, 0);
+            mode.setInt(args, 4);
+        }
         if (!job.target.equals(field(builder, "b", String.class, false).get(args))
                 || !job.text.equals(field(builder, "d", String.class, false).get(args))
                 || field(builder, "e", int.class, false).getInt(args) != type) {
@@ -73,7 +107,12 @@ final class NativeText {
         long id = action == null ? 0 : localId.getLong(action);
         if (id <= 0) throw new IllegalStateException("text_id_missing");
         job.record(id); // IPC belongs on the worker. Never recreate the row on a lost response.
-        if (scene.get(action) == null || !Boolean.TRUE.equals(onMain(job, () -> execute.invoke(action)))) {
+        Object nativeScene = scene.get(action);
+        if (mention && (!Class.forName("i81.s0", false, loader).isInstance(nativeScene)
+                || !NativeReceipt.preparedMentionMatches(job, id) || !job.currentMentionMember())) {
+            throw new IllegalStateException("mention_submission_unverified");
+        }
+        if (nativeScene == null || !Boolean.TRUE.equals(onMain(job, () -> execute.invoke(action)))) {
             throw new IllegalStateException("text_queue_unconfirmed");
         }
         // Queue acceptance alone leaves final delivery to the receipt lookup.

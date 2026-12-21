@@ -14,6 +14,24 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public final class PairingWireTest {
+    @Test public void externalConsentIsOptionalAndUsesFixedLocalCommands() throws IOException {
+        assertEquals(PairingWire.External.UNSUPPORTED, PairingWire.External.parse(""));
+        assertEquals(PairingWire.External.ON, PairingWire.External.parse("on"));
+        assertEquals(PairingWire.External.OFF, PairingWire.External.parse("off"));
+        assertEquals(PairingWire.External.INACTIVE, PairingWire.External.parse("inactive"));
+        assertEquals(PairingWire.External.BLOCKED, PairingWire.External.parse("blocked"));
+        assertEquals(PairingWire.External.UNAVAILABLE, PairingWire.External.parse("unavailable"));
+        assertThrows(IOException.class, () -> PairingWire.External.parse("true"));
+        String marker = "ac".repeat(16);
+        assertEquals("external_on " + marker + "\n",
+                new String(PairingWire.Command.EXTERNAL_ON.request(marker), StandardCharsets.US_ASCII));
+        assertEquals("external_off\n", new String(PairingWire.Command.EXTERNAL_OFF.request(""), StandardCharsets.US_ASCII));
+        assertEquals("status\n", new String(PairingWire.Command.STATUS.request(""), StandardCharsets.US_ASCII));
+        assertThrows(IOException.class, () -> PairingWire.Command.EXTERNAL_ON.request(""));
+        assertThrows(IOException.class, () -> PairingWire.Command.EXTERNAL_ON.request(marker + "\nstatus"));
+        assertThrows(IOException.class, () -> PairingWire.Command.EXTERNAL_OFF.request(marker));
+    }
+
     @Test public void acceptsOnlyCanonicalPrivateLanSocketAddresses() {
         for (String address : new String[] {"10.10.0.9:3090", "172.16.0.1:1", "172.31.0.5:65535", "192.168.1.5:38445"}) {
             assertTrue(PairingWire.validAddress(address));

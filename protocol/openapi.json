@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
-    "version": "1.0.0-draft.10",
-    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+    "version": "1.0.0-draft.11",
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商管理员确认后的单人群提及，见 x-room-mention。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
     {
@@ -358,7 +358,7 @@
             }
           }
         },
-        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话一小时内的有效入站事件，群聊还须真实提及。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
+        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话一小时内的有效入站事件，群聊还须真实提及。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。mention 只允许管理员实时确认后的单人群提及，须在线协商 room_mention/send，禁用离线排队及普通文本回落。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
         "x-m2": "handler",
         "x-m3": "handler",
         "x-controlled-target-scope": "people.manage",
@@ -3073,7 +3073,7 @@
             "disabled_reason"
           ]
         },
-        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
+        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。room_mention 仅在在线分身协商后启用 send。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
         "allOf": [
           {
             "if": {
@@ -3160,6 +3160,24 @@
               "properties": {
                 "name": {
                   "const": "typing"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "const": "send"
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "room_mention"
                 }
               }
             },
@@ -3305,7 +3323,33 @@
             "maxLength": 8000
           }
         },
-        "description": "只接受非空白原文。M3 原生提及来自入站消息元数据，发送接口不接受 mentions 参数。"
+        "description": "只接受非空白原文。正文里的 @ 是普通字符。出站原生提及使用独立的 mention 内容类型。"
+      },
+      "RoomMention": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "text",
+          "member_id"
+        ],
+        "properties": {
+          "type": {
+            "const": "mention"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 8000,
+            "pattern": "^@(?!(?:所有人|全体成员|[eE][vV][eE][rR][yY][oO][nN][eE]|[aA][lL][lL])\\u2005)(?![^\\u2005]*[^\\S\\u2005]\\u2005)[^\\s@＠\\u2005\\u0000-\\u001f\\u007f-\\u009f][^@＠\\u2005\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]{0,127}\\u2005(?=[^\\u2005]*[^\\s\\u2005])[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\u2005]*(?![\\s\\S])",
+            "description": "以 ASCII @、本群成员当前显示名及 U+2005 开头，随后是非空白正文。U+2005 只允许出现一次。显示名最多 128 个 Unicode 码点，首尾不得有空白，不得含控制字符、格式字符、换行分隔符或 @。禁止使用全体成员等保留显示名。"
+          },
+          "member_id": {
+            "$ref": "#/components/schemas/PersonId",
+            "description": "仅供填写从目标群解析出的稳定成员 ID。手机重新核对群内成员和显示名，拒绝群发提及及当前分身自己。"
+          }
+        },
+        "description": "经过管理员认证和独立确认的单成员原生提及。不允许混合引用、附件或多个成员。"
       },
       "Attachment": {
         "type": "object",
@@ -3371,6 +3415,9 @@
               },
               {
                 "$ref": "#/components/schemas/Quote"
+              },
+              {
+                "$ref": "#/components/schemas/RoomMention"
               }
             ]
           },
@@ -3481,6 +3528,49 @@
               "required": [
                 "reply_to_event_id"
               ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "content": {
+                  "properties": {
+                    "type": {
+                      "const": "mention"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "delivery"
+              ],
+              "properties": {
+                "target": {
+                  "properties": {
+                    "type": {
+                      "const": "room"
+                    }
+                  }
+                },
+                "delivery": {
+                  "required": [
+                    "confirmation"
+                  ],
+                  "properties": {
+                    "channel": {
+                      "enum": [
+                        "owner_dm",
+                        "webui"
+                      ]
+                    }
+                  }
+                },
+                "offline_policy": {
+                  "const": "reject"
+                }
+              }
             }
           }
         ]
@@ -5065,7 +5155,8 @@
               "owner_dm",
               "webui",
               "cron"
-            ]
+            ],
+            "description": "webui 表示管理员在 Hermes 官方桌面端或网页版的默认智能体内发起的已认证会话。"
           },
           "owner_id": {
             "$ref": "#/components/schemas/PersonId",
@@ -5078,12 +5169,12 @@
           },
           "confirmation": {
             "type": "string",
-            "description": "私聊发给他人时为独立确认事件 ID 和 8 位确认码。WebUI 发给他人时为已核验的确认凭据。例行任务始终提供锁定任务的执行凭据。"
+            "description": "微信私聊发给他人时为独立确认事件 ID 和 8 位确认码。Hermes 默认智能体发给他人时为已核验的确认凭据。例行任务始终提供锁定任务的执行凭据。"
           },
           "signature": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "按 x-admin-delivery 中的顺序签名。仅供受信管理员代理填写。"
+            "description": "普通投递按 x-admin-delivery.signature 签名，mention 按 x-room-mention.signature 签名。仅供受信管理员代理填写。"
           }
         },
         "if": {
@@ -5352,6 +5443,54 @@
         "unix_seconds(deadline)",
         "offline_policy",
         "depends_on_action_id"
+      ]
+    }
+  },
+  "x-room-mention": {
+    "since": "0.10.0",
+    "extends": "x-admin-delivery",
+    "peer-requires": [
+      "m3",
+      "m4",
+      "phase2",
+      "room_mention"
+    ],
+    "capability": {
+      "name": "room_mention",
+      "direction": "send"
+    },
+    "external-delivery-required": true,
+    "max-members": 1,
+    "allow-self": false,
+    "allow-all": false,
+    "allow-offline-queue": false,
+    "allow-text-fallback": false,
+    "signature": {
+      "algorithm": "HMAC-SHA256",
+      "encoding": "lowercase-hex",
+      "key-bytes": 32,
+      "input": "采用与 x-admin-delivery.signature 相同的字段编码。使用独立的首字段，并在后面追加原生成员 ID。",
+      "fields": [
+        "wn-delivery-mention-v1",
+        "binding.ledger_id",
+        "binding.installation_id",
+        "binding.account_id",
+        "binding.binding_epoch",
+        "Idempotency-Key",
+        "delivery.channel",
+        "delivery.owner_id",
+        "delivery.origin_event_id",
+        "delivery.confirmation",
+        "target.type",
+        "target.id",
+        "content.type",
+        "sha256(content.text)",
+        "content.media_id",
+        "content.sha256",
+        "unix_seconds(deadline)",
+        "offline_policy",
+        "depends_on_action_id",
+        "content.member_id"
       ]
     }
   }
