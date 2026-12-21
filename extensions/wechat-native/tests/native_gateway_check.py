@@ -614,6 +614,30 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
         assert not reminders(home) and not reminders(friend)
 
 
+def check_room_badges(service, friend_profile):
+    """Read actual compact sidebar rows and resolve the same stored peers as the dashboard."""
+    from hermes_cli.web_server_sessions import _open_session_db_for_profile, _session_rows
+    from wechat_native.dashboard import plugin_api
+
+    for agent in ('default', friend_profile):
+        store = _open_session_db_for_profile(agent, read_only=True)
+        try:
+            entries = _session_rows(store, source=PLATFORM, limit=100, compact_rows=True)
+        finally:
+            store.close()
+        rooms = [row for row in entries if row['chat_type'] == 'group']
+        direct = [row for row in entries if row['chat_type'] == 'dm']
+        assert rooms and direct, 'Missing native group or direct sessions in sidebar'
+        contact = {'target': {'id': '123@chatroom', 'type': 'room'}, 'nickname': '周末登山队'}
+        with (patch.object(plugin_api, 'Service', return_value=service),
+              patch.object(service.phone, '_active', return_value=True, create=True),
+              patch.object(service.phone, 'contacts', return_value={'items': [contact]}) as lookup):
+            assert plugin_api._session_room_name(direct[0]['id'], agent) is None
+            lookup.assert_not_called()
+            assert plugin_api._session_room_name(rooms[0]['id'], agent) == contact['nickname'], agent
+            assert lookup.call_count == 1
+
+
 async def exercise(runner, phone, service, home, state, url, key, calls):
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
@@ -742,6 +766,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls):
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
     await exercise_favorites(turn, phone, calls, ordinary_tools)
+    await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
     assert "已撤销" in await turn("admin", "/撤销 alice")

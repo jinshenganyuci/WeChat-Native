@@ -1,0 +1,32 @@
+.portal-session-source-badge.wechat-room-badge {
+  width: auto;
+  gap: 0.1875rem;
+}
+
+.wechat-room-glyph {
+  display: grid;
+  width: 0.875rem;
+  place-items: center;
+}
+
+.wechat-room-mark {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 1.125rem;
+  height: 1rem;
+  border-radius: 0.3125rem;
+  color: var(--portal-sidebar-green, #08794b);
+  background: color-mix(in srgb, #07c160 11%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 18%, transparent);
+  font: 600 0.75rem/1 var(--portal-font-body, sans-serif);
+  letter-spacing: 0;
+}
+
+:root.dark .wechat-room-mark {
+  color: var(--portal-raw-green-ink-dark, #3fd68a);
+}
+
+.wechat-room-badge:is(:hover, :focus-visible, [data-state='open']) .wechat-room-mark {
+  background: color-mix(in srgb, #07c160 18%, transparent);
+}

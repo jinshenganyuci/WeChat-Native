@@ -53,6 +53,10 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
+def _session_component(secret):
+    return hmac.digest(secret, b'session', 'sha256').hex()
+
+
 def _private(path):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     info = os.fstat(fd)
@@ -305,6 +309,25 @@ class Access:
                         reserved={x['profile']: x['wxid'] for x in claims
                                   if x['scope'] == self.scope and not x['owner']})
 
+    def room_session_identity(self, profile):
+        """Expected sender and thread for a visible room in this grant's profile."""
+        with self._db() as db:
+            admin = self._admin(db)
+            if not admin or self._pending(db):
+                return None
+            row = admin
+            if profile != 'default':
+                candidate = db.execute('SELECT wxid FROM wx_grant WHERE scope=? AND profile=? AND owner=0',
+                                       (self.scope, profile)).fetchone()
+                row = self._row(db, candidate['wxid']) if candidate else None
+                if (not row or self.profiles.identity(profile, create=False) != row['identity']):
+                    return None
+                self.profiles.check_friend(profile)
+            if not _person(row['wxid']):
+                return None
+            thread = hashlib.sha256(_session_component(row['secret']).encode()).hexdigest()[:24]
+            return row['wxid'], thread
+
     def _check(self, event, token=None):
         try:
             sender = _sender(event, self.binding)
@@ -324,7 +347,7 @@ class Access:
                     self.profiles.check_friend(row['profile'])
                 # The session component is stable for this grant, while the
                 # event component prevents using its proof for another message.
-                session = hmac.digest(row['secret'], b'session', 'sha256').hex()
+                session = _session_component(row['secret'])
                 proof = session + '.' + hmac.digest(row['secret'], _encode(event), 'sha256').hex()
                 if token is not None and not hmac.compare_digest(token, proof):
                     return None

@@ -1,4 +1,5 @@
 """Mounted under the authenticated Hermes dashboard. No separate web listener."""
+from collections.abc import Mapping
 import importlib.util
 import json
 from starlette.concurrency import run_in_threadpool
@@ -191,7 +192,6 @@ def pairing_scope(request: Request, response: Response):
 
 
 router = APIRouter()
-router.include_router(business)
 setup = APIRouter(prefix='/pairing', dependencies=[Depends(pairing_scope)])
 
 
@@ -215,6 +215,75 @@ async def _fields(request, **types):
         return obj
     except (ValueError, TypeError, RecursionError):
         raise HTTPException(400, 'invalid_request', headers=_PRIVATE) from None
+
+
+def _room_session(agent, session_id, identity):
+    from hermes_cli.web_server_sessions import _open_session_db_for_profile
+    from persistence.core.errors import PersistenceError
+
+    try:
+        store = _open_session_db_for_profile(agent, read_only=True)
+        try:
+            row = store.sessions.get(session_id)
+        finally:
+            store.close()
+    except (HTTPException, OSError, PersistenceError):
+        return None
+    if (row is None or row.session_id != session_id or row.hidden or row.source != 'wechat_native'
+            or row.chat_type != 'group' or (row.user_id, row.thread_id) != identity
+            or not isinstance(row.chat_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}@chatroom', row.chat_id)):
+        return None
+    origin = row.origin
+    if (not isinstance(origin, Mapping) or origin.get('platform') != 'wechat_native'
+            or origin.get('chat_type') != 'group' or origin.get('chat_id') != row.chat_id
+            or (origin.get('user_id'), origin.get('thread_id')) != identity
+            or (origin.get('profile') or 'default') != agent):
+        return None
+    return row.chat_id
+
+
+def _session_room_name(session_id, agent):
+    try:
+        service = Service()
+        phone, access = service.phone, service.access
+        identity = access.room_session_identity(agent)
+        if not identity or not phone._active():
+            return None
+        room = _room_session(agent, session_id, identity)
+        if not room:
+            return None
+        # This directory search is a substring search. Only an exact match can
+        # supply a label, and neither the lookup ID nor other rows leave here.
+        page = phone.contacts(q=room, limit=200)
+        for row in page['items']:
+            if row.get('target') != {'type': 'room', 'id': room}:
+                continue
+            if not phone._active() or access.room_session_identity(agent) != identity:
+                return None
+            for field in ('nickname', 'remark'):
+                name = _label(row.get(field)).strip()
+                if name and room.casefold() not in name.casefold():
+                    return name
+            break
+    except (AccessError, PhoneError):
+        pass
+    return None
+
+
+@business.post('/session-room')
+async def session_room(request: Request):
+    if (list(request.query_params.multi_items()) != [('profile', 'default')]
+            or request.headers.get('sec-fetch-site') == 'cross-site'):
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+    fields = await _fields(request, session_id=str, agent=str)
+    if (not re.fullmatch(r'[A-Za-z0-9_-]{1,160}', fields['session_id'])
+            or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', fields['agent'])):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+    name = await run_in_threadpool(_session_room_name, **fields)
+    return {'name': name}
+
+
+router.include_router(business)
 
 
 @setup.get('')

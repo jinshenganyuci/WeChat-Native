@@ -83,16 +83,16 @@ def check_webapp():
         ref = urlsplit(src)
         assert not ref.scheme and not ref.netloc and '..' not in Path(ref.path).parts, src
         assert installed_file(dist / ref.path.lstrip('/')), src
-    # These literals are emitted by the management panel and the native
-    # routine recipient picker respectively. Unpatched upstream assets lack them.
-    required = {b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/targets?profile=default', b'wechat_native'}
+    # Check the management panel, routine recipient picker and sidebar group names.
+    required = {b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/targets?profile=default',
+                b'/api/plugins/wechat_native/session-room?profile=default', b'wechat_native'}
     for script in dist.rglob('*.js'):
         data = installed_file(script)
         required = {needle for needle in required if needle not in data}
         if not required:
             break
     assert not required, ('Missing WeChat Native Webapp features', sorted(required))
-    print('PASS built-in WeChat Native Webapp management and routine delivery assets')
+    print('PASS built-in WeChat Native Webapp management, routine delivery and sidebar assets')
 
 
 if __name__ == '__main__':

@@ -1,23 +1,14 @@
 import { SiWechat } from '@icons-pack/react-simple-icons'
-import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 
-import {
-  $apiRequestLocalMode,
-  $apiRequestScope,
-  ambientOwnerConnectionId,
-  getApiRequestConnection,
-  hermesApiAs
-} from '@/api/client'
+import { hermesApiAs } from '@/api/client'
+import { useWechatScope as useWechatRoutineScope, wechatScope as wechatRoutineScope } from '@/app/messaging/wechat-scope'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Search } from '@/lib/icons'
-import { $connectionsRegistry } from '@/store/connection-registry-state'
-import { $fleetRoster, agentBackendProfile } from '@/store/fleet-roster'
-import { $profileRemoteOverrides } from '@/store/profile-remote-override'
 import type { CronDeliveryTarget } from '@/types/cron'
 
 import { deliveryTargets, toggleDelivery } from './routine-model'
@@ -32,45 +23,8 @@ type Props = {
   value: string
 }
 
-type Owner = { connectionId?: null | string; profile?: null | string }
-
-function routingAddress(url?: null | string) {
-  if (!url) return null
-  try {
-    const { origin, pathname } = new URL(url)
-    return origin + pathname
-  } catch {
-    return null
-  }
-}
-
-/** Capture the same connection and profile as the native routine API. Do not turn an identity-only
- *  local fallback into an explicit request tag, since that would bypass remote profile overrides. */
-export function wechatRoutineScope(owner: Owner) {
-  const pin = owner.connectionId?.trim()
-  const connectionId = pin || getApiRequestConnection()
-  const identity = pin || ambientOwnerConnectionId() || null
-  const profile = owner.profile?.trim() || null
-  const backend = profile && agentBackendProfile({ connectionId: identity, profile })
-  const connection = $connectionsRegistry.get()?.connections.find(row => row.id === identity)
-  const override = !pin && profile ? $profileRemoteOverrides.get()[profile]?.url : null
-  const key = JSON.stringify([
-    connectionId, identity, connection?.installId, routingAddress(connection?.url), connection?.host,
-    connection?.port, connection?.user, routingAddress(override), profile, backend
-  ])
-  return { connectionId, key, profile, eligible: profile === 'default' && (backend ?? profile) === 'default' }
-}
-
+export { useWechatRoutineScope, wechatRoutineScope }
 export type WechatRoutineScope = ReturnType<typeof wechatRoutineScope>
-
-export function useWechatRoutineScope(owner: Owner) {
-  useStore($apiRequestScope)
-  useStore($apiRequestLocalMode)
-  useStore($connectionsRegistry)
-  useStore($fleetRoster)
-  useStore($profileRemoteOverrides)
-  return wechatRoutineScope(owner)
-}
 
 /** Only WeChat availability needs its own connection-scoped cache; keep ordinary channels native. */
 export function useWechatRoutineTarget({ connectionId, eligible, key }: WechatRoutineScope) {

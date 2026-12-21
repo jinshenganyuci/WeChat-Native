@@ -10,7 +10,7 @@ EXPECTED = {
     "index.tsx": "cc95b04e718e0b387dbb27217a7cbca549328fe7828ff50c27fefe9e2bbbd32e",
     "sheets.tsx": "d9c0696103b4e4078c1410bc0330bc75b41c4c09ae92bcba75f14969ca63cb39",
 }
-COMPONENT = "WechatNative.tsx"
+MESSAGING_FILES = ("WechatNative.tsx", "WechatRoomBadge.tsx", "wechat-room.css", "wechat-scope.ts")
 ROUTINE_FILES = ("WechatRoutine.tsx", "wechat-routes.ts")
 IMPORT = "import WechatNative from './WechatNative'"
 INDEX_IMPORT = "import WechatNative, { useWechatNativeSetup } from './WechatNative'"
@@ -41,6 +41,38 @@ MANAGED_TOGGLES = {
 # inherits the sidebar's grey, so opt in to color only for the native adapter.
 WEIXIN = "  weixin: { Icon: SiWechat, color: '#07C160', kind: 'brand' },"
 GLYPH = '<Icon aria-hidden="true" className="portal-session-source-svg" title="" />'
+_SIDEBAR = 'app/chat/sidebar/simplified-session-list.tsx'
+_BADGE = 'function SessionSourceBadge({ source }: { source: string }) {'
+_TIP = '  return (\n    <Tip label={platformLabel} onOpenChange={handleOpenChange}'
+_BADGE_EDITS = (
+    ("import { PlatformSourceGlyph } from '@/app/messaging/platform-icon'",
+     "import { PlatformSourceGlyph } from '@/app/messaging/platform-icon'\n"
+     "import { isWechatRoom, WechatRoomBadge } from '@/app/messaging/WechatRoomBadge'"),
+    ('    messagingPlatform,\n    stateLabel',
+     "    isWechatRoom(messagingSource, row) ? '微信群聊' : messagingPlatform,\n    stateLabel"),
+    (_BADGE, 'function SessionSourceBadge({ row, source }: { row: SessionInfo; source: string }) {'),
+    (_TIP, '  if (isWechatRoom(source, row)) {\n'
+           '    return <WechatRoomBadge onOpenChange={handleOpenChange} row={row} />\n'
+           '  }\n\n' + _TIP),
+    ('<SessionSourceBadge source={messagingSource} />', '<SessionSourceBadge row={row} source={messagingSource} />'),
+)
+_SIDEBAR_VERSIONS = dict.fromkeys((
+    '73919531f424454805d9fcdde12a42a1a39da08089236983f2c1d0313c1beeef',
+    '215027f1dadf108e3ac06ce1c96d0105474f0b9667a2b89d91e3761f1d05a973',
+), _BADGE_EDITS)
+# Keep just the group flag through cold starts. Never cache the room ID or name.
+_SNAPSHOT = 'store/sidebar-snapshot.ts'
+_SNAPSHOT_VERSIONS = dict.fromkeys((
+    '6ec7aae31edb9f1fad8f8cb886288cd9bc3e94e8a23809f95e8aac5650ced396',
+    'd1ae3c2ac9cc7b52e25774ce33653251d8b4a054c81b0448e17b8dae0e16f36e',
+), (
+    ('  out.preview = null', """  out.preview = null
+  if (row.source === 'wechat_native' && 'chat_type' in row && row.chat_type === 'group') {
+    Object.assign(out, { chat_type: 'group' })
+  }"""),
+    ('    source: optionalString(row.source),', """    source: optionalString(row.source),
+    ...(row.source === 'wechat_native' && row.chat_type === 'group' ? { chat_type: 'group' } : {}),"""),
+))
 VIEWS = {
     "app/messaging/portal-view.tsx": (
         "73ff21b502bece16ff396cc757d3d057ed2dc6b1c4841963936106952600e929",
@@ -183,7 +215,9 @@ _SHEET_VERSIONS = {
 }
 
 def update_view(name: str, original: bytes) -> bytes:
-    versions = _SHEET_VERSIONS if name == _SHEET else {VIEWS[name][0]: VIEWS[name][1]}
+    versions = {_SHEET: _SHEET_VERSIONS, _SIDEBAR: _SIDEBAR_VERSIONS, _SNAPSHOT: _SNAPSHOT_VERSIONS}.get(name)
+    if versions is None:
+        versions = {VIEWS[name][0]: VIEWS[name][1]}
     text = original.decode("utf-8")
     for digest, edits in versions.items():
         clean = text
@@ -247,13 +281,15 @@ def patch(name: str, original: bytes) -> bytes:
 def install(desktop: Path) -> None:
     root = desktop.resolve(strict=True) / "src"
     views = root / "app/messaging"
-    assets = {views / COMPONENT: COMPONENT, **{root / 'app/routines' / name: name for name in ROUTINE_FILES}}
-    targets = [views / name for name in EXPECTED] + [root / name for name in (*VIEWS, _SHEET)] + list(assets)
+    assets = {views / name: name for name in MESSAGING_FILES}
+    assets.update({root / 'app/routines' / name: name for name in ROUTINE_FILES})
+    patches = (*VIEWS, _SHEET, _SIDEBAR, _SNAPSHOT)
+    targets = [views / name for name in EXPECTED] + [root / name for name in patches] + list(assets)
     if any(dest.is_symlink() or dest.parent.resolve(strict=True) != dest.parent for dest in targets):
         raise SystemExit("Refusing to write through symlinks")
     # Validate the entire patch set before writing any file.
     changes = {views / name: patch(name, (views / name).read_bytes()) for name in EXPECTED}
-    changes.update({root / name: update_view(name, (root / name).read_bytes()) for name in (*VIEWS, _SHEET)})
+    changes.update({root / name: update_view(name, (root / name).read_bytes()) for name in patches})
     for dest, name in assets.items():
         source = Path(__file__).with_name(name).read_bytes()
         if dest.exists() and dest.read_bytes() != source:
