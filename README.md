@@ -2,7 +2,7 @@
 
 把原生微信接入 Hermes 的个人助手通道。手机保留微信登录态并执行原生收发，Hermes 继续管理模型、工具、记忆、会话和例行任务。两端通过局域网直连，手机服务使用 SQLite 持久化事件、任务和回执。
 
-**当前基线**为手机 Hook `0.8.2`、微信 `8.0.81 / 3240`、协议 `1.0.0-draft.9` 和 [Hermes 配套插件](extensions/wechat-native/)。验证设备为一加 13 的分身用户 `999`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
+**当前基线**为手机 Hook 和守护进程 `0.8.3`、微信 `8.0.81 / 3240`、协议 `1.0.0-draft.9` 和 [Hermes 配套插件](extensions/wechat-native/)。验证设备为一加 13 的分身用户 `999`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
 
 [使用与权限](docs/features.md) · [手机配对](docs/pairing-080.md) · [构建与部署](docs/DEPLOY.md) · [接口协议](protocol/README.md) · [架构评审稿](docs/baseline/wechat-mobile-architecture-8081.md)
 

@@ -66,7 +66,10 @@ final class NativeText {
             throw new IllegalStateException("text_arguments_changed");
         }
 
-        Object action = onMain(job, () -> build.invoke(args));
+        Object action = onMain(job, () -> {
+            job.beginSubmission();
+            return build.invoke(args);
+        });
         long id = action == null ? 0 : localId.getLong(action);
         if (id <= 0) throw new IllegalStateException("text_id_missing");
         job.record(id); // IPC belongs on the worker. Never recreate the row on a lost response.

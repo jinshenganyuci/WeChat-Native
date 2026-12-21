@@ -10,6 +10,76 @@ import (
 	"mobileprobe/internal/model"
 )
 
+func TestPreSubmitFailureRequiresClosedGateEvidence(t *testing.T) {
+	s, b, _ := setup(t)
+	for _, timeout := range []bool{false, true} {
+		key := fmt.Sprintf("pre-submit-timeout-%t", timeout)
+		req := request(b)
+		a := mustSubmit(t, s, key, req)
+		w := authorize(t, s, a)
+		r := model.Report{Binding: b, ActionID: a.ActionID, Permit: w.Permit, State: "failed", ReasonCode: ReasonPreSubmitFailed}
+		for _, mutate := range []func(*model.Report){
+			func(m *model.Report) { m.ReasonCode = "" },
+			func(m *model.Report) { m.State = "unknown" },
+			func(m *model.Report) { m.NativeID = "123" },
+			func(m *model.Report) { m.Permit += "x" },
+			func(m *model.Report) { m.Binding.AccountID = "other" },
+		} {
+			bad := r
+			mutate(&bad)
+			if _, err := s.Report(bad); err == nil {
+				t.Fatal("invalid pre-submit proof accepted")
+			}
+		}
+		if timeout {
+			pending := r
+			pending.State, pending.ReasonCode = "unknown", "receipt_timeout"
+			if got, err := s.Report(pending); err != nil || got.State != "unknown" {
+				t.Fatal(got, err)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if got, err := s.Report(r); err != nil || got.State != "failed" || got.ReasonCode != ReasonPreSubmitFailed {
+				t.Fatal(got, err)
+			}
+		}
+		if got, replay, err := s.Submit(owner, key, req); err != nil || !replay || got.State != "failed" || got.ActionID != a.ActionID {
+			t.Fatal("failure reentered dispatch", got, replay, err)
+		}
+		if _, err := s.Prepare(b); !errors.Is(err, model.ErrNotFound) {
+			t.Fatal("failure became dispatchable", err)
+		}
+		if got, err := s.Permit(b, a.ActionID); err == nil || got.Permit != "" {
+			t.Fatal("failure received a second permit")
+		}
+		if _, err := s.LookupReconcile(owner, b, a.ActionID); !errors.Is(err, model.ErrNotFound) {
+			t.Fatal("failure became eligible for a native query", err)
+		}
+	}
+}
+
+func TestNativeRecordCannotBeReclassifiedAsPreSubmitFailure(t *testing.T) {
+	s, b, _ := setup(t)
+	a := mustSubmit(t, s, "known-native-record", request(b))
+	w := authorize(t, s, a)
+	r := model.Report{Binding: b, ActionID: a.ActionID, Permit: w.Permit, State: "unknown", NativeID: "123"}
+	if _, err := s.Report(r); err != nil {
+		t.Fatal(err)
+	}
+	bad := r
+	bad.State, bad.NativeID, bad.ReasonCode = "failed", "", ReasonPreSubmitFailed
+	if _, err := s.Report(bad); !errors.Is(err, model.ErrConflict) {
+		t.Fatal("pre-submit failure overrode a native record", err)
+	}
+	if got, err := s.LookupReconcile(owner, b, a.ActionID); err != nil || got.NativeID != r.NativeID || got.Action.State != "unknown" {
+		t.Fatal(got, err)
+	}
+	r.State = "sent"
+	if got, err := s.Report(r); err != nil || got.State != "sent" {
+		t.Fatal(got, err)
+	}
+}
+
 func TestLateReceiptChecksOriginalPermitAndNativeRecord(t *testing.T) {
 	s, b, _ := setup(t)
 	now := time.Now().UTC()

@@ -199,7 +199,8 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	}
 	s.power = "unverified"
 	log.Print("hook_bound_3240_999")
-	return reply{"op": "bound", "binding": b, "phase2": p.phase2, "voice_text": p.voiceText, "favorites": p.favorites != nil}, nil
+	return reply{"op": "bound", "binding": b, "phase2": p.phase2, "voice_text": p.voiceText,
+		"favorites": p.favorites != nil, "pre_submit_failure": true}, nil
 }
 
 func (p *peer) handle(ctx context.Context, m message) (reply, error) {

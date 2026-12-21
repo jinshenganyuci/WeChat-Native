@@ -55,7 +55,7 @@ final class NativeReceipt {
             case "text" -> type == 1 && job.text != null && !job.text.isEmpty()
                     && job.text.equals(message.getMethod("K1").invoke(row));
             case "image" -> type == 3 && imageMatches(job, id, serverId, sent);
-            case "native_gif" -> type == APP_EMOJI && gifMatches(job, appMessage(loader, row));
+            case "native_gif" -> gifMatches(job, type, row);
             case "file" -> type == APP_FILE && fileMatches(job, id, appMessage(loader, row), sent);
             case "video" -> type == 43 && NativeVideo.matches(job, id, serverId, sent);
             case "quote" -> (type == NativeInbox.APP_QUOTE || type == 49) && NativeQuote.matches(job, row);
@@ -89,12 +89,18 @@ final class NativeReceipt {
         return loader.loadClass("oz0.r").getMethod("v", String.class).invoke(null, xml);
     }
 
-    private static boolean gifMatches(NativeJob job, Object app) throws Exception {
-        if (app == null || job.file == null) return false;
-        Class<?> payload = job.loader.loadClass("oz0.r");
-        if (payload.getField("i").getInt(app) != 8) return false;
-        // WeChat uses MD5 as the emoji identifier. SHA-256 binds the staged GIF to the action.
-        String emojiId = (String) payload.getField("r").get(app);
+    private static boolean gifMatches(NativeJob job, int type, Object row) throws Exception {
+        if (job.file == null) return false;
+        String emojiId;
+        if (type == GalleryGif.TYPE) {
+            emojiId = GalleryGif.resourceKey(job.loader, row);
+        } else if (type == APP_EMOJI && job.receiptOnly()) {
+            // Read-only reconciliation of rows bound by 0.8.2 before the upgrade.
+            Object app = appMessage(job.loader, row);
+            Class<?> payload = job.loader.loadClass("oz0.r");
+            if (app == null || payload.getField("i").getInt(app) != 8) return false;
+            emojiId = (String) payload.getField("r").get(app);
+        } else return false;
         long size = job.file.length();
         if (emojiId == null || emojiId.length() != 32 || size <= 0 || size > NativeJob.MAX_MEDIA_BYTES)
             return false;
@@ -130,7 +136,7 @@ final class NativeReceipt {
         }
     }
 
-    private static boolean digestMatches(NativeJob job, InputStream in, long size, String emojiId)
+    static boolean digestMatches(NativeJob job, InputStream in, long size, String emojiId)
             throws IOException, GeneralSecurityException {
         MessageDigest sha = MessageDigest.getInstance("SHA-256");
         MessageDigest md5 = emojiId == null ? null : MessageDigest.getInstance("MD5");

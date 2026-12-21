@@ -59,8 +59,21 @@ public final class NativeJobTest {
         for (String kind : new String[]{"image", "native_gif", "video", "file", "quote", "text"}) {
             NativeJob.MediaRoute route = new NativeJob.MediaRoute(kind);
             route.beginSubmission();
+            assertTrue(route.submissionStarted());
+            assertFalse(route.closeBeforeSubmission());
             assertFalse(route.useFile());
             assertEquals(kind, route.selected());
+        }
+    }
+
+    @Test public void reportingPreSubmitFailureFencesEveryLaterInvocation() {
+        for (String kind : new String[]{"image", "native_gif", "video", "file", "quote", "text"}) {
+            NativeJob.MediaRoute route = new NativeJob.MediaRoute(kind);
+            assertTrue(route.closeBeforeSubmission());
+            assertTrue(route.closeBeforeSubmission());
+            assertFalse(route.submissionStarted());
+            assertFalse(route.useFile());
+            assertThrows(IOException.class, route::beginSubmission);
         }
     }
 

@@ -33,7 +33,7 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, voiceText, favorites;
+    private boolean phase2, voiceText, favorites, preSubmitFailure;
     private HookChannel link;
 
     CloneWorker(Context context,File pair,byte[] data) {
@@ -65,6 +65,7 @@ final class CloneWorker {
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
                         voiceText=phase2 && Boolean.TRUE.equals(result.opt("voice_text"));
                         favorites=Boolean.TRUE.equals(result.opt("favorites"));
+                        preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
                         binding=result.getJSONObject("binding");
                         require(account.equals(binding.getString("account_id")) && binding.getLong("binding_epoch")>0);
                         PowerLease.update(ctx,true);
@@ -326,11 +327,18 @@ final class CloneWorker {
             }
             Log.w(TAG,stage+" "+kind+" "+cause.getClass().getSimpleName()+" "+location);
         }
+        String reason="";
+        if(!query && job.closeBeforeSubmission() && preSubmitFailure) {
+            result="failed";
+            reason="pre_submit_failed";
+        } else if("unknown".equals(result)) {
+            reason=job.nativeId()>0?"pending_evidence":"native_id_missing";
+        }
         stage="record";
         identity();
-        report(id,permit,job.nativeId(),result,"unknown".equals(result)?
-                (job.nativeId()>0?"pending_evidence":"native_id_missing"):"");
-        Log.i(TAG,(query?"checked ":"submitted ")+kind+" "+result+" id_bound="+(job.nativeId()>0));
+        report(id,permit,job.nativeId(),result,reason);
+        Log.i(TAG,(query?"checked ":"send ")+kind+" "+result+" id_bound="+(job.nativeId()>0)
+                +" reason="+reason);
     }
 
     private File download(JSONObject task,String id,String sha,long limit) throws Exception {

@@ -4,19 +4,18 @@ package cc.nanci.hermes.m1.adapter;
 public final class Profile3240 {
     private Profile3240() {}
 
-    /** Bit order follows docs/baseline/wechat-8081-dexsql-evidence.json within each group. */
+    /** GIF bits are the gallery path/cache and send entry points, respectively. */
     public static String inspect(ClassLoader loader) {
-        char emojiImport = check(loader, "db2.h", "J", "java.lang.String",
-                "android.content.Context", "com.tencent.mm.opensdk.modelmsg.WXMediaMessage",
-                "java.lang.String");
-        char emojiPayload = check(loader, "com.tencent.mm.plugin.emoji.model.EmojiLogic", "s",
-                "void", "android.content.Context", "[B", "java.lang.String", "[B", "java.lang.String");
+        char gallery = check(loader, "db2.h", "I", "java.lang.String",
+                "android.content.Context", "java.lang.String");
+        char submit = check(loader, "db2.h", "a0", "void", "java.lang.String",
+                "com.tencent.mm.storage.emotion.EmojiInfo", "com.tencent.mm.storage.i9", "af5.d", "int");
         // N1 may rename a file. Only its declaration is inspected, even on a match.
         char attachment = check(loader, "com.tencent.mm.pluginsdk.model.app.e", "N1",
                 "com.tencent.mm.pluginsdk.model.app.d", "long", "java.lang.String");
         char source = check(loader, "tm.d8", "parseBuff", "void");
         char recipient = check(loader, "com.tencent.mm.storage.i9", "u2", "boolean", "java.lang.String");
-        return "sig3240 gif=" + emojiImport + emojiPayload + " file=" + attachment
+        return "sig3240 gif=" + gallery + submit + " file=" + attachment
                 + " at=" + source + recipient;
     }
 
@@ -36,6 +35,7 @@ public final class Profile3240 {
     private static Class<?> resolve(ClassLoader loader, String name) throws ClassNotFoundException {
         switch (name) {
             case "void": return void.class;
+            case "int": return int.class;
             case "long": return long.class;
             case "boolean": return boolean.class;
             default: return Class.forName(name, false, loader);

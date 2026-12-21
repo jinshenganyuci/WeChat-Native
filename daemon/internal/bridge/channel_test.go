@@ -158,6 +158,7 @@ type hookResponse struct {
 	VoiceText                             bool                  `json:"voice_text"`
 	QuoteMessageID                        string                `json:"quote_message_id"`
 	Favorites                             bool                  `json:"favorites"`
+	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`
 	Request                               nativeFavoriteRequest `json:"request"`
 }
 
@@ -297,6 +298,39 @@ func TestIPCAuthenticationAndBindingFence(t *testing.T) {
 	}
 	_, err = ipcExchange(third, hookCommand(b, "poll", ""))
 	rejected(t, err)
+}
+
+func TestIPCRecordsPreSubmitFailureWithoutNativeID(t *testing.T) {
+	l := startIPC(t, t.TempDir())
+	c := l.pair(t)
+	hello := message{Op: "hello", Account: strings.Repeat("c", 64), UID: 99910355, Build: 3240}
+	bound := exchange(t, c, hello, "bound")
+	if !bound.PreSubmitFailure {
+		t.Fatal("pre-submit failure support was not advertised")
+	}
+	b := bound.Binding
+	const client, key = "local-test", "pre-submit-failure"
+	r := sendRequest(b)
+	a, _, err := l.Submit(client, key, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, c, hookCommand(b, "poll", ""), "prepare")
+	report := hookCommand(b, "report", a.ActionID)
+	report.Permit = exchange(t, c, hookCommand(b, "permit", a.ActionID), "permit").Permit
+	report.State, report.Reason = "failed", ledger.ReasonPreSubmitFailed
+	bad := report
+	bad.Permit += "x"
+	exchange(t, c, bad, "denied")
+	if ack := exchange(t, c, report, "recorded"); ack.State != "failed" {
+		t.Fatal(ack)
+	}
+	if got, replay, err := l.Submit(client, key, r); err != nil || !replay || got.ReasonCode != report.Reason || got.State != "failed" {
+		t.Fatal(got, replay, err)
+	}
+	if _, err := l.Prepare(b); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("failure reentered dispatch", err)
+	}
 }
 
 func TestIPCLostReceiptReopenQueryAndReplay(t *testing.T) {

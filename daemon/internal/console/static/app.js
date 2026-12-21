@@ -18,6 +18,7 @@ const stages = {
 }
 const reasons = {
   pending_evidence: '微信尚未给出明确回执。', native_id_missing: '未取得微信消息编号，暂时无法补查。',
+  pre_submit_failed: '准备发送时失败，内容未交给微信发送。',
   receipt_timeout: '等待回执超时，仍有可能发送成功。', daemon_restart: '服务重启，需核对原始回执。',
   binding_changed: '微信账号发生变化，原任务已停止。', deadline: '超出发送时限。',
   dependency_failed: '前置任务未完成。', target_denied: '目标已不在授权范围内。',

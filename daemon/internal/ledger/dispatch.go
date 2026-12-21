@@ -169,6 +169,10 @@ func (s *Store) Permit(b model.Binding, id string) (model.Work, error) {
 	return work, err
 }
 
+// ReasonPreSubmitFailed proves the adapter closed its local submission gate
+// before invoking WeChat. A missing native ID alone proves nothing.
+const ReasonPreSubmitFailed = "pre_submit_failed"
+
 // Report is called only by the authenticated execution adapter. The adapter
 // verifies session, target, direction, content and native completion evidence.
 // Here the original permit and native record ID must also match. A native ID
@@ -178,9 +182,13 @@ func (s *Store) Report(r model.Report) (model.Action, error) {
 		(r.ReasonCode != "" && !keyPattern.MatchString(r.ReasonCode)) {
 		return model.Action{}, model.ErrInvalid
 	}
+	preSubmitFailed := r.ReasonCode == ReasonPreSubmitFailed
+	if preSubmitFailed && (r.State != "failed" || r.NativeID != "") {
+		return model.Action{}, model.ErrInvalid
+	}
 	switch r.State {
 	case "submitting", "sent", "failed":
-		if r.NativeID == "" {
+		if r.NativeID == "" && !preSubmitFailed {
 			return model.Action{}, model.ErrInvalid
 		}
 	case "unknown":
@@ -193,7 +201,7 @@ func (s *Store) Report(r model.Report) (model.Action, error) {
 			return model.Action{}, err
 		}
 		if subtle.ConstantTimeCompare([]byte(x.Permit), []byte(r.Permit)) != 1 ||
-			(x.NativeID != "" && r.NativeID != "" && x.NativeID != r.NativeID) {
+			(x.NativeID != "" && (preSubmitFailed || (r.NativeID != "" && x.NativeID != r.NativeID))) {
 			return model.Action{}, model.ErrConflict
 		}
 		old := x.Action.State

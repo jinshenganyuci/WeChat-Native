@@ -20,23 +20,35 @@ public final class NativeJob {
     }
 
     static final class MediaRoute {
+        private enum Submission { OPEN, STARTED, CLOSED }
+
         private final String requested;
         private String selected;
-        private boolean submitting;
+        private Submission submission = Submission.OPEN;
 
         MediaRoute(String kind) { selected = requested = kind; }
 
         synchronized String selected() { return selected; }
 
         synchronized boolean useFile() {
-            if (submitting || !isNativeMedia(selected)) return false;
+            if (submission != Submission.OPEN || !isNativeMedia(selected)) return false;
             selected = "file";
             return true;
         }
 
         synchronized void beginSubmission() throws IOException {
-            if (submitting) throw new IOException("already_submitting");
-            submitting = true;
+            if (submission != Submission.OPEN) throw new IOException("submission_unavailable");
+            submission = Submission.STARTED;
+        }
+
+        synchronized boolean submissionStarted() { return submission == Submission.STARTED; }
+
+        // A main-thread dispatch racing this decision must either win the
+        // same lock or lose permission to enter WeChat's submission path.
+        synchronized boolean closeBeforeSubmission() {
+            if (submission == Submission.STARTED) return false;
+            submission = Submission.CLOSED;
+            return true;
         }
 
         synchronized boolean matches(String rowKind, boolean receiptOnly) {
@@ -135,16 +147,24 @@ public final class NativeJob {
     }
 
     void record(long id) throws Exception {
-        if (id<=0 || localId!=0 || recorder==null) throw new IOException("unexpected native id");
+        if (id<=0 || localId!=0 || recorder==null || !route.submissionStarted()) {
+            throw new IOException("unexpected native id");
+        }
         localId=id;
         recorder.bind(id);
     }
 
     public long nativeId() { return localId; }
 
+    public boolean closeBeforeSubmission() {
+        return recorder != null && localId == 0 && route.closeBeforeSubmission();
+    }
+
     String selectedKind() { return route.selected(); }
 
-    boolean acceptsReceiptKind(String rowKind) { return route.matches(rowKind, recorder == null); }
+    boolean receiptOnly() { return recorder == null; }
+
+    boolean acceptsReceiptKind(String rowKind) { return route.matches(rowKind, receiptOnly()); }
 
     void beginSubmission() throws IOException { route.beginSubmission(); }
 
@@ -157,7 +177,7 @@ public final class NativeJob {
                 case "text" -> NativeText.send(this);
                 case "image" -> NativeImage.send(this);
                 case "file" -> NativeFile.send(this);
-                case "native_gif" -> NativeGif.send(this);
+                case "native_gif" -> GalleryGif.send(this);
                 case "video" -> NativeVideo.send(this);
                 case "quote" -> NativeQuote.send(this);
                 default -> throw new IOException("type");

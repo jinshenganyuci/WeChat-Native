@@ -98,7 +98,7 @@ final class Media3240 {
         return Arrays.equals(head, new byte[]{(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10}) ? "image/png" : null;
     }
 
-    private static Object manager(ClassLoader loader) throws Exception {
+    static Object manager(ClassLoader loader) throws Exception {
         Object service = loader.loadClass("dn5.n0").getMethod("c", Class.class)
                 .invoke(null, loader.loadClass("pa2.t"));
         return loader.loadClass("m70.h").getMethod("Rj").invoke(service);
@@ -123,7 +123,10 @@ final class Media3240 {
 
     static Source gif(ClassLoader loader, Object row, long type) throws Exception {
         Object manager = manager(loader);
-        Object emoji = sticker(loader, row, type, manager);
+        return gifSource(loader, manager, sticker(loader, row, type, manager));
+    }
+
+    static Source gifSource(ClassLoader loader, Object manager, Object emoji) throws Exception {
         if (emoji == null) throw new Missing("pending");
         Class<?> info = loader.loadClass(EMOJI);
         String group = (String) info.getMethod("getGroupId").invoke(emoji);
