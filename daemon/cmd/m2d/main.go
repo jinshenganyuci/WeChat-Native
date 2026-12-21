@@ -204,10 +204,14 @@ func run(parent context.Context) int {
 	store.ConfigureDelivery(func() ledger.DeliveryPolicy {
 		pin := ownerPin()
 		secret, _ := hexFile("delivery.key", 64)
-		// Only a separate local opt-in for this exact binding permits an
-		// external recipient. The isolated lab never provisions this file.
+		// Independent, binding-specific opt-ins. A room reply must never
+		// enable a proactive delivery or a reply to another sender.
 		external, ok := hexFile("delivery.external", 64)
-		return ledger.DeliveryPolicy{OwnerPin: pin, KeyHex: secret, AllowExternal: ok && pin == external}
+		room, roomOK := hexFile("reply.owner-room", 64)
+		return ledger.DeliveryPolicy{
+			OwnerPin: pin, KeyHex: secret, AllowExternal: ok && pin == external,
+			AllowOwnerRoomReplies: roomOK && pin == room,
+		}
 	})
 	// On a phone already using enrollment, never restore the old Hermes
 	// certificate merely because the enrollment state has become unreadable.
@@ -313,7 +317,7 @@ func run(parent context.Context) int {
 				// Each interface address has its own Host/Origin checks and a
 				// separate browser listener. It cannot authorize /v1 calls.
 				panel, err := console.New(service, console.Config{Host: address, DataDir: dataDir,
-					NativePaired: creds.pluginPin != "", Version: "0.8.3", Media: files})
+					NativePaired: creds.pluginPin != "", Version: "0.8.4", Media: files})
 				if err != nil {
 					return nil, err
 				}

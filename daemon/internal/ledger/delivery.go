@@ -14,11 +14,12 @@ import (
 )
 
 // DeliveryPolicy is a snapshot of the phone's private deployment policy.
-// Neither the owner identity nor the external-recipient switch is set over HTTP.
+// The owner and both opt-ins are set locally, never over HTTP.
 type DeliveryPolicy struct {
-	OwnerPin      string
-	KeyHex        string
-	AllowExternal bool
+	OwnerPin              string
+	KeyHex                string
+	AllowExternal         bool
+	AllowOwnerRoomReplies bool
 }
 
 // ConfigureDelivery is installed once before the daemon starts serving.
@@ -35,12 +36,15 @@ func (s *Store) delivery() *DeliveryPolicy {
 	return &p
 }
 
+func (p *DeliveryPolicy) isOwner(b model.Binding, sender string) bool {
+	return hmac.Equal([]byte(p.OwnerPin), []byte(FavoriteOwner(b, sender)))
+}
+
 func (p *DeliveryPolicy) permitsTarget(r model.ActionRequest) bool {
 	if p.AllowExternal {
 		return true
 	}
-	return r.Target.Type == "contact" && (r.Target.ID == "filehelper" ||
-		hmac.Equal([]byte(p.OwnerPin), []byte(FavoriteOwner(r.Binding, r.Target.ID))))
+	return r.Target.Type == "contact" && (r.Target.ID == "filehelper" || p.isOwner(r.Binding, r.Target.ID))
 }
 
 var (
@@ -71,7 +75,7 @@ func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, ke
 	if client != model.NativeClient || r.Action != "send" || r.ReplyToEventID != "" ||
 		r.Content.Type == "quote" || r.Deadline.Nanosecond() != 0 || !keyPattern.MatchString(key) ||
 		!model.ValidPerson(d.OwnerID) || !digestPattern.MatchString(p.KeyHex) || !digestPattern.MatchString(d.Signature) ||
-		!hmac.Equal([]byte(p.OwnerPin), []byte(FavoriteOwner(r.Binding, d.OwnerID))) || !p.permitsTarget(r) {
+		!p.isOwner(r.Binding, d.OwnerID) || !p.permitsTarget(r) {
 		return model.ErrForbidden
 	}
 	self := target.Type == "contact" && (target.ID == d.OwnerID || target.ID == "filehelper")

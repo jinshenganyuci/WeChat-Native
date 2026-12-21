@@ -145,36 +145,55 @@ func (p *DeliveryPolicy) authorizeTarget(tx *sql.Tx, client, key string, r model
 		}
 		return "", model.ErrForbidden
 	}
-	if client != model.NativeClient || r.ReplyToEventID == "" || !p.permitsTarget(r) {
+	if client != model.NativeClient || r.ReplyToEventID == "" {
 		return "", model.ErrForbidden
 	}
-	sender := r.Target.ID
-	var quoteID string
-	if r.ReplyToEventID != "" {
-		var payload []byte
-		var sourceID string
-		err := tx.QueryRow(`SELECT e.data,i.message_id,i.sender FROM events e
-			JOIN incoming i USING(client,epoch,event_id)
-			WHERE e.client=? AND e.epoch=? AND e.event_id=?
-			AND e.kind='message' AND e.occurred>? AND e.occurred<=?`, client, r.Binding.Epoch, r.ReplyToEventID,
-			now.Add(-replyWindow).UnixNano(), now.UnixNano()).Scan(&payload, &sourceID, &sender)
-		if errors.Is(err, sql.ErrNoRows) {
+	sourceID, err := p.replySource(tx, client, r, now)
+	if err != nil || !quote {
+		return "", err
+	}
+	if !nativeMessageID(sourceID) {
+		return "", model.ErrForbidden
+	}
+	return sourceID, nil
+}
+
+func (p *DeliveryPolicy) replySource(tx *sql.Tx, client string, r model.ActionRequest, now time.Time) (string, error) {
+	if !p.permitsTarget(r) {
+		// A room reply needs its own local opt-in and an actual inbox row.
+		// nativeEvent rechecks the grant, watermark, age and native mention.
+		if !p.AllowOwnerRoomReplies || r.Target.Type != "room" {
+			return "", model.ErrForbidden
+		}
+		m, err := nativeEvent(tx, now, client, r.Binding, r.ReplyToEventID)
+		if errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
 			return "", model.ErrForbidden
 		}
 		if err != nil {
 			return "", err
 		}
-		var m model.Inbound
-		if json.Unmarshal(payload, &m) != nil || m.Conversation != r.Target || !eligible(m) ||
-			m.MessageID != sourceID || m.SenderID != sender {
+		if m.Conversation != r.Target || !p.isOwner(r.Binding, m.SenderID) {
 			return "", model.ErrForbidden
 		}
-		if quote {
-			if !nativeMessageID(sourceID) {
-				return "", model.ErrForbidden
-			}
-			quoteID = sourceID
-		}
+		return m.MessageID, nil
+	}
+	var payload []byte
+	var sourceID, sender string
+	err := tx.QueryRow(`SELECT e.data,i.message_id,i.sender FROM events e
+		JOIN incoming i USING(client,epoch,event_id)
+		WHERE e.client=? AND e.epoch=? AND e.event_id=?
+		AND e.kind='message' AND e.occurred>? AND e.occurred<=?`, client, r.Binding.Epoch, r.ReplyToEventID,
+		now.Add(-replyWindow).UnixNano(), now.UnixNano()).Scan(&payload, &sourceID, &sender)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", model.ErrForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+	var m model.Inbound
+	if json.Unmarshal(payload, &m) != nil || m.Conversation != r.Target || !eligible(m) ||
+		m.MessageID != sourceID || m.SenderID != sender {
+		return "", model.ErrForbidden
 	}
 	ok, err := allowed(tx, client, r.Binding.Epoch, sender)
 	if err != nil {
@@ -183,5 +202,5 @@ func (p *DeliveryPolicy) authorizeTarget(tx *sql.Tx, client, key string, r model
 	if !ok {
 		return "", model.ErrForbidden
 	}
-	return quoteID, nil
+	return sourceID, nil
 }
