@@ -10,6 +10,7 @@ import { $settingsScopeProfile } from '@/store/settings-scope'
 import WechatNative, { useWechatNativeSetup, needsWechatNativeSetup } from './WechatNative'
 
 const api = vi.fn()
+const updates = vi.fn()
 const rest = vi.fn()
 const restart = vi.fn()
 const watch = vi.fn()
@@ -18,7 +19,8 @@ vi.mock('@/api/client', async () => {
   const { atom } = await import('nanostores')
   return {
     $apiRequestScope: atom({ connectionId: 'test-a', profile: 'default' }),
-    hermesApiAs: (...args: unknown[]) => api(...args)
+    hermesApiAs: (owner: unknown, request: { path: string }) => request.path.startsWith(updatePrefix)
+      ? updates(owner, request) : api(owner, request)
   }
 })
 vi.mock('@/api/plugins', () => ({ pluginRest: (...args: unknown[]) => rest(...args) }))
@@ -49,6 +51,12 @@ const exampleAddress = '192.0.2.34'
 const exampleToken = 'fake-once-token'
 const paired = { ...needsPairing, paired: true, endpoint: exampleAddress, account_id: 'dummy_account', managed: true, enabled: true }
 const statusPath = '/api/plugins/wechat_native/pairing'
+const updatePrefix = '/api/plugins/wechat_native/updates/'
+const installed = { current: '0.13.0', builtin: '0.13.0', running: '0.13.0', state: 'current' }
+const available = { ...installed, available: '0.13.1', revision: 'd'.repeat(40), state: 'available' }
+const pending = { ...installed, current: '0.13.1', previous: '0.13.0', restart_started: true, state: 'pending' }
+const staged = { ...installed, current: '0.13.1', previous: '0.13.0', state: 'staged', message: '版本已暂存，消息网关下次启用时生效。' }
+const upgraded = { ...installed, current: '0.13.1', previous: '0.13.0', running: '0.13.1' }
 
 function setOwner(connectionId: string, profile = 'default') {
   const settings = $settingsScopeProfile as WritableAtom<string>
@@ -73,6 +81,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   setOwner('test-a')
   api.mockResolvedValue(needsPairing)
+  updates.mockResolvedValue(installed)
   rest.mockResolvedValue({
     owner_dm_only: true, online: true, admin: '', profile: 'default', profiles: ['default'], bindings: []
   })
@@ -277,6 +286,156 @@ describe('WeChat Native App pairing', () => {
   })
 })
 
+describe('WeChat Native version management', () => {
+  async function check() {
+    fireEvent.click(await screen.findByRole('button', { name: '检查更新' }))
+  }
+
+  it('only reads local status on open and installs the exact checked revision once', async () => {
+    updates.mockResolvedValueOnce(installed).mockResolvedValueOnce(available).mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(upgraded)
+    render(<WechatNative />)
+    await screen.findByText('运行中 v0.13.0')
+    expect(updates.mock.calls).toHaveLength(1)
+    await check()
+    const button = await screen.findByRole('button', { name: '升级微信插件' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    await screen.findByText('插件 v0.13.1 已生效。')
+    expect(screen.getByText('运行中 v0.13.1')).toBeTruthy()
+    expect(screen.getByText('镜像内置 v0.13.0')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '回滚到 v0.13.0' })).toBeTruthy()
+    expect(updates.mock.calls.map(([owner, req]) => [owner.connectionId, owner.profile, req.method,
+      req.path.slice(updatePrefix.length), req.body])).toEqual([
+      ['test-a', 'default', 'GET', 'status?profile=default', undefined],
+      ['test-a', 'default', 'POST', 'check?profile=default', {}],
+      ['test-a', 'default', 'POST', 'install?profile=default', { expected: '0.13.0', revision: available.revision }],
+      ['test-a', 'default', 'GET', 'status?profile=default', undefined]
+    ])
+    expect(watch).toHaveBeenCalledWith({ connectionId: 'test-a', profile: 'default' })
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('keeps rollback accessible before pairing and uses the native restart only when needed', async () => {
+    updates.mockResolvedValueOnce(upgraded).mockResolvedValueOnce({
+      ...installed, state: 'pending', running: upgraded.current, restart_started: false
+    }).mockResolvedValueOnce({ ...installed, state: 'rolled_back' })
+    render(<WechatNative />)
+    await screen.findByLabelText('一次性配对 Token')
+    fireEvent.click(await screen.findByRole('button', { name: '回滚到 v0.13.0' }))
+    await screen.findByText('已回滚，当前运行 v0.13.0。')
+    expect(updates).toHaveBeenNthCalledWith(2, { connectionId: 'test-a', profile: 'default' }, expect.objectContaining({
+      path: updatePrefix + 'rollback?profile=default', method: 'POST', body: { expected: '0.13.1' }
+    }))
+    expect(restart).toHaveBeenCalledWith({ connectionId: 'test-a', profile: 'default' })
+    expect(watch).not.toHaveBeenCalled()
+  })
+
+  it('keeps a stopped gateway staged version reversible without restarting it', async () => {
+    updates.mockResolvedValueOnce(staged).mockResolvedValueOnce({ ...installed, state: 'rolled_back' })
+    render(<WechatNative />)
+    await screen.findByText('版本已暂存，消息网关下次启用时生效。')
+    expect(screen.getByRole('button', { name: '检查更新' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '回滚到 v0.13.0' }))
+    await screen.findByText('已回滚，当前运行 v0.13.0。')
+    expect(restart).not.toHaveBeenCalled()
+    expect(updates.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST', 'GET'])
+  })
+
+  it('does not offer an incompatible update or install a malformed release', async () => {
+    updates.mockResolvedValueOnce(installed).mockResolvedValueOnce({
+      ...available, state: 'image_required', message: '此版本更新了 WebUI 和定时适配。'
+    }).mockResolvedValueOnce({ ...available, revision: 'main' })
+    render(<WechatNative />)
+    await check()
+    await screen.findByText('本次需要更新 Docker 镜像。')
+    expect(screen.getByText(/更新了 WebUI/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '升级微信插件' })).toBeNull()
+    await check()
+    await screen.findByText('暂时无法确认插件状态。请稍后刷新。')
+    expect(screen.queryByRole('button', { name: '升级微信插件' })).toBeNull()
+    expect(updates.mock.calls).toHaveLength(3)
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('never treats an accepted restart as success when the loader reports an automatic recovery', async () => {
+    updates.mockResolvedValueOnce(installed).mockResolvedValueOnce(available).mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce({ ...installed, state: 'rolled_back' })
+    render(<WechatNative />)
+    await check()
+    fireEvent.click(await screen.findByRole('button', { name: '升级微信插件' }))
+    await screen.findByText('新版未能启动，插件已自动回退。')
+    expect(screen.getByText('运行中 v0.13.0')).toBeTruthy()
+    expect(screen.queryByText(/已生效/)).toBeNull()
+  })
+
+  it('keeps checking until the runtime reports the expected version and never repeats the write', async () => {
+    vi.useFakeTimers()
+    try {
+      updates.mockResolvedValueOnce(installed).mockResolvedValueOnce(available).mockResolvedValueOnce(pending)
+        .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(pending).mockResolvedValueOnce(upgraded)
+      render(<WechatNative />)
+      await act(async () => {})
+      fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
+      await act(async () => {})
+      fireEvent.click(screen.getByRole('button', { name: '升级微信插件' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(screen.queryByText(/已生效/)).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(screen.getByText('插件 v0.13.1 已生效。')).toBeTruthy()
+      expect(updates.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(2)
+      expect(watch).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reads back status after a lost installation response without exposing transport data', async () => {
+    updates.mockResolvedValueOnce(installed).mockResolvedValueOnce(available)
+      .mockRejectedValueOnce(Object.assign(new Error(exampleToken), {
+        body: JSON.stringify({ detail: '插件包校验失败。', token: exampleToken })
+      })).mockResolvedValueOnce(installed)
+    const { container } = render(<WechatNative />)
+    await check()
+    fireEvent.click(await screen.findByRole('button', { name: '升级微信插件' }))
+    await screen.findByText('插件包校验失败。')
+    expect(container.textContent).not.toContain(exampleToken)
+    expect(updates.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'POST', 'POST', 'GET'])
+    expect(screen.queryByRole('button', { name: '升级微信插件' })).toBeNull()
+    expect(restart).not.toHaveBeenCalled()
+  })
+
+  it('drops stale install responses when switching connections or profiles', async () => {
+    let finish: (value: typeof pending) => void = () => {}
+    updates.mockResolvedValueOnce(installed).mockResolvedValueOnce(available)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    render(<WechatNative />)
+    await check()
+    fireEvent.click(await screen.findByRole('button', { name: '升级微信插件' }))
+    setOwner('test-b')
+    await act(async () => finish(pending))
+    await screen.findByText('运行中 v0.13.0')
+    expect(watch).not.toHaveBeenCalled()
+    expect(restart).not.toHaveBeenCalled()
+    expect(updates).toHaveBeenLastCalledWith({ connectionId: 'test-b', profile: 'default' }, expect.objectContaining({
+      path: updatePrefix + 'status?profile=default', method: 'GET'
+    }))
+    setOwner('test-b', 'friend')
+    expect(screen.queryByRole('region', { name: '微信插件' })).toBeNull()
+    expect(updates.mock.calls).toHaveLength(4)
+  })
+
+  it('offers manual recovery for an interrupted activation and does not repeat an install', async () => {
+    updates.mockResolvedValueOnce(pending).mockResolvedValueOnce(upgraded)
+    render(<WechatNative />)
+    fireEvent.click(await screen.findByRole('button', { name: '重新应用插件' }))
+    await screen.findByText('插件 v0.13.1 已生效。')
+    expect(restart).toHaveBeenCalledTimes(1)
+    expect(watch).not.toHaveBeenCalled()
+    expect(updates.mock.calls.map(([, req]) => req.method)).toEqual(['GET', 'GET'])
+  })
+})
+
 const deliveryPolicyPath = '/api/plugins/wechat_native/delivery/policy?profile=default'
 const editableDelivery = { enabled: false, editable: true, binding_token: 'a'.repeat(64) }
 
@@ -287,6 +446,16 @@ function openDelivery() {
 }
 
 describe('WeChat Native external delivery setting', () => {
+  it('separates owner group access from the friend opt-in switch', async () => {
+    api.mockResolvedValueOnce(paired)
+    rest.mockResolvedValueOnce({
+      owner_dm_only: false, friends_enabled: false, online: true,
+      admin: 'demo', profile: 'default', profiles: ['default'], bindings: []
+    })
+    render(<WechatNative />)
+    await screen.findByText('当前仅管理员可私聊或在群里 @ 机器人。')
+    expect(screen.queryByText('当前仅回复管理员私聊。')).toBeNull()
+  })
   it('toggles direct delivery for the current binding without an extra confirmation', async () => {
     const enabled = { ...editableDelivery, enabled: true, binding_token: 'b'.repeat(64) }
     api.mockResolvedValueOnce(paired).mockResolvedValueOnce(editableDelivery)
@@ -300,7 +469,7 @@ describe('WeChat Native external delivery setting', () => {
     expect(toggle.getAttribute('aria-checked')).toBe('false')
     expect(screen.getByText(/你本人在 Hermes 桌面端或网页版.*默认智能体.*直接发送消息或文件/)).toBeTruthy()
     expect(screen.getByText(/一次性或周期定时任务.*自动投递结果.*满足条件时调用微信工具或 MCP 发送.*无需逐次确认/)).toBeTruthy()
-    expect(screen.getByText(/管理员微信私聊可直接操作.*好友、群成员和其他智能体无权代发/)).toBeTruthy()
+    expect(screen.getByText(/管理员可以私聊机器人.*群里 @ 机器人.*其他群成员、好友和独立智能体无权代发/)).toBeTruthy()
     expect(screen.getByText(/手机 App 的「Hermes 配对」.*当前绑定.*主动外发授权/)).toBeTruthy()
     fireEvent.click(toggle)
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))

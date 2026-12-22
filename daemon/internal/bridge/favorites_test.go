@@ -2,9 +2,13 @@ package bridge
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +16,83 @@ import (
 	"mobileprobe/internal/ledger"
 	"mobileprobe/internal/model"
 )
+
+func TestSignedOwnerFavoriteIPCDirectAndRevokedInFlight(t *testing.T) {
+	l := newFavoriteLab(t)
+	pin := ledger.FavoriteOwner(l.b, "alice")
+	l.ConfigureDelivery(func() ledger.DeliveryPolicy {
+		return ledger.DeliveryPolicy{OwnerPin: pin, KeyHex: strings.Repeat("61", 32), ActivePair: "test-pair"}
+	})
+	now := time.Now().Unix()
+	sign := func(action, key, kind, limit, text, origin, source string) model.FavoriteProof {
+		txt := sha256.Sum256([]byte(text))
+		mac := hmac.New(sha256.New, []byte(strings.Repeat("a", 32)))
+		mac.Write([]byte(strings.Join([]string{
+			"wn-favorites-v2", l.b.LedgerID, l.b.InstallationID, l.b.AccountID, strconv.FormatInt(l.b.Epoch, 10),
+			"alice", strconv.FormatInt(now, 10), action, key, origin, source, kind, "", limit, "", "",
+			hex.EncodeToString(txt[:]), "", "",
+		}, "\n")))
+		return model.FavoriteProof{OwnerID: "alice", Timestamp: now, Signature: hex.EncodeToString(mac.Sum(nil))}
+	}
+	q := model.FavoriteQuery{FavoriteProof: sign("query", "", "", "1", "", "", ""), Limit: 1}
+	req, result := l.start(t, "", q, model.FavoriteAdd{})
+	if req.Request.SenderID != "alice" || req.Request.Mode != "query" {
+		t.Fatal("verified owner not forwarded")
+	}
+	l.respond(t, req.ID, `{"items":[]}`, "recorded")
+	if page := <-result; page.err != nil || page.page.Binding != l.b {
+		t.Fatal("signed query failed", page.err)
+	}
+	a := model.FavoriteAdd{FavoriteProof: sign("add", "op1", "note", "0", "摘要", "", ""), Kind: "note", Text: "摘要"}
+	req, result = l.start(t, "op1", model.FavoriteQuery{}, a)
+	if req.Request.Mode != "add" || req.Request.SenderID != "alice" || req.Request.Text != a.Text {
+		t.Fatal("signed write missing native request")
+	}
+	l.respond(t, req.ID, `{"state":"synced","id":"7"}`, "recorded")
+	if added := <-result; added.err != nil || added.receipt.ID != "7" {
+		t.Fatal("signed write failed", added.err)
+	}
+	// A native mention, a follow-up with an attachment, then "收藏上一条".
+	after, _, gen, err := l.Inbox(l.b)
+	if err != nil || after != 11 {
+		t.Fatal("invalid IPC cursor", err)
+	}
+	room := model.Target{Type: "room", ID: "123@chatroom"}
+	created := time.Now().Add(-time.Second).UnixMilli()
+	items := []model.Inbound{
+		{LocalID: 12, MessageID: "1012", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "text",
+			Text: "@bot", CreatedMS: created, MentionsSelf: true, MentionsVerified: true, NativeMentions: []string{"bot"}},
+		{LocalID: 13, MessageID: "1013", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "image",
+			CreatedMS: created + 10, OwnerFollowup: "1012"},
+		{LocalID: 14, MessageID: "1014", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "text",
+			Text: "收藏上一条", CreatedMS: created + 20, OwnerFollowup: "1012"},
+	}
+	if err = l.AcceptInbox(l.b, after, gen, 14, items); err != nil {
+		t.Fatal(err)
+	}
+	page, err := l.Events(model.NativeClient, l.b, 1, 3)
+	if err != nil || len(page.Items) != 3 {
+		t.Fatal("owner follow-up not accepted", err)
+	}
+	origin, source := page.Items[2].EventID, page.Items[1].EventID
+	msg := model.FavoriteAdd{FavoriteProof: sign("add", "op2", "message", "0", "", origin, source),
+		Kind: "message", OriginEventID: origin, SourceEventID: source}
+	req, result = l.start(t, "op2", model.FavoriteQuery{}, msg)
+	if r := req.Request; r.Mode != "add" || r.Target != room.ID || r.LocalID != 13 || r.MessageID != "1013" ||
+		r.SenderID != "alice" || r.OwnerFollowup != "1012" {
+		t.Fatal("owner follow-up lost its native source")
+	}
+	l.respond(t, req.ID, `{"state":"synced","id":"8"}`, "recorded")
+	if added := <-result; added.err != nil || added.receipt.ID != "8" {
+		t.Fatal("owner follow-up write failed", added.err)
+	}
+	req, result = l.start(t, "", q, model.FavoriteAdd{})
+	l.ConfigureFavorites(nil)
+	l.respond(t, req.ID, `{"items":[]}`, "denied")
+	if page := <-result; !errors.Is(page.err, model.ErrForbidden) || page.page.Items != nil {
+		t.Fatal("signed query returned after revocation", page.err)
+	}
+}
 
 type favoriteLab struct {
 	*ipcLab

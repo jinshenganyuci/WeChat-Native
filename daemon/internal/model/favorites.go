@@ -9,8 +9,25 @@ import (
 	"unicode/utf8"
 )
 
+// FavoriteProof authenticates a structured operation on the current binding.
+// Only the original private-event API can omit the complete proof.
+type FavoriteProof struct {
+	OwnerID   string `json:"owner_id,omitempty"`
+	Timestamp int64  `json:"timestamp,omitempty"`
+	Signature string `json:"signature,omitempty"`
+}
+
+func (p FavoriteProof) valid(origin string) bool {
+	if p == (FavoriteProof{}) {
+		return favoriteEventID.MatchString(origin)
+	}
+	return ValidPerson(p.OwnerID) && p.Timestamp > 0 && favoriteSignature.MatchString(p.Signature) &&
+		(origin == "" || favoriteEventID.MatchString(origin))
+}
+
 type FavoriteQuery struct {
-	OriginEventID string `json:"origin_event_id"`
+	FavoriteProof
+	OriginEventID string `json:"origin_event_id,omitempty"`
 	Q             string `json:"q,omitempty"`
 	Kind          string `json:"kind,omitempty"`
 	Limit         int    `json:"limit,omitempty"`
@@ -19,7 +36,8 @@ type FavoriteQuery struct {
 }
 
 type FavoriteAdd struct {
-	OriginEventID string `json:"origin_event_id"`
+	FavoriteProof
+	OriginEventID string `json:"origin_event_id,omitempty"`
 	Kind          string `json:"kind"`
 	Text          string `json:"text,omitempty"`
 	URL           string `json:"url,omitempty"`
@@ -50,9 +68,10 @@ type FavoriteReceipt struct {
 }
 
 var (
-	favoriteEventID = regexp.MustCompile(`^[a-f0-9]{48}$`)
-	favoriteCursor  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
-	favoriteKey     = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
+	favoriteEventID   = regexp.MustCompile(`^[a-f0-9]{48}$`)
+	favoriteSignature = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	favoriteCursor    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+	favoriteKey       = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,128}$`)
 )
 
 func FavoriteID(id string) bool {
@@ -91,7 +110,7 @@ func favoriteURL(s string) bool {
 }
 
 func (q FavoriteQuery) Valid() bool {
-	if !favoriteEventID.MatchString(q.OriginEventID) {
+	if !q.FavoriteProof.valid(q.OriginEventID) {
 		return false
 	}
 	if q.ID != "" {
@@ -103,7 +122,7 @@ func (q FavoriteQuery) Valid() bool {
 }
 
 func (a FavoriteAdd) Valid() bool {
-	if !favoriteEventID.MatchString(a.OriginEventID) {
+	if !a.FavoriteProof.valid(a.OriginEventID) {
 		return false
 	}
 	switch a.Kind {

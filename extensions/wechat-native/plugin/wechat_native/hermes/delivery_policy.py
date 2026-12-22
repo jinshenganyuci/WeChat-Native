@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 
 from ..core.access import AccessError, _person
@@ -22,6 +23,17 @@ _HEX = re.compile(r"[0-9a-f]{64}")
 
 class PolicyError(RuntimeError):
     pass
+
+
+TARGET_POLICY_CODES = frozenset({
+    "delivery_policy_disabled", "delivery_policy_changed", "delivery_policy_unavailable",
+})
+
+
+class TargetPolicyError(AccessError):
+    def __init__(self, code, detail):
+        self.code = code
+        super().__init__(detail)
 
 
 def _digest(value):
@@ -85,7 +97,7 @@ def _view(context, record):
     }
 
 
-_UNAVAILABLE = (AccessError, AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError)
+_UNAVAILABLE = (AccessError, AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
 
 
 def snapshot(service, *, binding_token=None, enabled=None):
@@ -124,21 +136,52 @@ def snapshot(service, *, binding_token=None, enabled=None):
         raise PolicyError("delivery_policy_unavailable") from None
 
 
-def external_allowed(service, owner):
+def _require_external(service, owner):
     configured = os.environ.get(_ENV)
     if configured is not None:
-        return configured == "confirmed"
-    if service is None:
-        return False
+        if configured == "confirmed":
+            return
+        if configured == "owner_only":
+            raise TargetPolicyError("delivery_policy_disabled", "WN_DELIVERY_SCOPE 已限制为管理员本人和文件传输助手。")
+        raise TargetPolicyError("delivery_policy_unavailable", "WN_DELIVERY_SCOPE 配置无效，需使用 confirmed 或 owner_only。")
     try:
         path = files._directory(service.root) / _FILENAME
         record = _saved(path)
         scope = _context(service, owner)[1]
-        return record is None or (record["enabled"] and record["scope"] == scope)
+    except PolicyError as exc:
+        if str(exc) == "delivery_policy_changed":
+            raise TargetPolicyError("delivery_policy_changed", "手机配对或管理员绑定已变化，请检查当前配对。") from None
+        raise TargetPolicyError("delivery_policy_unavailable", "无法核实微信主动外发设置，请检查配对与设置文件。") from None
     except _UNAVAILABLE:
+        raise TargetPolicyError("delivery_policy_unavailable", "无法读取微信主动外发设置，请检查配对与设置文件。") from None
+    if record is not None:
+        if record["scope"] != scope:
+            raise TargetPolicyError("delivery_policy_changed", "外发设置属于之前的配对或管理员，请在当前配对下重新设置。")
+        if not record["enabled"]:
+            raise TargetPolicyError("delivery_policy_disabled", "本配对的主动外发已关闭，目标限管理员本人和文件传输助手。")
+
+
+def external_allowed(service, owner):
+    try:
+        _require_external(service, owner)
+        return True
+    except AccessError:
         return False
 
 
+def require_target(owner: str, target: str, *, service=None) -> None:
+    if not _person(owner):
+        raise AccessError("当前管理员微信 ID 无效。")
+    if target in (owner, "filehelper"):
+        return
+    if not isinstance(target, str) or not (_person(target) or _ROOM.fullmatch(target)):
+        raise AccessError("无效的微信好友或群 ID。")
+    _require_external(service, owner)
+
+
 def sandbox_allows(owner: str, target: str, *, service=None) -> bool:
-    return bool(_person(owner) and isinstance(target, str) and (target in (owner, "filehelper") or
-                ((_person(target) or _ROOM.fullmatch(target)) and external_allowed(service, owner))))
+    try:
+        require_target(owner, target, service=service)
+        return True
+    except AccessError:
+        return False

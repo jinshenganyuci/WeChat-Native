@@ -303,12 +303,46 @@ class PhoneTests(unittest.TestCase):
 
     def test_new_phone_capabilities_are_advertised_individually(self):
         ready = {"binding": BINDING, **BINDING, "service": "ready", "hook": "ready"}
-        for kind in ("room_mention_batch", "room_mention_cron", "owner_dm_direct"):
+        for kind in ("room_mention_batch", "room_mention_cron", "owner_dm_direct", "owner_room_direct"):
             item = {"name": kind, "direction": "send", "enabled": True}
             self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [item]})]
             with self.assertRaises(PhoneError):
                 self.phone.require_capability(kind, "receive")
             self.assertEqual(self.phone.require_capability(kind, "send"), item)
+        for direction in ("read", "send"):
+            item = {"name": "favorites_owner", "direction": direction, "enabled": True}
+            self.conn.getresponse.side_effect = [Reply(ready), Reply({"binding": BINDING, "items": [item]})]
+            self.assertEqual(self.phone.require_capability("favorites_owner", direction), item)
+
+    def test_room_direct_requires_the_original_event_and_proof_including_for_self(self):
+        proof = dict(channel="owner_room", owner_id="wxid_owner", confirmation="b"*64,
+                     origin_event_id="a"*48, secret=bytes([161])*32)
+        req = {"action": "send", "binding": BINDING, "target": {"type": "contact", "id": "wxid_owner"},
+               "content": {"type": "text", "text": "自己"}, "deadline": "2027-01-15T08:00:00+00:00"}
+        for invalid in ({"origin_event_id": ""}, {"origin_event_id": "a"*47}, {"confirmation": ""}):
+            with self.assertRaises(PhoneError):
+                self.phone.submit_delivery("key", req, **{**proof, **invalid})
+        self.conn.request.assert_not_called()
+        mention = dict(req, target={"type": "room", "id": "123@chatroom"}, offline_policy="reject",
+                       content={"type": "mention", "text": "@甲\u2005@乙\u2005", "member_ids": ["wxid_a", "wxid_b"]})
+        for request in (req, mention):
+            self.reply(ACTION, status=202)
+            self.assertEqual(self.phone.submit_delivery("key", request, **proof), ACTION)
+            _, body = self.request("POST", "actions", bound=False)
+            result = json.loads(body)
+            self.assertEqual(result["delivery"]["channel"], "owner_room")
+            self.assertEqual(result["delivery"]["origin_event_id"], proof["origin_event_id"])
+            self.assertEqual(result["delivery"]["confirmation"], proof["confirmation"])
+
+    def test_stable_phone_errors_on_directory_replies_and_uploads(self):
+        for call, status, code in ((lambda: self.phone.contacts(), 503, "wechat_not_ready"),
+                                   (lambda: self.phone.submit("reply", {}), 403, "target_denied"),
+                                   (lambda: self.phone._json("POST", "uploads"), 429, "media_cache_full"),
+                                   (lambda: self.phone._json("POST", "uploads"), 507, "insufficient_storage")):
+            self.reply({}, status=status).headers["X-Error-Code"] = code
+            with self.assertRaises(PhoneError) as err:
+                call()
+            self.assertEqual((err.exception.status, err.exception.code), (status, code))
 
     def test_only_public_phone_rejection_codes_are_returned_for_delivery(self):
         for header, expected in (("invalid_content", "invalid_content"), ("secret-raw-detail", "http")):
@@ -412,8 +446,11 @@ class PhoneTests(unittest.TestCase):
 
     def test_transcript_failure_never_retries_network_or_loses_cancellation(self):
         base = {"binding": BINDING, "event_id": EVENT["event_id"], "state": "pending"}
+        missing = Reply({}, 404)
+        missing.headers["X-Error-Code"] = "not_found"
         with patch("wechat_native.phone.time.sleep") as sleeping:
             for reply, expected in ((TimeoutError("secret"), "transport"),
+                                    (missing, "transcript_source_unavailable"),
                                     (Reply({**base, "state": "unavailable"}), "transcript_unavailable")):
                 self.transcript_wire(reply)
                 with self.assertRaises(PhoneError) as err:

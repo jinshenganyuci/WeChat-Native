@@ -18,9 +18,9 @@ import sqlite3
 import stat
 import threading
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 
-from .access import supported_message
+from .access import owner_followup, supported_message
 from .outbox import OUTBOUND_MEDIA_KINDS, Upload, prepare_parts, transient
 from .phone import Phone, PhoneError
 from .splitter import split_text
@@ -52,6 +52,14 @@ CREATE INDEX IF NOT EXISTS wn_work ON wn_inbox(scope,state,seq);
 """
 _TERMINAL = {"sent", "failed", "cancelled", "expired"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+# Match the phone ledger's replyWindow. An individual pending send still has
+# a much shorter deadline and rechecks its account and authorization before POST.
+REPLY_WINDOW = 7 * 86400
+
+
+class QuotedMedia(NamedTuple):
+    event: dict
+    allowed: Callable[[], bool]
 
 
 def _digest(*values) -> str:
@@ -74,7 +82,10 @@ def _inbound(event: dict) -> float:
             or not isinstance(target.get("id"), str) or data.get("mentions_all") is not False):
         return 0
     mentions = data.get("native_mentions")
-    if target.get("type") == "contact":
+    if "owner_followup" in data:
+        if not owner_followup(data):
+            return 0
+    elif target.get("type") == "contact":
         if (target["id"] != sender or data.get("mentions_self") is not False
                 or data.get("mentions_verified") is not False or mentions != []):
             return 0
@@ -95,7 +106,7 @@ def _inbound(event: dict) -> float:
     except (KeyError, AttributeError, ValueError, OverflowError, OSError):
         return 0
     now = time.time()
-    return created + 3600 if now - 3600 < created <= now + 60 else 0
+    return created + REPLY_WINDOW if now - REPLY_WINDOW < created <= now + 60 else 0
 
 
 def _private(path: Path) -> int:
@@ -240,7 +251,7 @@ class Pump:
         # Caller owns the transaction. Keep deduplication keys, discard message bodies.
         self.db.execute("""UPDATE wn_inbox SET state=?,raw=NULL,grant=NULL
                           WHERE scope=? AND seq=?""", (state, self.scope, seq))
-        self.db.execute("""UPDATE wn_outbox SET state='cancelled',body=NULL
+        self.db.execute("""UPDATE wn_outbox SET state='cancelled',body=NULL,due=NULL
                           WHERE scope=? AND seq=? AND state IN ('ready','quote_ready','upload')""", (self.scope, seq))
 
     def _current(self, row):
@@ -275,6 +286,53 @@ class Pump:
 
     def stage(self, event: dict, token: str, text: str) -> bool:
         return self.stage_parts(event, token, [{"type": "text", "text": text}])
+
+    def quoted_media(self, event: dict, token: str, *, owner: bool = False) -> QuotedMedia | None:
+        """Recover a previously admitted source, without keeping raw messages or scanning chats."""
+        data = event["data"]
+        ref = data.get("quoted")
+        if (data["kind"] != "quote" or not isinstance(ref, dict) or ref.get("available") is not True
+                or not isinstance(ref.get("kind"), str) or ref["kind"] not in OUTBOUND_MEDIA_KINDS
+                or not isinstance(ref.get("message_id"), str)
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", ref["message_id"])
+                or int(ref["message_id"]) >= 2**63 or not self.live_turn(event, token)):
+            return None
+        # The opaque event ID and sequence come from this binding's own ledger.
+        # Never interpret a quoted path, sender or event ID as a credential.
+        with self._guard:
+            if self._stopping():
+                return None
+            row = self.db.execute("""SELECT seq,event_id FROM wn_inbox WHERE scope=?
+                AND message_id=? AND seq<? AND expires>?""",
+                (self.scope, ref["message_id"], event["seq"], time.time())).fetchone()
+        if row is None:
+            return None
+        # Re-read exactly that event. Do not hold the writer lock across I/O,
+        # consume a stream position, handle a command or re-run the old turn.
+        page = self.phone.page(row["seq"] - 1, limit=1)
+        if page.get("binding") != self.binding or len(page["items"]) != 1:
+            return None
+        source = page["items"][0]
+        if (source.get("event_id") != row["event_id"] or source.get("seq") != row["seq"]
+                or source.get("binding") != self.binding or not _inbound(source)):
+            return None
+        original = source["data"]
+        if (original["message_id"] != ref["message_id"] or original["kind"] != ref["kind"]
+                or original["conversation"] != data["conversation"]):
+            return None
+        # A verified owner may resolve exact messages already admitted in
+        # that room. No other profile's cache or history is consulted.
+        cross_author = original["sender_id"] != data["sender_id"]
+        if cross_author and (not owner or data["conversation"]["type"] != "room"):
+            return None
+        grant = self.route(source)
+        if not grant or not cross_author and grant.partition(".")[0] != token.partition(".")[0]:
+            return None
+
+        def still_allowed():
+            return bool(_inbound(source) and self.route(source) == grant and self.live_turn(event, token))
+
+        return QuotedMedia(source, still_allowed) if still_allowed() else None
 
     def live_turn(self, event: dict, token: str) -> bool:
         """Authorize ephemeral feedback without ever consuming the final batch."""
@@ -377,7 +435,8 @@ class Pump:
         if self.phone.binding != self.binding:
             raise PhoneError(409, "binding_mismatch")
         row = self.db.execute("""SELECT o.*,i.expires FROM wn_outbox o JOIN wn_inbox i USING(scope,seq)
-            WHERE o.scope=? AND o.due<=? ORDER BY o.due LIMIT 1""", (self.scope, time.time())).fetchone()
+            WHERE o.scope=? AND o.due<=? AND o.state NOT IN ('ready','quote_ready','upload')
+            ORDER BY o.due LIMIT 1""", (self.scope, time.time())).fetchone()
         if row is None:
             return
         # Schedule *before* the call so a broken lookup cannot starve other rows.
@@ -400,15 +459,16 @@ class Pump:
             self._record(row, checked)
 
     def _next_part(self):
-        return self.db.execute("""SELECT i.*,o.part,o.idem,o.body,o.action,o.state AS part_state,
+        now = time.time()
+        return self.db.execute("""SELECT i.*,o.part,o.idem,o.body,o.action,o.probes,o.state AS part_state,
                 m.kind,m.path,m.filename,m.sha256,m.upload_id,m.attempts
             FROM wn_inbox i JOIN wn_outbox o USING(scope,seq)
             LEFT JOIN wn_media m ON o.idem=m.idem
-            WHERE i.scope=? AND i.state='sending' AND
+            WHERE i.scope=? AND i.state='sending' AND (o.due IS NULL OR o.due<=?) AND
                 (o.state IN ('ready','quote_ready') OR (o.state='upload' AND ? AND m.retry_at<=?))
             AND NOT EXISTS(SELECT 1 FROM wn_outbox p WHERE p.scope=o.scope AND p.seq=o.seq
                 AND p.part<o.part AND p.state!='sent') ORDER BY i.seq,o.part LIMIT 1""",
-            (self.scope, self._upload is None, time.time())).fetchone()
+            (self.scope, now, self._upload is None, now)).fetchone()
 
     def _collect_media(self):
         # A previous unknown part may still need days of receipt probes. Pending
@@ -467,7 +527,11 @@ class Pump:
             content = job.future.result()
         except Exception as exc:
             with self.db:
-                if transient(exc):
+                if isinstance(exc, PhoneError) and row["upload_id"] and exc.status in (404, 410):
+                    # No action has been submitted for this part yet. An expired
+                    # handle can be replaced by uploading the same snapshot.
+                    self.db.execute("UPDATE wn_media SET upload_id=NULL WHERE idem=?", (row["idem"],))
+                elif transient(exc):
                     retry = time.time() + min(60, 2 << min(row["attempts"], 5))
                     self.db.execute("""UPDATE wn_media SET attempts=attempts+1,retry_at=?
                         WHERE idem=?""", (min(retry, row["expires"]), row["idem"]))
@@ -505,18 +569,22 @@ class Pump:
         if self._stopping():
             return
         if content["type"] in ("video", "quote"):
-            # A failed read-only capability probe never consumes the one
-            # right to POST. Do not silently substitute text or a document.
+            # A preflight capability probe cannot have submitted an action.
+            # Only quote formatting is optional. Preserve the authenticated
+            # reply anchor, order, content and idempotency key on fallback.
             try:
                 self.phone.require_capability(content["type"], "send")
             except PhoneError as exc:
-                if exc.code == "unsupported_capability":
+                if exc.code != "unsupported_capability":
+                    raise
+                if content["type"] == "quote":
+                    content = {"type": "text", "text": content["text"]}
+                else:
                     with self.db:
                         self.db.execute("UPDATE wn_outbox SET state='rejected',body=NULL WHERE idem=?",
                                         (row["idem"],))
                         self._finish(row["seq"], "rejected")
                     return
-                raise
             if self._stopping() or not self._current(row):
                 return
         event = json.loads(row["raw"])
@@ -532,7 +600,17 @@ class Pump:
         try:
             action = self.phone.submit(row["idem"], request)
         except PhoneError as exc:
-            if exc.code == "http" and exc.status in {400, 401, 403, 409, 410, 422}:
+            if exc.retryable_rejection:
+                # The phone explicitly declined before registering an action.
+                # Keep the original binding, grant, content and operation key.
+                # Recheck the grant again before posting the same part.
+                retry = min(row["expires"], time.time() + min(60, 2 << min(row["probes"], 5)))
+                with self.db:
+                    self.db.execute("""UPDATE wn_outbox SET state=?,body=?,due=?,probes=probes+1
+                                    WHERE idem=? AND state='unknown' AND action IS NULL""",
+                                    (row["part_state"], row["body"], retry, row["idem"]))
+                return
+            if exc.rejected:
                 with self.db:
                     self.db.execute("UPDATE wn_outbox SET state='rejected',due=NULL WHERE idem=?", (row["idem"],))
                     self._finish(row["seq"], "rejected")

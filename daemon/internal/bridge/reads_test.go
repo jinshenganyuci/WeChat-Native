@@ -30,6 +30,28 @@ func fetchPage(l *ipcLab, b model.Binding, room, query, cursor string) <-chan di
 	return ch
 }
 
+func TestDirectoryPublicRoomNamesOnly(t *testing.T) {
+	p := &peer{}
+	request := &directoryCall{room: "123@chatroom", limit: 2}
+	items := json.RawMessage(`[
+		{"target":{"type":"contact","id":"wxid_a"},"is_friend":true,"nickname":"好友","room_nickname":"星河","remark":"内部","display_name":"内部"},
+		{"target":{"type":"contact","id":"wxid_b"},"is_friend":true,"nickname":"好友2","remark":"内部","display_name":"内部"}
+	]`)
+	result := p.readPage(request, message{Items: items})
+	if result.err != nil || len(result.page.Items) != 2 {
+		t.Fatal("bad room page", result.err)
+	}
+	first, next := result.page.Items[0], result.page.Items[1]
+	if first.DisplayName != "星河" || first.RoomNickname != "星河" || next.DisplayName != "好友2" ||
+		first.Remark != "" || next.Remark != "" {
+		t.Fatal("room labels must never contain private remarks")
+	}
+	request.room = ""
+	if p.readPage(request, message{Items: items}).err == nil {
+		t.Fatal("accepted a room-specific label in the global directory")
+	}
+}
+
 func TestDirectoryPairedPagination(t *testing.T) {
 	l := startIPC(t, t.TempDir())
 	c, b := connectNative(t, l, "a")
@@ -177,8 +199,17 @@ func TestPermitEchoAndRoomEvidence(t *testing.T) {
 	}
 	exchange(t, c, probe, "prepare")
 	exchange(t, c, hookCommand(b, "decline", "other"), "denied")
-	if got := exchange(t, c, hookCommand(b, "decline", declined.ActionID), "recorded"); got.State != "cancelled" {
+	refusal := hookCommand(b, "decline", declined.ActionID)
+	for _, invalid := range []string{"room_member_changed", "private reason"} {
+		refusal.Reason = invalid
+		exchange(t, c, refusal, "denied")
+	}
+	refusal.Reason = "not_a_friend"
+	if got := exchange(t, c, refusal, "recorded"); got.State != "cancelled" {
 		t.Fatal("unpermitted decline did not cancel the preparation")
+	}
+	if got, err := l.ByKey(model.NativeClient, b, "no-longer-friend"); err != nil || got.ReasonCode != "not_a_friend" {
+		t.Fatal("directory refusal confused with client cancellation", err)
 	}
 	a, _, err := l.Submit(model.NativeClient, "personal", req)
 	if err != nil {

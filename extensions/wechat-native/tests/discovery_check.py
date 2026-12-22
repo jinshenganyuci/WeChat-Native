@@ -41,7 +41,7 @@ async def check_mcp_owner(home, device):
     async with asyncio.timeout(90), stdio_client(server) as (read, write), ClientSession(read, write) as cli:
         await cli.initialize()
         assert {t.name for t in (await cli.list_tools()).tools} == {
-            'send', 'search', 'members', 'schedule', 'wechat_prepare_send', 'wechat_prepare_schedule'}
+            'send', 'search', 'members', 'schedule', 'favorites', 'wechat_prepare_send', 'wechat_prepare_schedule'}
         preview = await cli.call_tool("wechat_prepare_send", {"target": "文件传输助手", "text": "fixture message"})
         assert preview.structured_content["state"] == "draft", preview.structured_content
         assert "fixture message" not in str(preview) and grant['token'] not in str(preview)
@@ -116,7 +116,7 @@ def check(mode):
             assert Path(adapter.__file__).resolve() == builtin_root / 'hermes/adapter.py', adapter.__file__
         assert bool(registry.get_toolset_for_tool('wechat_favorites')) == active, mode
         assert bool(registry.get_toolset_for_tool('wechat_send')) == active, mode
-        for action in ('send', 'search', 'members', 'schedule'):
+        for action in ('send', 'search', 'members', 'schedule', 'favorites'):
             assert bool(registry.get_toolset_for_tool('mcp__wechat_native__' + action)) == active, mode
         if active:
             assert callable(entry.adapter_factory.file_new_session)

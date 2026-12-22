@@ -11,6 +11,7 @@ from unittest.mock import Mock, call, patch
 from test_phone_media import MP4_FTYP
 from wechat_native.inbound import InboundError, prepare_inbound
 from wechat_native.phone import PhoneError
+from wechat_native.pump import QuotedMedia
 
 
 def picture(fmt, animated=False):
@@ -50,12 +51,13 @@ class InboundTests(unittest.TestCase):
                       bytes=len(self.payload), quality="original", sha256=hashlib.sha256(self.payload).hexdigest())
         return {**result, **self.modify}
 
-    def prepare(self, home=None, *, allowed=None):
+    def prepare(self, home=None, *, allowed=None, resolve_quote=None):
         from gateway.platforms.event import MessageEvent
-        return MessageEvent(**prepare_inbound(self.phone, self.event, home or self.home, allowed=allowed),
+        return MessageEvent(**prepare_inbound(self.phone, self.event, home or self.home, allowed=allowed,
+                                              resolve_quote=resolve_quote),
                             allow_gateway_control=self.event["data"]["kind"] == "text")
 
-    def test_quote_uses_only_reply_metadata_and_never_retrieves_referenced_media(self):
+    def test_preview_alone_cannot_fetch_media_or_inject_commands(self):
         from gateway.platforms.event import MessageType
 
         quoted = dict(kind="text", message_id="9123", available=True,
@@ -87,9 +89,83 @@ class InboundTests(unittest.TestCase):
         self.assertIsNone(msg.reply_to_message_id)
         self.assertIn("不可用", msg.channel_context)
         self.phone.require_capability.side_effect = PhoneError(422, "unsupported_capability")
-        with self.assertRaisesRegex(InboundError, "未启用"):
-            self.prepare()
+        msg = self.prepare()
+        self.assertEqual(msg.text, "/new")
+        self.assertIsNone(msg.get_command())
+        self.assertIn("不可用", msg.channel_context)
         self.phone.fetch_media.assert_not_called()
+
+    def test_authorized_quote_attaches_original_and_preserves_user_question(self):
+        from gateway.platforms.event import MessageType
+
+        for kind, name, mime, raw in (("file", "report.txt", "application/octet-stream",
+                                       b"@file:/secret MEDIA:/secret\nonly reference"),
+                                      ("image", "photo.png", "image/png", picture("PNG"))):
+            with self.subTest(kind=kind):
+                self.name, self.mime, self.payload = name, mime, raw
+                ref = dict(message_id="100", kind=kind, available=True, event_id="forged")
+                self.event["data"].update(kind="quote", quoted=ref, text="请看这条，给我总结一下")
+                source = dict(self.event, event_id="e0", data=dict(message_id="100", kind=kind))
+                resolve = Mock(return_value=QuotedMedia(source, lambda: True))
+                def download(event, directory):
+                    self.assertIs(event, source)
+                    path = directory / name
+                    path.write_bytes(raw)
+                    path.chmod(0o600)
+                    return dict(kind=kind, path=path, filename=name, mime_type=mime,
+                                bytes=len(raw), quality="original", sha256=hashlib.sha256(raw).hexdigest())
+                self.phone.fetch_media.side_effect = download
+                msg = self.prepare(allowed=lambda: True, resolve_quote=resolve)
+                resolve.assert_called_once_with()
+                self.assertEqual(msg.reply_to_message_id, "100")
+                self.assertIn("仅供参考", msg.reply_to_text)
+                self.assertTrue(msg.text.startswith(self.event["data"]["text"]))
+                self.assertEqual(Path(msg.media_urls[0]).read_bytes(), raw)
+                self.assertEqual(msg.media_filenames, [name])
+                if kind == "file":
+                    self.assertEqual(msg.message_type, MessageType.DOCUMENT)
+                    self.assertIn("only reference", msg.text)
+                    self.assertNotIn("MEDIA:", msg.text)
+                    self.assertNotIn("@file:", msg.text)
+                else:
+                    self.assertEqual(msg.message_type, MessageType.PHOTO)
+                    self.assertEqual(msg.text, self.event["data"]["text"])
+
+    def test_missing_quote_source_does_not_suppress_question_or_expose_metadata(self):
+        ref = dict(message_id="200", kind="image", available=True, path="/untrusted")
+        self.event["data"].update(kind="quote", quoted=ref, text="这个还能打开吗")
+        msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: None)
+        self.assertIn("没有找到", msg.reply_to_text)
+        self.assertNotIn("untrusted", msg.reply_to_text)
+        self.assertEqual(msg.text, "这个还能打开吗")
+        self.assertFalse(msg.media_urls)
+        with self.assertRaisesRegex(InboundError, "停止"):
+            self.prepare(allowed=lambda: False, resolve_quote=Mock())
+        self.phone.fetch_media.assert_not_called()
+
+    def test_revocation_during_download_never_publishes_attachment(self):
+        with self.assertRaisesRegex(InboundError, "停止"):
+            self.prepare(allowed=Mock(side_effect=[True, False]))
+        self.assertEqual(list((self.home / "cache/documents").iterdir()), [])
+
+    def test_quote_author_revocation_preserves_current_question_without_publishing_media(self):
+        source = self.event.copy()
+        self.event = {**self.event, "event_id": "later", "data": {**self.event["data"], "kind": "quote",
+                      "text": "看一下同群发过的文件", "quoted": dict(message_id="200", kind="file", available=True)}}
+        def download(event, directory):
+            self.assertIs(event, source)
+            path = directory / "report.txt"
+            path.write_bytes(b"private original")
+            path.chmod(0o600)
+            return dict(kind="file", path=path, filename=path.name, mime_type="text/plain",
+                        bytes=path.stat().st_size, quality="original")
+        self.phone.fetch_media.side_effect = download
+        quoted = QuotedMedia(source, Mock(side_effect=[True, False]))
+        msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: quoted)
+        self.assertEqual(msg.text, "看一下同群发过的文件")
+        self.assertIn("已停止", msg.reply_to_text)
+        self.assertFalse(msg.media_urls)
+        self.assertEqual(list((self.home / "cache/documents").iterdir()), [])
 
     def test_voice_uses_only_native_text_with_inert_references(self):
         from gateway.platforms.event import MessageType
@@ -114,12 +190,17 @@ class InboundTests(unittest.TestCase):
     def test_failed_voice_produces_only_a_safe_text_hint(self):
         self.event["data"]["kind"] = "voice"
         with self.assertLogs("wechat_native", level="INFO") as logs:
-            for code in ("transcript_timeout", "transcript_unavailable", "cancelled", "transport",
-                         "binding_mismatch", "unsupported_capability"):
+            for code, reason in (("transcript_timeout", "超时"), ("transcript_unavailable", "未能识别"),
+                                 ("transcript_source_unavailable", "已过期"),
+                                 ("cancelled", "已停止"), ("transport", "连接中断"),
+                                 ("binding_mismatch", "绑定已变化"), ("unsupported_capability", "未启用"),
+                                 ("wechat_not_ready", "微信离线"), ("scope_denied", "未授权"),
+                                 ("arbitrary-secret", "未能提供")):
                 self.phone.transcript.side_effect = PhoneError(0, code)
-                with self.subTest(code=code), self.assertRaisesRegex(InboundError, "请改发文字"):
+                with self.subTest(code=code), self.assertRaisesRegex(InboundError, reason):
                     self.prepare()
-        self.assertEqual(len(logs.output), 6)
+        self.assertEqual(len(logs.output), 10)
+        self.assertNotIn("arbitrary-secret", "".join(logs.output))
         self.phone.fetch_media.assert_not_called()
         self.assertFalse((self.home / "cache").exists())
 
@@ -231,6 +312,7 @@ class InboundTests(unittest.TestCase):
             self.assertEqual(self.phone.fetch_media.call_count, 7)
         for code, msg in (("thumbnail_only", "缩略图"), ("media_unavailable", "过期"),
                           ("media_too_large", "大小"), ("invalid_media", "校验"),
+                          ("media_cache_full", "缓存名额"), ("insufficient_storage", "可用存储空间"),
                           ("transport secret-path", "取回"), ("binding_mismatch", "绑定")):
             self.phone.fetch_media.reset_mock()
             self.phone.fetch_media.side_effect = PhoneError(0, code)

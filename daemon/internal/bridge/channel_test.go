@@ -165,6 +165,8 @@ type hookResponse struct {
 	MemberIDs                             []string              `json:"member_ids"`
 	Active                                *bool                 `json:"active"`
 	Expires                               int64                 `json:"expires"`
+	OwnerWindow                           ledger.RoomWindow     `json:"owner_window"`
+	OwnerFollowup                         string                `json:"owner_followup"`
 	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`
 	Request                               nativeFavoriteRequest `json:"request"`
 }

@@ -39,7 +39,8 @@ def _scheduler_under_test():
     generated = builder["_generate"](source, builder["_SCHEDULER_EDITS"])
     functions = {}
     for name, host, wanted in (
-        ("cron/scheduler.py", scheduler, {"_base_cron_enabled_toolsets", "_resolve_cron_enabled_toolsets"}),
+        ("cron/scheduler.py", scheduler,
+         {"_base_cron_enabled_toolsets", "_resolve_cron_enabled_toolsets", "run_one_job", "_wn_run_one_job"}),
         ("cron/scheduler_prompt.py", scheduler_prompt, {"_build_job_prompt"}),
     ):
         tree = ast.parse(generated[name], filename=name)
@@ -71,7 +72,7 @@ class CronOverlayTests(unittest.TestCase):
         self.registry.start()
         self.addCleanup(self.registry.stop)
 
-    def seal(self, job, *, dashboard=False):
+    def seal(self, job, *, dashboard=False, updated_fields=None):
         self.assertEqual(getattr(jobs._jobs_lock_state, "depth", 0), 0)
         job["_wn_delivery"] = "test-marker"
 
@@ -91,16 +92,16 @@ class CronOverlayTests(unittest.TestCase):
         env = {"HERMES_SESSION_PLATFORM": "local", "HERMES_SESSION_CHAT_TYPE": "dm",
                "HERMES_SESSION_PROFILE": "default"}
 
-        def bind(candidate, *, dashboard):
+        def bind(candidate, *, dashboard, updated_fields=None):
             self.assertEqual(getattr(jobs._jobs_lock_state, "depth", 0), 0)
-            routines.bind(candidate, dashboard=dashboard)
+            routines.bind(candidate, dashboard=dashboard, updated_fields=updated_fields)
 
         self.verified.side_effect = bind
         with (patch.object(web, "_cron_profile_home", side_effect=lambda name: (name, self.home)),
               patch.object(service, "Service", return_value=owner),
               patch.object(proactive, "lookup") as lookup,
               patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
-              patch.object(routines.dispatch, "sandbox_allows", return_value=True),
+              patch.object(routines.dispatch, "require_target"),
               patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
                            hmac.digest(b"test only", data, hashlib.sha256).hex()),
               patch.object(routines.dispatch, "deliver") as send):
@@ -182,7 +183,7 @@ class CronOverlayTests(unittest.TestCase):
                 self.assertNotIn("_wn_tools", job)
         with patch.object(web, "_cron_profile_home", return_value=("friend", self.home)):
             web._call_cron_for_profile("friend", "update_job", job["id"], {"prompt": "微信发给同事"})
-        for key in ("_wn_tools", "_wn_delivery"):
+        for key in ("_wn_tools", "_wn_delivery", "_wn_manual", "_wn_claim"):
             with self.assertRaisesRegex(ValueError, "cannot be updated"):
                 jobs.update_job(job["id"], {key: "a" * 64})
         self.verified.assert_not_called()
@@ -190,7 +191,7 @@ class CronOverlayTests(unittest.TestCase):
     def test_local_without_plugin_and_unrelated_cron_settings(self):
         from hermes_cli import web_server_cron as web
 
-        def tools(job, *, dashboard):
+        def tools(job, *, dashboard, updated_fields=None):
             self.assertTrue(dashboard)
             self.assertEqual(getattr(jobs._jobs_lock_state, "depth", 0), 0)
             job["_wn_tools"] = {"tag": "a" * 64, "targets": ["wxid_example"]}
@@ -239,7 +240,16 @@ class CronOverlayTests(unittest.TestCase):
             self.assertEqual(resolve({**grant, **explicit}, {**cfg, "agent": {"disabled_toolsets": ["wechat_send"]}}),
                              ["web", "mcp-telegram"])
         with patch("tools.toolsets._get_platform_tools", return_value=set()):
-            self.assertEqual(resolve(grant, {}), [])
+            self.assertEqual(resolve(grant, {}), ["wechat_send"])
+            self.assertEqual(resolve({}, {}), [])
+        # Prompt construction must follow the same explicit opt-outs as tool discovery.
+        with patch("cron.scheduler.load_config_readonly", return_value={}):
+            prompt = self.scheduler._build_job_prompt({**grant, "id": "a" * 12, "prompt": "test",
+                                                       "enabled_toolsets": []})
+            self.assertNotIn("wechat_send", prompt)
+        with patch("cron.scheduler.load_config_readonly", return_value={"agent": {"disabled_toolsets": ["wechat_send"]}}):
+            prompt = self.scheduler._build_job_prompt({**grant, "id": "b" * 12, "prompt": "test"})
+            self.assertNotIn("wechat_send", prompt)
 
     def test_legacy_string_origin_and_other_channel_updates_do_not_bind(self):
         legacy = self.create(origin="legacy metadata", deliver="origin")
@@ -258,7 +268,7 @@ class CronOverlayTests(unittest.TestCase):
             with jobs.use_cron_store(self.home):
                 return jobs.update_job(unrelated["id"], {"prompt": "unrelated write succeeded"})
 
-        def verify(candidate, *, dashboard):
+        def verify(candidate, *, dashboard, updated_fields=None):
             self.seal(candidate, dashboard=dashboard)
             self.assertEqual(pool.submit(other_writer).result(timeout=3)["prompt"], "unrelated write succeeded")
 
@@ -272,7 +282,7 @@ class CronOverlayTests(unittest.TestCase):
     def test_stale_proposal_does_not_overwrite_a_concurrent_update_or_deletion(self):
         job = self.create(deliver="wechat_native:wxid_example")
 
-        def verify(candidate, *, dashboard):
+        def verify(candidate, *, dashboard, updated_fields=None):
             self.seal(candidate, dashboard=dashboard)
             # Simulate an intervening writer while the phone blocks. This runtime
             # change itself must not re-confirm the destination.
@@ -285,7 +295,7 @@ class CronOverlayTests(unittest.TestCase):
         self.assertEqual(saved["prompt"], job["prompt"])
         self.assertEqual(saved["last_delivery_error"], "new receipt")
 
-        def verify_after_delete(candidate, *, dashboard):
+        def verify_after_delete(candidate, *, dashboard, updated_fields=None):
             self.seal(candidate, dashboard=dashboard)
             self.assertTrue(jobs.remove_job(job["id"]))
 
@@ -325,7 +335,7 @@ class CronOverlayTests(unittest.TestCase):
               patch.object(service, "Service", return_value=owner),
               patch.object(proactive, "lookup", side_effect=AssertionError("room not saved as a contact")),
               patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
-              patch.object(routines.dispatch, "sandbox_allows", return_value=True),
+              patch.object(routines.dispatch, "require_target"),
               patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
                            hmac.digest(b"test only", data, hashlib.sha256).hex())):
             with (patch("gateway.session_context.bound_session_env", side_effect=lambda key: env.get(key, "")),
@@ -353,6 +363,128 @@ class CronOverlayTests(unittest.TestCase):
                 public = web._call_cron_for_profile("default", "update_job", job["id"], {"deliver": destination})
                 self.assertFalse({"_wn_delivery", "_wn_tools"} & public.keys())
                 self.assertEqual(routines.grant(owner, jobs.get_job(job["id"])).room_id, room)
+            actor.room_id = "999@chatroom"
+            with (patch("gateway.session_context.bound_session_env", side_effect=lambda key: env.get(key, "")),
+                  patch.object(proactive, "_context", return_value=(owner, actor))):
+                same = jobs.update_job(job["id"], {"name": "rename in the second room"})
+                self.assertEqual(routines.grant(owner, same).room_id, room)
+                changed = jobs.update_job(job["id"], {"deliver": "wechat_native:current_room"})
+                self.assertEqual(changed["deliver"], "wechat_native:" + actor.room_id)
+                self.assertEqual(routines.grant(owner, changed).room_id, actor.room_id)
+
+    def test_manual_context_is_bound_before_async_handoff_and_consumed_once(self):
+        from hermes_cli import web_server_cron as web
+        from wechat_native import proactive, routines, service
+
+        owner = NS(profiles=NS(root=self.home), phone=NS(binding={"account_id": "test"}))
+        actor = NS(source="webui", guard=Mock())
+        adapter = NS(bind_native_routine=routines.bind, manual_native_routine=routines.manual_signer,
+                     isolate_native_routine=routines.isolate_execution)
+        with (patch.object(web, "_cron_profile_home", return_value=("default", self.home)),
+              patch.object(delivery, "_registry_entry", return_value=NS(adapter_factory=adapter)),
+              patch.object(service, "Service", return_value=owner),
+              patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
+              patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
+                           hmac.digest(b"test only", data, hashlib.sha256).hex()),
+              patch.object(proactive, "_context", return_value=(owner, actor)) as context):
+            job = self.create(deliver="wechat_native:owner", schedule="every 2h")
+            jid = job["id"]
+            # trigger_job and claim_job_for_fire are separate native manual-run paths.
+            for direct in (False, True):
+                with self.subTest(direct=direct):
+                    prompt = "附本周报表" if direct else "带上本周数据"
+                    if direct:
+                        snapshot = jobs.claim_job_for_fire(jid, manual=True, return_job=True)
+                        self.assertIn("_wn_claim", snapshot)
+                        self.assertNotIn("_wn_claim", jobs.get_job(jid))
+                        snapshot["execution_id"] = "e" * 32
+                        context.side_effect = AssertionError("turn already ended")
+                        jobs._wn_direct_prompt(snapshot, prompt)
+                        self.assertNotIn("_wn_claim", snapshot)
+                        context.side_effect = None
+                    else:
+                        snapshot = jobs.trigger_job(jid, extra_prompt=prompt)
+                    stored = jobs.get_job(jid)
+                    self.assertEqual(stored["manual_run_prompt"], prompt)
+                    self.assertNotIn("_wn_manual", web._call_cron_for_profile("default", "get_job", jid))
+                    self.assertTrue(routines.grant(owner, delivery._snapshot_delivery_job(stored)))
+                    self.assertIsNone(routines.grant(owner, {**stored, "manual_run_prompt": "changed"}))
+                    jobs.mark_job_run(jid, True)
+                    final = jobs.get_job(jid)
+                    self.assertFalse({"_wn_manual", "manual_run_at", "manual_run_prompt"} & final.keys())
+                    self.assertEqual(routines.grant(owner, final), routines.grant(owner, snapshot))
+            context.side_effect = proactive.Invalid("unverified")
+            with self.assertRaises(ValueError):
+                jobs.trigger_job(jid, extra_prompt="untrusted")
+            self.assertEqual(jobs.get_job(jid), final)
+            with patch.object(jobs, "_wn_nested_manual", return_value=True):
+                for extra in (None, "untrusted"):
+                    with self.assertRaisesRegex(ValueError, "不能手动触发"):
+                        jobs.trigger_job(jid, extra_prompt=extra)
+                self.assertFalse(jobs.claim_job_for_fire(jid, manual=True, return_job=True))
+                self.assertEqual(jobs.get_job(jid), final)
+            snapshot = jobs.claim_job_for_fire(jid, manual=True, return_job=True)
+            self.assertNotIn("_wn_claim", snapshot)
+            run_one_job = self.scheduler.run_one_job
+            launch = Mock(side_effect=AssertionError("unverified prompt reached worker"))
+            crash = Mock(side_effect=AssertionError("rejected prompt triggered a failure notification"))
+            with patch.dict(run_one_job.__globals__, {"_launch_external_cron_worker": launch,
+                                                       "_deliver_crash_failure": crash}):
+                self.assertFalse(run_one_job(snapshot, extra_prompt="untrusted"))
+            launch.assert_not_called()
+            crash.assert_not_called()
+            self.assertEqual(jobs.get_job(jid), final)
+            from wechat_native.compat import native
+            with patch.dict(vars(native), {"in_delegated_child": lambda **_: True}):
+                snapshot = jobs.claim_job_for_fire(jid, manual=True, return_job=True)
+                process = Mock(side_effect=AssertionError("a delegated child started the job"))
+                with patch.dict(run_one_job.__globals__, {"_wn_run_one_job": process}):
+                    self.assertFalse(run_one_job(snapshot))
+                process.assert_not_called()
+            self.assertEqual(jobs.get_job(jid), final)
+
+    def test_cron_fire_masks_inherited_chat_tickets_and_restores_them(self):
+        from wechat_native.hermes import favorites, owner_room, routines
+
+        room_token = owner_room.current.set(object())
+        self.addCleanup(owner_room.current.reset, room_token)
+        dm_token = favorites._SCOPE.set(object())
+        self.addCleanup(favorites._SCOPE.reset, dm_token)
+        inherited = (owner_room.current.get(), favorites._SCOPE.get())
+        snapshot = {"_wn_tools": {"scope": "owner"}, "id": "a" * 12}
+        isolate = NS(isolate_native_routine=routines.isolate_execution)
+        run_one_job = self.scheduler.run_one_job
+
+        def fire(job, **_):
+            self.assertIs(job, snapshot)
+            self.assertIsNone(owner_room.current.get())
+            self.assertIsNone(favorites._SCOPE.get())
+            return True
+
+        with (patch.object(delivery, "_registry_entry", return_value=NS(adapter_factory=isolate)),
+              patch.dict(run_one_job.__globals__, {"_wn_run_one_job": Mock(side_effect=fire)})):
+            self.assertTrue(run_one_job(snapshot))
+        self.assertEqual(inherited, (owner_room.current.get(), favorites._SCOPE.get()))
+
+    def test_explicit_all_includes_owner_after_binding_but_unsigned_broadcast_does_not(self):
+        from hermes_cli import web_server_cron as web
+        from wechat_native import routines, service
+
+        owner = NS(profiles=NS(root=self.home), phone=NS(binding={"account_id": "test"}))
+        self.verified.side_effect = routines.bind
+        with (patch.object(web, "_cron_profile_home", return_value=("default", self.home)),
+              patch.object(service, "Service", return_value=owner),
+              patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
+              patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
+                           hmac.digest(b"test only", data, hashlib.sha256).hex())):
+            saved = web._call_cron_for_profile("default", "create_job", prompt="report", schedule="every 1h",
+                                               deliver="all", failure_deliver="all")
+            self.assertEqual(saved["deliver"], "all,wechat_native:owner")
+            self.assertEqual(saved["failure_deliver"], "all,wechat_native:owner")
+            self.assertEqual(routines.authorized_targets(owner, jobs.get_job(saved["id"])), {"wxid_admin"})
+            updated = web._call_cron_for_profile("default", "update_job", saved["id"], {"name": "new name"})
+            self.assertEqual(updated["deliver"], saved["deliver"])
+            self.assertEqual(self.create(deliver="all")["deliver"], "all")
 
     def test_forged_wechat_environments_cannot_sign_or_select_a_room(self):
         from wechat_native import proactive, routines
@@ -500,7 +632,7 @@ class CronOverlayTests(unittest.TestCase):
             with jobs.use_cron_store(self.home):
                 return job_definition.create_paused_draft(ident, deliver="local", **fields)
 
-        def verify(candidate, *, dashboard):
+        def verify(candidate, *, dashboard, updated_fields=None):
             self.seal(candidate, dashboard=dashboard)
             self.assertEqual(pool.submit(other_writer).result(timeout=3)["deliver"], "local")
 

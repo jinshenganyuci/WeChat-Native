@@ -151,7 +151,7 @@ func (s *Store) Prune() error {
 		}
 		_, err := tx.Exec(`UPDATE streams SET floor=COALESCE((SELECT min(seq)-1 FROM events e
 			WHERE e.client=streams.client AND e.epoch=streams.epoch AND occurred>=?), latest)
-			WHERE floor < latest`, now.Add(-7*24*time.Hour).UnixNano())
+			WHERE floor < latest`, now.Add(-replyWindow).UnixNano())
 		if err != nil {
 			return false, err
 		}

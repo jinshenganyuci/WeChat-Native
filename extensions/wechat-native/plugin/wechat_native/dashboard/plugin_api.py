@@ -1,6 +1,7 @@
 """Mounted under the authenticated Hermes dashboard. No separate web listener."""
 import importlib.util
 import json
+import os
 from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 import re
@@ -16,6 +17,18 @@ if package not in sys.modules:
     module = importlib.util.module_from_spec(spec)
     sys.modules[package] = module
     spec.loader.exec_module(module)
+# The dashboard API and the gateway execute the same signed business modules.
+# The recovery router and loader remain image-owned. UI or host changes alter
+# the fixed contract and therefore require a new image.
+try:
+    from _wn_dashboard.updates.loader import activate as _activate_signed
+    _owner_home = os.environ.get("WN_OWNER_HOME")
+    if _owner_home:
+        _activate_signed(package, Path(_owner_home))
+except Exception:
+    # Dashboard discovery stays available for recovery if a staged release
+    # cannot be loaded in this process.
+    pass
 from _wn_dashboard.hermes.service import Service, AccessError, PhoneError
 from _wn_dashboard.hermes.rooms import room_session as _room_session
 from _wn_dashboard.core.access import _person, _label
@@ -391,3 +404,50 @@ async def unpair(request: Request):
 
 
 router.include_router(setup)
+
+
+# Recovery stays available even if the installed platform fails to start. Keep
+# this router on the image's authenticated control plane, not in the payload.
+updates = APIRouter(prefix='/updates', dependencies=[Depends(_mcp_owner), Depends(pairing_scope)])
+
+
+def _update(action, **fields):
+    from _wn_dashboard.updates import control
+    try:
+        return control.operation(manager.owner_home(), action, **fields)
+    except control.UpdateError as exc:
+        raise HTTPException(409, str(exc), headers=_PRIVATE) from None
+    except Exception:
+        raise HTTPException(503, '无法读取或保存插件版本，请检查主档案存储和文件权限。', headers=_PRIVATE) from None
+
+
+@updates.get('/status')
+def update_status():
+    return _update('status')
+
+
+@updates.post('/check')
+async def update_check(request: Request):
+    await _fields(request)
+    return await run_in_threadpool(_update, 'check')
+
+
+async def _change(request, action, **extra):
+    args = await _fields(request, expected=str, **extra)
+    if (not re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', args['expected'])
+            or ('revision' in args and not re.fullmatch('[0-9a-f]{40}', args['revision']))):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+    return await run_in_threadpool(_update, action, **args)
+
+
+@updates.post('/install')
+async def update_install(request: Request):
+    return await _change(request, 'install', revision=str)
+
+
+@updates.post('/rollback')
+async def update_rollback(request: Request):
+    return await _change(request, 'rollback')
+
+
+router.include_router(updates)

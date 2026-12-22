@@ -6,6 +6,8 @@ import os
 import secrets
 import sys
 
+from . import favorites
+
 
 _TARGET = {"type": "string", "maxLength": 256, "description": "好友昵称、备注、微信 ID、群名或完整群 ID。已核实的来源群可用 current_room 或本群。"}
 _MEMBER = {"type": "string", "maxLength": 256, "description": "群成员昵称或微信 ID。"}
@@ -21,7 +23,8 @@ _TOOLS = {
         "action": "send",
         "description": "直接向一个或多个微信好友或群发送文字、附件或原生群提醒。target 可传名称、ID 或数组，也可用 targets。"
                        "群内 @ 可用 member 或 members 传一人或多人，text 填正文。先下载云盘文件，再将 Hermes 可读的绝对路径传入 media。"
-                       "查看各收件人的实际回执，未知结果勿盲目重发。",
+                       "同名或模糊候选请结合上下文选 ID。成员只应用于群，混发时好友收到普通正文和附件。"
+                       "查看各收件人的实际回执，已发送的无需重试，未知结果勿盲目重发。",
         "required": (),
         "properties": {
             **_RECIPIENTS,
@@ -43,10 +46,17 @@ _TOOLS = {
         "required": ("target",),
         "properties": {"target": _TARGET, "member": _MEMBER},
     },
+    "favorites": {
+        "action": "favorites",
+        "description": favorites.DESCRIPTION,
+        "required": ("action",),
+        "properties": favorites.PROPERTIES,
+    },
     "schedule": {
         "action": "schedule",
-        "description": "创建一次性或周期任务。可选 target 或 targets 自动投递最终报告。省略时任务可自行按结果选择收件人并调用发送工具。"
-                       "管理员在微信群原生 @ 时可直接创建任务，投递回本群用 target=current_room，到期返回 MEDIA:绝对路径 可发文件。",
+        "description": "创建一次性或周期任务。用 target 或 targets 指定最终报告收件人。"
+                       "在管理员微信私聊和群聊中省略收件人时，默认回复当前聊天。"
+                       "显式传 targets=[] 可仅按任务条件主动发送，不投递最终报告。投递回本群可用 target=current_room。",
         "required": ("schedule", "prompt"),
         "properties": {
             **_RECIPIENTS,
@@ -85,6 +95,10 @@ def _matches(schema, value):
         return any(_matches(variant, value) for variant in schema["anyOf"])
     if schema["type"] == "array":
         return isinstance(value, list) and all(_matches(schema["items"], v) for v in value)
+    if schema["type"] == "integer":
+        return type(value) is int and schema["minimum"] <= value <= schema["maximum"]
+    if "enum" in schema:
+        return value in schema["enum"]
     return (isinstance(value, str) and len(value) >= schema.get("minLength", 0)
             and ("maxLength" not in schema or len(value) <= schema["maxLength"]))
 
@@ -133,6 +147,8 @@ def _stdio_call(token, connection, request_id, tool, arguments):
     turn = hashlib.sha256(json.dumps(event, separators=(",", ":")).encode()).hexdigest()
     actor = proactive.Actor("mcp", owner, "owner-stdio", turn, service.phone.binding.copy(), live)
     try:
+        if tool["action"] == "favorites":
+            return favorites._run(service, actor, arguments)
         handle = proactive.preview if tool.get("preview") else proactive._run
         return handle(service, actor, dict(arguments, action=tool["action"]))
     except Exception:
@@ -172,7 +188,7 @@ def _build_server(*, tools=_STDIO_TOOLS, invoke=None, token=None):
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
             structured_content=result, is_error="error" in result or result.get("state") in {
-                "denied", "failed", "conflict", "partial", "offline", "unknown"},
+                "denied", "failed", "conflict", "partial", "offline", "unknown", "unavailable"},
         )
 
     return Server("wechat-native", on_list_tools=list_tools, on_call_tool=call_tool)

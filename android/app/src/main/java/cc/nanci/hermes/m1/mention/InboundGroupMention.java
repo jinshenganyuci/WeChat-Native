@@ -57,29 +57,43 @@ public final class InboundGroupMention {
 
     /** Returns immutable exact IDs, or the empty set if the native evidence is absent or invalid. */
     public static Set<String> readNativeRecipients(byte[] lvBuffer) {
+        String source = sourceText(lvBuffer);
+        return source == null ? Collections.emptySet() : parseNativeSource(source);
+    }
+
+    /** Distinguish unaddressed messages from invalid metadata, @all or mentions of someone else. */
+    public static boolean isUnaddressed(byte[] lvBuffer) {
+        if (lvBuffer == null || lvBuffer.length == 0) return true;
+        String source = sourceText(lvBuffer);
+        if (source == null) return false;
+        if (source.isEmpty()) return true;
+        SourceHandler parsed = sourceHandler(source, MAX_XML_CHARS);
+        return parsed != null && parsed.closed && (!parsed.found || parsed.value.toString().trim().isEmpty());
+    }
+
+    private static String sourceText(byte[] lvBuffer) {
         if (lvBuffer == null || lvBuffer.length < 10 || lvBuffer.length > MAX_LV_BYTES
                 || lvBuffer[0] != '{' || lvBuffer[lvBuffer.length - 1] != '}') {
-            return Collections.emptySet();
+            return null;
         }
         // Verified LVBuffer prefix: '{', signed BE short and string, BE int, signed BE short
         // and msgSource UTF-8. The final '}' delimits the buffer after any later fields.
         ByteBuffer fields = ByteBuffer.wrap(lvBuffer, 1, lvBuffer.length - 2).slice();
         int reservedBytes = fields.getShort();
         if (reservedBytes < 0 || reservedBytes > fields.remaining() - 6) {
-            return Collections.emptySet();
+            return null;
         }
         fields.position(fields.position() + reservedBytes);
         fields.getInt();
         int sourceBytes = fields.getShort();
-        if (sourceBytes <= 0 || sourceBytes > fields.remaining()) {
-            return Collections.emptySet();
+        if (sourceBytes < 0 || sourceBytes > fields.remaining()) {
+            return null;
         }
         fields.limit(fields.position() + sourceBytes);
         try {
-            String source = StandardCharsets.UTF_8.newDecoder().decode(fields).toString();
-            return parseNativeSource(source);
+            return StandardCharsets.UTF_8.newDecoder().decode(fields).toString();
         } catch (CharacterCodingException malformed) {
-            return Collections.emptySet();
+            return null;
         }
     }
 
@@ -96,9 +110,15 @@ public final class InboundGroupMention {
     }
 
     private static List<String> parseOrdered(String source, int maxChars) {
+        SourceHandler handler = sourceHandler(source, maxChars);
+        return handler != null && handler.found && handler.closed ? parseRecipients(handler.value.toString())
+                : Collections.emptyList();
+    }
+
+    private static SourceHandler sourceHandler(String source, int maxChars) {
         if (source == null || source.isEmpty() || source.length() > maxChars
                 || !containsOnlySupportedMarkup(source)) {
-            return Collections.emptyList();
+            return null;
         }
         try {
             SAXParserFactory factory = SAXParserFactory.newInstance();
@@ -112,10 +132,9 @@ public final class InboundGroupMention {
                 throw new SAXException("External entities are forbidden");
             });
             reader.parse(new InputSource(new StringReader(source)));
-            return handler.found && handler.closed ? parseRecipients(handler.value.toString())
-                    : Collections.emptyList();
+            return handler;
         } catch (ParserConfigurationException | SAXException | IOException malformed) {
-            return Collections.emptyList();
+            return null;
         }
     }
 

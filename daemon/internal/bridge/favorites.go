@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"mobileprobe/internal/ledger"
 	"mobileprobe/internal/model"
 )
 
@@ -27,11 +28,8 @@ type favoriteCall struct {
 	result                 chan favoriteResult
 }
 
-func (call *favoriteCall) eventIDs() (origin, source string) {
-	if call.key != "" {
-		return call.add.OriginEventID, call.add.SourceEventID
-	}
-	return call.query.OriginEventID, ""
+func (call *favoriteCall) authorize(s *Service) (ledger.FavoriteAuthority, error) {
+	return s.Store.AuthorizeFavoriteRequest(call.client, call.binding, s.ownerPin(), call.key, call.query, call.add)
 }
 
 type favoriteResult struct {
@@ -41,20 +39,21 @@ type favoriteResult struct {
 }
 
 type nativeFavoriteRequest struct {
-	Mode      string `json:"mode"`
-	Q         string `json:"q,omitempty"`
-	Kind      string `json:"kind,omitempty"`
-	Limit     int    `json:"limit,omitempty"`
-	After     string `json:"after,omitempty"`
-	ID        string `json:"id,omitempty"`
-	Key       string `json:"key,omitempty"`
-	Text      string `json:"text,omitempty"`
-	URL       string `json:"url,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Target    string `json:"target,omitempty"`
-	SenderID  string `json:"sender_id,omitempty"`
-	LocalID   int64  `json:"local_id,omitempty"`
-	MessageID string `json:"message_id,omitempty"`
+	Mode          string `json:"mode"`
+	Q             string `json:"q,omitempty"`
+	Kind          string `json:"kind,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	After         string `json:"after,omitempty"`
+	ID            string `json:"id,omitempty"`
+	Key           string `json:"key,omitempty"`
+	Text          string `json:"text,omitempty"`
+	URL           string `json:"url,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Target        string `json:"target,omitempty"`
+	SenderID      string `json:"sender_id,omitempty"`
+	LocalID       int64  `json:"local_id,omitempty"`
+	MessageID     string `json:"message_id,omitempty"`
+	OwnerFollowup string `json:"owner_followup,omitempty"`
 }
 
 // Read the deployment pin separately for each authorization boundary. An
@@ -161,8 +160,7 @@ func (s *Service) runFavorite(ctx context.Context, call *favoriteCall) (favorite
 		if result.err != nil {
 			return favoriteResult{}, result.err
 		}
-		origin, source := call.eventIDs()
-		if _, err := s.Store.AuthorizeFavorite(call.client, call.binding, s.ownerPin(), origin, source); err != nil {
+		if _, err := call.authorize(s); err != nil {
 			return favoriteResult{}, err
 		}
 		return result, nil
@@ -175,8 +173,7 @@ func (s *Service) prepareFavorite(call *favoriteCall) (*peer, error) {
 	if call.ctx.Err() != nil {
 		return nil, call.ctx.Err()
 	}
-	origin, source := call.eventIDs()
-	if _, err := s.Store.AuthorizeFavorite(call.client, call.binding, s.ownerPin(), origin, source); err != nil {
+	if _, err := call.authorize(s); err != nil {
 		return nil, err
 	}
 	if s.bound != call.binding {
@@ -216,10 +213,9 @@ func (p *peer) requestFavorite(call *favoriteCall) reply {
 		call.result <- favoriteResult{err: model.ErrBinding}
 		return idle
 	}
-	pin := s.ownerPin()
 	request := nativeFavoriteRequest{}
 	if call.key == "" {
-		auth, err := s.Store.AuthorizeFavorite(call.client, p.b, pin, call.query.OriginEventID, "")
+		auth, err := call.authorize(s)
 		if err != nil {
 			call.result <- favoriteResult{err: err}
 			return idle
@@ -228,7 +224,7 @@ func (p *peer) requestFavorite(call *favoriteCall) reply {
 		request = nativeFavoriteRequest{Mode: "query", Q: q.Q, Kind: q.Kind, Limit: q.Limit,
 			After: call.after, ID: q.ID, SenderID: auth.Admin}
 	} else {
-		claim, err := s.Store.ClaimFavorite(call.client, p.b, pin, call.key, call.add)
+		claim, err := s.Store.ClaimFavorite(call.client, p.b, s.ownerPin(), call.key, call.add)
 		if err != nil {
 			call.result <- favoriteResult{err: err}
 			return idle
@@ -244,6 +240,7 @@ func (p *peer) requestFavorite(call *favoriteCall) reply {
 		if a.Kind == "message" {
 			source := claim.Authority.Source
 			request.Target, request.LocalID, request.MessageID = source.Conversation.ID, source.LocalID, source.MessageID
+			request.OwnerFollowup = source.OwnerFollowup
 		}
 	}
 	if call.ctx.Err() != nil {
@@ -294,7 +291,6 @@ func decodeFavoriteResult(data json.RawMessage, target any) bool {
 func (p *peer) readFavorite(call *favoriteCall, data json.RawMessage) favoriteResult {
 	rejected := favoriteResult{err: model.ErrOffline}
 	s := p.s
-	pin := s.ownerPin()
 	if call.key != "" {
 		var native struct {
 			State string `json:"state"`
@@ -307,10 +303,10 @@ func (p *peer) readFavorite(call *favoriteCall, data json.RawMessage) favoriteRe
 		if !receipt.Valid() {
 			return rejected
 		}
-		r, err := s.Store.RecordFavorite(call.client, p.b, pin, call.key, call.add, receipt)
+		r, err := s.Store.RecordFavorite(call.client, p.b, s.ownerPin(), call.key, call.add, receipt)
 		return favoriteResult{receipt: r, err: err}
 	}
-	if _, err := s.Store.AuthorizeFavorite(call.client, p.b, pin, call.query.OriginEventID, ""); err != nil {
+	if _, err := call.authorize(s); err != nil {
 		return favoriteResult{err: err}
 	}
 	var native struct {

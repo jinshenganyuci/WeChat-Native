@@ -24,7 +24,7 @@ func jsonReply(w http.ResponseWriter, code int, v any) {
 }
 
 func fail(w http.ResponseWriter, r *http.Request, status int, code string) {
-	retry := status >= 500
+	retry := status >= 500 || status == http.StatusTooManyRequests
 	w.Header().Set("X-Error-Code", code)
 	w.Header().Set("X-Retryable", strconv.FormatBool(retry))
 	if r.Method == http.MethodHead {
@@ -63,6 +63,8 @@ func serveError(w http.ResponseWriter, r *http.Request, err error) {
 		fail(w, r, 422, "invalid_media")
 	case errors.Is(err, errFormat), errors.Is(err, model.ErrUnsupported):
 		fail(w, r, 422, "invalid_content")
+	case errors.Is(err, errCatalogFull):
+		fail(w, r, 429, "media_cache_full")
 	case errors.Is(err, model.ErrFull) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT):
 		fail(w, r, 507, "insufficient_storage")
 	default:
@@ -115,7 +117,12 @@ func (s *Store) serve(w http.ResponseWriter, r *http.Request, client string, b m
 			fail(w, r, 409, "binding_mismatch")
 			return
 		}
-		id, u, err := s.create(client, d)
+		reuse := r.Header.Values("X-Media-Reuse")
+		if len(reuse) > 1 || len(reuse) == 1 && reuse[0] != "1" {
+			fail(w, r, 400, "invalid_request")
+			return
+		}
+		id, u, err := s.startUpload(client, d, len(reuse) == 1)
 		if err != nil {
 			if nativeMedia(d.Kind) && errors.Is(err, errFormat) {
 				err = errNativeFormat

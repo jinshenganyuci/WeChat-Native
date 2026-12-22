@@ -112,6 +112,46 @@ func (a testAPIClient) testAPIOffset(t *testing.T, path, want string) {
 	}
 }
 
+func TestAPIReuseRequiresMatchingPublishedUploadAndExplicitOptIn(t *testing.T) {
+	const data = "same file for several groups"
+	dir := t.TempDir()
+	a := testAPIOpen(t, dir)
+	path := a.testAPICreate(t, data)
+	check := func(peer testAPIClient, name, content string, hit bool) {
+		t.Helper()
+		w := peer.testAPICall("POST", "uploads", testAPIManifest(peer.binding, content, name), "X-Media-Reuse", "1")
+		testAPIStatus(t, w, 201)
+		var created struct {
+			ID     string `json:"upload_id"`
+			Offset int    `json:"offset"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		if ("uploads/"+created.ID == path) != hit || (hit && created.Offset != len(data)) || (!hit && created.Offset != 0) {
+			t.Fatalf("wrong reuse: %+v, expected hit=%t", created, hit)
+		}
+	}
+	check(a, "分身.bin", data, false)
+	testAPIStatus(t, a.testAPICall("PATCH", path, strings.NewReader(data), "Upload-Offset", "0"), 204)
+	testAPIStatus(t, a.testAPICall("POST", path+"/complete", nil), 200)
+	a = testAPIOpen(t, dir)
+	check(a, "分身.bin", data, true)
+	testAPIStatus(t, a.testAPICall("POST", path+"/complete", nil), 200)
+	check(a, "new.bin", data, false)
+	check(a, "分身.bin", strings.ToUpper(data), false)
+	other := a
+	other.binding.Epoch++
+	check(other, "分身.bin", data, false)
+	other = a
+	other.client = "client-2"
+	check(other, "分身.bin", data, false)
+	if fresh := a.testAPICreate(t, data); fresh == path {
+		t.Fatal("unexpected reuse for legacy client")
+	}
+	testAPIStatus(t, a.testAPICall("POST", "uploads", testAPIManifest(a.binding, data, "分身.bin"), "X-Media-Reuse", "2"), 400)
+}
+
 func TestAPIResumePublishAndResolve(t *testing.T) {
 	const data = "abcdefghij"
 	dir := t.TempDir()

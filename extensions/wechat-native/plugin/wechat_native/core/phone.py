@@ -34,7 +34,7 @@ _ACTION_ERRORS = {
     "unauthenticated", "scope_denied", "target_denied", "invalid_request", "binding_mismatch",
     "ledger_mismatch", "idempotency_conflict", "wechat_not_ready", "invalid_content",
     "unsupported_capability", "queue_full", "insufficient_storage", "service_not_ready",
-    "payload_too_large", "identity_unverified",
+    "payload_too_large", "identity_unverified", "media_cache_full",
 }
 _TRANSCRIPT_LIMIT = 15.0
 _TRANSCRIPT_POLLS = (0.35, 0.65, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0)
@@ -48,6 +48,21 @@ class PhoneError(Exception):
         self.status = status
         self.code = code
         super().__init__(f"{code} ({status})")
+
+    @property
+    def retryable_rejection(self):
+        """Only documented errors that precede the phone's send transaction."""
+        return (self.status, self.code) in {
+            (429, "queue_full"), (503, "wechat_not_ready"),
+            (507, "insufficient_storage"), (429, "media_cache_full"),
+        }
+
+    @property
+    def rejected(self):
+        # A 2xx response with the wrong binding is a verification failure.
+        # Keep probing, as the original action could already have committed.
+        return (self.status in {400, 401, 403, 409, 410, 413, 422}
+                and self.code not in {"binding_mismatch", "receipt_mismatch"})
 
 
 def _require(ok, code="invalid_response"):
@@ -76,6 +91,19 @@ def _unique(pairs):
 def _key(key):
     _require(isinstance(key, str) and re.fullmatch(r"[a-zA-Z0-9._~-]{1,128}", key), "invalid_key")
     return {"Idempotency-Key": key}
+
+
+def signed_favorite(body: dict, binding: dict, owner: str, secret: bytes, *, key="", timestamp=None) -> dict:
+    """Bind one owner request to the phone, operation, payload and optional write key."""
+    stamp = int(time.time()) if timestamp is None else timestamp
+    fields = ["wn-favorites-v2", binding["ledger_id"], binding["installation_id"], binding["account_id"],
+              str(binding["binding_epoch"]), owner, str(stamp), "add" if key else "query", key,
+              body.get("origin_event_id", ""), body.get("source_event_id", ""), body.get("kind", ""),
+              body.get("q", ""), str(body.get("limit", 0)), body.get("cursor", ""), body.get("id", ""),
+              hashlib.sha256(body.get("text", "").encode()).hexdigest(), body.get("url", ""), body.get("title", "")]
+    _require(all("\n" not in field and "\r" not in field for field in fields), "invalid_request")
+    signature = hmac.digest(secret, "\n".join(fields).encode(), "sha256").hex()
+    return {**body, "owner_id": owner, "timestamp": stamp, "signature": signature}
 
 
 def _action_id(value):
@@ -210,7 +238,6 @@ class Phone:
                   binary=False, timeout=12):
         if not self._active():
             raise PhoneError(403, "disabled")
-        delivery = method == "POST" and path == "actions" and isinstance(body, dict) and "delivery" in body
         mime = "text/event-stream" if stream else "application/json"
         if binary:
             mime = "application/octet-stream"
@@ -235,19 +262,21 @@ class Phone:
                 conn.request(method, "/v1/" + path, body=body, headers=fields)
                 with conn.getresponse() as res:
                     if res.status != expected:
-                        if delivery:
-                            codes = res.headers.get_all("X-Error-Code") or []
-                            if len(codes) == 1 and codes[0] in _ACTION_ERRORS:
-                                raise PhoneError(res.status, codes[0])
+                        # Keep the daemon's public errors on directory reads, ordinary
+                        # replies and uploads too. Never forward arbitrary phone text.
+                        codes = res.headers.get_all("X-Error-Code") or []
+                        if len(codes) == 1 and codes[0] in _ACTION_ERRORS:
+                            if codes[0] == "ledger_mismatch" and (binary or path.endswith("/media")):
+                                raise PhoneError(res.status, "binding_mismatch")
+                            raise PhoneError(res.status, codes[0])
+                        if (method == "POST" and path.startswith("events/") and path.endswith("/transcript")
+                                and res.status == 404 and codes == ["not_found"]):
+                            raise PhoneError(404, "transcript_source_unavailable")
                         if (method == "POST" and path == "uploads" and res.status == 422
-                                and res.headers.get_all("X-Error-Code") == ["invalid_media"]):
+                                and codes == ["invalid_media"]):
                             raise PhoneError(422, "invalid_media")
-                        if res.status == 409 and (binary or path.endswith("/media")):
-                            codes = res.headers.get_all("X-Error-Code")
-                            if method == "PATCH" and codes == ["offset_mismatch"]:
-                                raise PhoneError(409, "offset_mismatch")
-                            if codes in (["binding_mismatch"], ["ledger_mismatch"]):
-                                raise PhoneError(409, "binding_mismatch")
+                        if res.status == 409 and binary and method == "PATCH" and codes == ["offset_mismatch"]:
+                            raise PhoneError(409, "offset_mismatch")
                         if binary and method == "GET" and res.status == 200:
                             # The phone ignored Range because the strong ETag changed.
                             raise PhoneError(0, "invalid_media")
@@ -286,7 +315,9 @@ class Phone:
     def require_capability(self, kind: str, direction: str, **limits) -> dict:
         """Negotiate each action against the current binding and Hook connection."""
         _require((kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"))
-                 or (kind in ("room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct")
+                 or (kind == "favorites_owner" and direction in ("read", "send"))
+                 or (kind in ("room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct",
+                              "owner_room_direct")
                      and direction == "send"),
                  "invalid_request")
         if kind == "voice" and direction == "send":
@@ -487,7 +518,7 @@ class Phone:
                      and ("depends_on_action_id" not in request or _action_id(request["depends_on_action_id"]))
                      and isinstance(target, dict) and target.keys() == {"type", "id"} and target["type"] == "room"
                      and _valid_mention(target["id"], _mention_ids(content), content["text"])
-                     and isinstance(proof, dict) and proof.get("channel") in ("owner_dm", "webui", "cron")
+                     and isinstance(proof, dict) and proof.get("channel") in ("owner_dm", "owner_room", "webui", "cron")
                      and isinstance(proof.get("confirmation"), str) and bool(proof["confirmation"])
                      and isinstance(proof.get("signature"), str) and re.fullmatch("[a-f0-9]{64}", proof["signature"]),
                      "invalid_mention")
@@ -512,9 +543,13 @@ class Phone:
         """The caller commits its unique send permit first. Neither body nor key is retained here."""
         self._check(request.get("binding"))
         _require(request.get("action") == "send" and "reply_to_event_id" not in request
-                 and "delivery" not in request and channel in ("owner_dm", "webui", "cron")
+                 and "delivery" not in request and channel in ("owner_dm", "owner_room", "webui", "cron")
                  and request["content"]["type"] in ("text", "image", "native_gif", "file", "video", "mention"),
                  "invalid_delivery")
+        if channel == "owner_room":
+            _require(isinstance(origin_event_id, str) and re.fullmatch("[a-f0-9]{48}", origin_event_id)
+                     and isinstance(confirmation, str) and re.fullmatch("[a-f0-9]{64}", confirmation),
+                     "invalid_delivery")
         proof = {"channel": channel, "owner_id": owner_id}
         if origin_event_id:
             proof["origin_event_id"] = origin_event_id

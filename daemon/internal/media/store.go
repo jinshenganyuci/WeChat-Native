@@ -30,8 +30,6 @@ const (
 	MaxVideoBytes = MaxBytes
 	// Leave room for filesystem and catalog writes on the phone.
 	diskReserve   = 8 << 20
-	accountItems  = 64
-	storeItems    = 128
 	uploadTTL     = time.Hour
 	mediaTTL      = 24 * time.Hour
 	indexName     = "index.json"
@@ -48,6 +46,7 @@ var (
 	errNativeFormat = errors.New("unsupported native media declaration")
 	errLarge        = errors.New("payload too large")
 	errStorage      = errors.New("invalid media storage")
+	errCatalogFull  = errors.New("media catalog full")
 )
 
 type Store struct {
@@ -223,7 +222,7 @@ func (s *Store) load() (index, error) {
 		return nil, err
 	}
 	var rows index
-	if len(data) > maxIndexBytes || json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > storeItems {
+	if len(data) > maxIndexBytes || json.Unmarshal(data, &rows) != nil || rows == nil {
 		return nil, errStorage
 	}
 	for id, r := range rows {
@@ -248,12 +247,34 @@ func (s *Store) load() (index, error) {
 // Sync data before replacing the index. A crash can leave an uncommitted tail
 // in a blob. The next append truncates it back to the last acknowledged offset.
 func (s *Store) save(rows index) error {
+	return s.saveIndex(rows, false)
+}
+
+// Admission depends on actual metadata bytes, never a fixed number of files.
+// Leave room for each ongoing transfer to advance its offset, publish a longer
+// fallback MIME type and change its expiry, even when the catalog fills up.
+func (s *Store) saveIndex(rows index, adding bool) error {
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	budget := maxIndexBytes
+	if adding {
+		for _, row := range rows {
+			if !row.Published {
+				budget -= 64
+			}
+		}
+	}
+	if len(data) > budget {
+		return errCatalogFull
+	}
 	tmp, err := os.CreateTemp(s.dir, ".index-tmp-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	err = json.NewEncoder(tmp).Encode(rows)
+	_, err = tmp.Write(data)
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -300,7 +321,7 @@ func (s *Store) Prune() error {
 
 // Reserve the declared size immediately, including bytes not yet received.
 func (s *Store) capacity(rows index, d declaration) error {
-	limit, err := s.available(rows, d.Binding)
+	limit, err := s.available(rows)
 	if err != nil {
 		return err
 	}
@@ -310,16 +331,7 @@ func (s *Store) capacity(rows index, d declaration) error {
 	return nil
 }
 
-func (s *Store) available(rows index, b model.Binding) (int64, error) {
-	items := 0
-	for _, r := range rows {
-		if r.Binding.AccountID == b.AccountID {
-			items++
-		}
-	}
-	if len(rows) >= storeItems || items >= accountItems {
-		return 0, model.ErrFull
-	}
+func (s *Store) available(rows index) (int64, error) {
 	free, err := s.unreserved(rows)
 	if err == nil && free == 0 {
 		return 0, model.ErrFull
@@ -379,6 +391,13 @@ func writeWithBudget(f *os.File, budget func() (int64, error), p []byte) (int, e
 }
 
 func (s *Store) create(client string, d declaration) (string, record, error) {
+	return s.startUpload(client, d, false)
+}
+
+func (s *Store) startUpload(client string, d declaration, reuse bool) (string, record, error) {
+	if !validIdentity(client, d.Binding) {
+		return "", record{}, model.ErrInvalid
+	}
 	if err := d.validate(); err != nil {
 		return "", record{}, err
 	}
@@ -391,6 +410,20 @@ func (s *Store) create(client string, d declaration) (string, record, error) {
 	err := s.transaction(func(rows index) error {
 		if err := s.collect(rows); err != nil {
 			return err
+		}
+		if reuse {
+			// A file sent to several chats needs only one immutable copy.
+			// Never promote inbound media, another pairing or an unfinished
+			// transfer. Complete still verifies every byte before returning
+			// the reference. Do not extend a previous upload's lifetime.
+			until := s.now().Add(uploadTTL)
+			for key, prior := range rows {
+				if prior.Published && prior.EventID == "" && prior.Client == client &&
+					prior.declaration == d && prior.Expires.After(until) {
+					id, r = key, prior
+					return nil
+				}
+			}
 		}
 		if err := s.capacity(rows, d); err != nil {
 			return err
@@ -406,7 +439,12 @@ func (s *Store) create(client string, d declaration) (string, record, error) {
 			return err
 		}
 		rows[id] = r
-		return s.save(rows)
+		err = s.saveIndex(rows, true)
+		if errors.Is(err, errCatalogFull) {
+			// Rejected before the replacement index was written.
+			_ = os.Remove(s.path(id))
+		}
+		return err
 	})
 	return id, r, err
 }

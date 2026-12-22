@@ -182,3 +182,138 @@ func TestFavoriteConcurrentDifferentKeysSingleClaim(t *testing.T) {
 		t.Fatal("a fresh administrator event must retain its own authority", err)
 	}
 }
+
+// Keep these independent digest vectors identical to the Python client's tests.
+func TestFavoriteSignatureInteroperability(t *testing.T) {
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(i)
+	}
+	b := model.Binding{LedgerID: "l", InstallationID: "i", AccountID: "a", Epoch: 1}
+	proof := model.FavoriteProof{OwnerID: "owner", Timestamp: 1800000000}
+	q := model.FavoriteQuery{FavoriteProof: proof, Kind: "text", Q: "进度", Limit: 10, Cursor: "p2"}
+	a := model.FavoriteAdd{FavoriteProof: proof, OriginEventID: strings.Repeat("a", 48), Kind: "note", Text: "进度\n第二行"}
+	if favoriteMAC(secret, b, "", q, model.FavoriteAdd{}) != "8c325585f6ef21b9ee6fd1aec9f01028f794f720b4ff7ef59c7fd159bb27edbc" ||
+		favoriteMAC(secret, b, "fk1", model.FavoriteQuery{}, a) != "6e58607acbb5518085b30e9078eeee1dc0d32ea19d5dadd29d63c67c94bf179f" {
+		t.Fatal("favorite HMAC disagrees with the paired client")
+	}
+}
+
+func TestSignedFavoriteOwnerAndInboxAuthority(t *testing.T) {
+	s, b, _ := setup(t)
+	now := time.Now().UTC()
+	s.now = func() time.Time { return now }
+	events := favoriteEvents(t, s, b)
+	pin := FavoriteOwner(b, "friend")
+	policy := DeliveryPolicy{OwnerPin: pin, KeyHex: strings.Repeat("61", 32)}
+	s.ConfigureDelivery(func() DeliveryPolicy { return policy })
+	secret := []byte(strings.Repeat("a", 32))
+	now = now.Add(2 * time.Hour)
+	proof := model.FavoriteProof{OwnerID: "friend", Timestamp: now.Unix()}
+	dm, room, other := events[3].EventID, events[2].EventID, events[1].EventID
+	sign := func(q model.FavoriteQuery) model.FavoriteQuery {
+		q.Signature = favoriteMAC(secret, b, "", q, model.FavoriteAdd{})
+		return q
+	}
+	check := func(q model.FavoriteQuery, ok bool) {
+		t.Helper()
+		auth, err := s.AuthorizeFavoriteRequest(native, b, pin, "", q, model.FavoriteAdd{})
+		if ok && (err != nil || auth.Admin != "friend") || !ok && (!errors.Is(err, model.ErrForbidden) || auth.Admin != "") {
+			t.Fatal("incorrect owner decision", err)
+		}
+	}
+	for _, origin := range []string{"", dm, room} {
+		q := sign(model.FavoriteQuery{FavoriteProof: proof, OriginEventID: origin, Limit: 10, Q: "关键词"})
+		check(q, true)
+		q.Q = "another"
+		check(q, false)
+		q = sign(q)
+		q.Cursor = "p2"
+		check(q, false)
+		q.OriginEventID = other
+		check(sign(q), false)
+		q.OwnerID = "second"
+		check(sign(q), false)
+	}
+	q := sign(model.FavoriteQuery{FavoriteProof: proof, ID: "9"})
+	check(q, true)
+	for _, offset := range []int64{-301, 301} {
+		wrong := q
+		wrong.Timestamp += offset
+		check(sign(wrong), false)
+	}
+	if _, err := s.AuthorizeFavoriteRequest("mac-lab", b, pin, "", q, model.FavoriteAdd{}); !errors.Is(err, model.ErrForbidden) {
+		t.Fatal("foreign client accepted", err)
+	}
+	policy.KeyHex = strings.Repeat("62", 32)
+	check(q, false)
+	policy.KeyHex = strings.Repeat("61", 32)
+	policy.OwnerPin = FavoriteOwner(b, "second")
+	check(q, false)
+	policy.OwnerPin = pin
+	for index, pair := range [][2]string{{room, room}, {room, dm}, {dm, room}, {room, other}, {"", other}, {"", room}} {
+		add := model.FavoriteAdd{FavoriteProof: proof, OriginEventID: pair[0], SourceEventID: pair[1], Kind: "message"}
+		add.Signature = favoriteMAC(secret, b, "one", model.FavoriteQuery{}, add)
+		auth, err := s.AuthorizeFavoriteRequest(native, b, pin, "one", model.FavoriteQuery{}, add)
+		if index == 0 || index == 5 {
+			if err != nil || auth.Source.LocalID != 3 || auth.Source.Conversation.ID != "123@chatroom" {
+				t.Fatal("owner group original missing", err)
+			}
+		} else if !errors.Is(err, model.ErrForbidden) {
+			t.Fatal("cross-chat or other sender's original accepted", err)
+		}
+	}
+	grant(t, s, b, "second")
+	check(q, false)
+}
+
+func TestSignedFavoriteReissueAndRevocation(t *testing.T) {
+	s, b, _ := setup(t)
+	now := time.Now().UTC()
+	s.now = func() time.Time { return now }
+	grant(t, s, b, "friend")
+	pin := FavoriteOwner(b, "friend")
+	policy := DeliveryPolicy{OwnerPin: pin, KeyHex: strings.Repeat("61", 32)}
+	s.ConfigureDelivery(func() DeliveryPolicy { return policy })
+	sign := func(key, text string) model.FavoriteAdd {
+		a := model.FavoriteAdd{Kind: "note", Text: text}
+		a.OwnerID, a.Timestamp = "friend", now.Unix()
+		a.Signature = favoriteMAC([]byte(strings.Repeat("a", 32)), b, key, model.FavoriteQuery{}, a)
+		return a
+	}
+	a := sign("key1", "本周总结")
+	if _, err := s.ClaimFavorite(native, b, pin, "key2", a); !errors.Is(err, model.ErrForbidden) {
+		t.Fatal("tampered key accepted", err)
+	}
+	first, err := s.ClaimFavorite(native, b, pin, "key1", a)
+	if err != nil || !first.Add || first.Authority.Admin != "friend" {
+		t.Fatal("first signed write not permitted", err)
+	}
+	receipt := model.FavoriteReceipt{Binding: b, ID: "12", State: "local"}
+	if _, err = s.RecordFavorite(native, b, pin, "key1", a, receipt); err != nil {
+		t.Fatal("cannot record first signed receipt", err)
+	}
+	now = now.Add(10 * time.Minute)
+	if _, err := s.ClaimFavorite(native, b, pin, "key1", a); !errors.Is(err, model.ErrForbidden) {
+		t.Fatal("expired signature accepted", err)
+	}
+	retry := sign("key1", a.Text)
+	claim, err := s.ClaimFavorite(native, b, pin, "key1", retry)
+	if err != nil || claim.Add || claim.ID != "12" || first.NativeKey != claim.NativeKey {
+		t.Fatal("fresh signature must recover original receipt without repeating write", err)
+	}
+	if _, err := s.ClaimFavorite(native, b, pin, "key1", sign("key1", "changed")); !errors.Is(err, model.ErrConflict) {
+		t.Fatal("same key with changed body accepted", err)
+	}
+	for key, text := range map[string]string{"key2": "本周总结", "key3": "下周工作"} {
+		a := sign(key, text)
+		claim, err := s.ClaimFavorite(native, b, pin, key, a)
+		if err != nil || !claim.Add {
+			t.Fatal("distinct signed operation incorrectly merged", err)
+		}
+	}
+	policy.KeyHex = ""
+	if _, err := s.RecordFavorite(native, b, pin, "key1", retry, receipt); !errors.Is(err, model.ErrForbidden) {
+		t.Fatal("rotated credentials did not revoke pending write", err)
+	}
+}

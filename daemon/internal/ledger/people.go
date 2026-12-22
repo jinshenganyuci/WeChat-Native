@@ -10,8 +10,10 @@ import (
 )
 
 const (
-	maxPeople   = 500
-	replyWindow = time.Hour
+	maxPeople = 500
+	// An incoming source stays usable for the lifetime of its event, subject
+	// to revocation. Each outgoing action still has its own short deadline.
+	replyWindow = 7 * 24 * time.Hour
 )
 
 func peopleFor(tx *sql.Tx, client string, epoch int64) ([]string, error) {
@@ -163,19 +165,16 @@ func (p *DeliveryPolicy) authorizeTarget(tx *sql.Tx, client, key string, r model
 
 func (p *DeliveryPolicy) replySource(tx *sql.Tx, client string, r model.ActionRequest, now time.Time) (string, error) {
 	if !p.permitsTarget(r) {
-		// A room reply needs its own local opt-in and an actual inbox row.
-		// nativeEvent rechecks the grant, watermark, age and native mention.
-		if !p.AllowOwnerRoomReplies || r.Target.Type != "room" {
+		// Active owner delivery covers replying to the owner's original room.
+		// The narrower reply-only grant still works without external delivery.
+		if r.Target.Type != "room" || !(p.AllowOwnerRoomReplies || p.AllowProactiveExternal) {
 			return "", model.ErrForbidden
 		}
-		m, err := nativeEvent(tx, now, client, r.Binding, r.ReplyToEventID)
-		if errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
-			return "", model.ErrForbidden
-		}
+		m, err := p.ownerRoomEvent(tx, now, client, r.Binding, r.ReplyToEventID)
 		if err != nil {
 			return "", err
 		}
-		if m.Conversation != r.Target || !p.isOwner(r.Binding, m.SenderID) {
+		if m.Conversation != r.Target {
 			return "", model.ErrForbidden
 		}
 		return m.MessageID, nil

@@ -171,7 +171,7 @@ final class CloneWorker {
                     require(NativeTarget.person(id)&&people.add(id));
                 }
                 JSONObject page=NativeInbox.poll(loader,user,people,task.getLong("after"),
-                        phase2 && Boolean.TRUE.equals(task.opt("phase2")), voiceText);
+                        phase2 && Boolean.TRUE.equals(task.opt("phase2")), voiceText, task.optJSONObject("owner_window"));
                 answer.put("items",page.getJSONArray("items")).put("after",page.getLong("after"));
             }
         } catch(Exception|LinkageError failure) {
@@ -335,15 +335,18 @@ final class CloneWorker {
             boolean mention=mentions!=null;
             if(mention || controlled && !NativeTarget.room(target)) {
                 boolean current=false;
+                String reason=mention?"room_member_changed":"not_a_friend";
                 try {
                     current=mention?mentions.current(ctx.getClassLoader())
                             :NativeDirectory.friend(ctx.getClassLoader(),user,target);
                 } catch (Exception|LinkageError unavailable) {
+                    reason="directory_unavailable";
                     Log.w(TAG,mention?"member check unavailable":"friend check unavailable");
                 }
                 if(!current) {
                     identity();
-                    require("recorded".equals(link.call(message("decline").put("id",id)).getString("op")));
+                    require("recorded".equals(link.call(message("decline").put("id",id)
+                            .put("reason",reason)).getString("op")));
                     return;
                 }
             }

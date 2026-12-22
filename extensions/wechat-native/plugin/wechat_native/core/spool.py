@@ -12,6 +12,7 @@ import time
 
 from .phone import PhoneError
 from .private_file import prepare_private_file
+from .pump import REPLY_WINDOW
 from .transport_media import _PROBE, _mp4, _name, _size
 
 _ATTEMPT = re.compile("[a-f0-9]{32}")
@@ -108,10 +109,11 @@ class Spool:
             path.parent.rmdir()
 
     def sweep(self):
-        # Only orphaned pre-commit copies can outlive the one-hour reply window.
+        # A restart must not discard a committed attachment waiting on its
+        # predecessor's receipt. Leave a margin for clock skew and recovery.
         if not self.root.exists() or self.root.resolve() != self.root:
             return
-        limit = time.time() - 86400
+        limit = time.time() - REPLY_WINDOW - 86400
         for entry in self.root.iterdir():
             if not _ATTEMPT.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
                 continue

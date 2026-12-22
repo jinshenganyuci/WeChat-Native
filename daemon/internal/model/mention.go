@@ -9,7 +9,7 @@ import (
 // MentionChannel is the common wire vocabulary. The ledger authenticates the
 // paired owner and verifies channel-specific proof for every action.
 func (d *Delivery) MentionChannel() bool {
-	return d != nil && (d.Channel == "webui" || d.Channel == "owner_dm" || d.Channel == "cron")
+	return d != nil && (d.Channel == "webui" || d.Channel == "owner_dm" || d.Channel == "owner_room" || d.Channel == "cron")
 }
 
 // HookSupport follows the live peer. Check it again after a reconnect, even

@@ -75,6 +75,38 @@ func TestRoomMentionRequiresSignedOwnerApprovalAtEveryStage(t *testing.T) {
 	}
 }
 
+func TestPreparedMentionDeclineExplainsMemberChangeWithoutLeakingErrors(t *testing.T) {
+	for _, reason := range []string{"room_member_changed", "directory_unavailable", ""} {
+		s, b, _ := setup(t)
+		policy := testDeliveryPolicy(s, b)
+		grant(t, s, b, "friend")
+		policy.AllowProactiveExternal = true
+		r := mentionRequest(b)
+		a := submitReply(t, s, "mention", signDelivery("mention", r))
+		if _, err := s.Decline(native, b, a.ActionID, reason); !errors.Is(err, model.ErrConflict) {
+			t.Fatal("declined a task before preparation", err)
+		}
+		if _, err := s.PrepareCompatible(b, model.HookSupport{Phase2: true, RoomMention: true}); err != nil {
+			t.Fatal(err)
+		}
+		for _, invalid := range []string{"not_a_friend", "private_details"} {
+			if _, err := s.Decline(native, b, a.ActionID, invalid); !errors.Is(err, model.ErrConflict) {
+				t.Fatal("unexpected native reason", err)
+			}
+		}
+		result, err := s.Decline(native, b, a.ActionID, reason)
+		if reason == "" {
+			reason = "directory_unavailable"
+		}
+		if err != nil || result.State != "cancelled" || result.ReasonCode != reason || consoleReason(result.ReasonCode) != reason {
+			t.Fatal("incorrect native cancellation reason", result, err)
+		}
+		if work, err := s.Permit(b, a.ActionID); err == nil || work.Permit != "" {
+			t.Fatal("issued a send permit after failure")
+		}
+	}
+}
+
 func batchRequest(b model.Binding) model.ActionRequest {
 	r := mentionRequest(b)
 	r.Delivery.Channel = "cron"
@@ -89,6 +121,10 @@ func TestBatchMentionCanonicalMAC(t *testing.T) {
 	r.Deadline = time.Unix(1800000000, 0).UTC()
 	if signDelivery("mention-1", r).Delivery.Signature != "5e1fd67b22f3a95db3545935722b7d6c24540a32d2697e30b81340e581b907fa" {
 		t.Fatal("batch mention signature differs from the Python client")
+	}
+	r.Delivery.Channel, r.Delivery.OriginEventID = "owner_room", strings.Repeat("a", 48)
+	if signDelivery("mention-1", r).Delivery.Signature != "8e16494e57fc3b07eb0d61e2b3daaea4b2abb5c504e451f424832e5fd47623f3" {
+		t.Fatal("owner room mention signature differs from the Python client")
 	}
 }
 

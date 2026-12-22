@@ -2,7 +2,8 @@
 
 Only the gateway's verified operator turn or a signed scheduled occurrence can
 supply a request identity. The journal stores no text, local names or secret.
-Once a POST is claimed, even a contradictory 404 only permits another lookup.
+A lost POST only allows a receipt lookup. A documented pre-admission
+rejection may be retried after rechecking both the owner and the payload.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from typing import Callable
 
 from ..core.access import AccessError, _person
 from . import owner_room, pairing_manager as manager
-from .delivery_policy import sandbox_allows
+from .delivery_policy import TargetPolicyError, require_target, sandbox_allows
 from .outbound import Unsendable, attachment_hint
 from ..core.outbox import prepare_parts
 from ..core.phone import _valid_mention
@@ -29,6 +30,7 @@ from ..core.splitter import split_text
 from ..core.receipts import (
     _DENIED, _PROOF, _journal, _probe, _proof_ok, _row, _submit, _upload,
 )
+
 
 def _private_dir(root):
     m = root.stat()
@@ -45,7 +47,7 @@ def owner_id(service) -> str:
     try:
         rec = manager.current()
         if rec and (not rec['enabled'] or getattr(service.phone, 'enrollment', None) != rec):
-            raise AccessError(_DENIED)
+            raise AccessError("手机配对已停用或发生变化。")
         owner_home = service.profiles.root
         if (is_delegated_child_context() or get_hermes_home() != owner_home
                 or get_process_hermes_home() != owner_home or owner_home != Path(os.environ["WN_OWNER_HOME"])
@@ -56,45 +58,50 @@ def owner_id(service) -> str:
             raise AccessError(_DENIED)
         with service.access._db() as db:
             grant = service.access._row(db)
+            # Pending changes to the phone's friend list do not invalidate
+            # this committed owner. Initial enrollment requires a successful PUT.
             if (not grant or not _person(grant["wxid"]) or grant["profile"] != "default"
-                    or service.access._pending(db)
                     or grant["identity"] != service.profiles.identity("default", create=False)):
-                raise AccessError(_DENIED)
+                raise AccessError("未找到与当前默认智能体匹配的管理员绑定。")
             owner = grant["wxid"]
         # Room verification re-opens the grants store to validate the original event.
         if owner_room.current.get():
             if not owner_room.live(service, owner):
                 raise AccessError(_DENIED)
         elif bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native":
-            if (bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
-                    or bound_session_env("HERMES_SESSION_USER_ID") != owner
-                    or bound_session_env("HERMES_SESSION_CHAT_ID") != owner):
+            from . import webctx
+            dm = (bound_session_env("HERMES_SESSION_CHAT_TYPE") == "dm"
+                  and bound_session_env("HERMES_SESSION_USER_ID") == owner
+                  and bound_session_env("HERMES_SESSION_CHAT_ID") == owner)
+            if not dm and not webctx.current(service):
                 raise AccessError(_DENIED)
         return owner
-    except (AttributeError, OSError, RuntimeError, KeyError, TypeError, ValueError):
-        raise AccessError(_DENIED) from None
+    except (AttributeError, OSError, RuntimeError, KeyError, TypeError, ValueError, sqlite3.Error):
+        raise AccessError("无法读取微信管理员绑定或配对记录。") from None
 
 
 def _secret():
     try:
         rec = manager.current()
         if rec and not rec['enabled']:
-            raise AccessError(_DENIED)
+            raise AccessError("手机配对已停用。")
         device = rec['device'] if rec else Path(os.environ['WN_DEVICE'])
         if not _private_dir(device):
-            raise AccessError(_DENIED)
+            raise AccessError("微信投递密钥目录的属主或权限不安全。")
         fd = os.open(device / "delivery.key", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             m = os.fstat(fd)
             if (not stat.S_ISREG(m.st_mode) or m.st_nlink != 1 or m.st_uid != os.geteuid()
                     or stat.S_IMODE(m.st_mode) != 0o600):
-                raise AccessError(_DENIED)
+                raise AccessError("微信投递密钥文件的属主或权限不安全。")
             raw = stream.read(66).decode("ascii").removesuffix("\n")
             if not _PROOF.fullmatch(raw):
-                raise AccessError(_DENIED)
+                raise AccessError("微信投递密钥格式错误。")
             return bytes.fromhex(raw)
+    except FileNotFoundError:
+        raise AccessError("未找到当前配对的微信投递密钥。") from None
     except (OSError, KeyError, ValueError, RuntimeError):
-        raise AccessError(_DENIED) from None
+        raise AccessError("无法读取微信投递密钥或配对配置。") from None
 
 
 def authorization_tag(service, payload: bytes) -> str:
@@ -127,6 +134,7 @@ _REASONS = {
     "invalid_upload": "附件上传记录无效。",
     "invalid_upload_receipt": "手机返回的附件上传回执与原件不符。",
     "media_storage": "附件无法读取或缓存空间不足。",
+    "media_cache_full": "手机媒体缓存已达容量上限，请稍后重试。",
     "media_too_large": "附件超过手机传输上限。",
     "invalid_payload": "微信正文或附件无法分段发送。",
     "invalid_mention": "群、成员名单或原生 @ 格式无效。",
@@ -144,13 +152,19 @@ _REASONS = {
     "unsupported_capability": "当前手机或微信不支持此操作。",
     "unsupported_cron_mention": "当前手机端不支持定时任务原生群 @，请升级手机端。",
     "unsupported_dm_direct": "当前手机端不支持管理员私聊直接外发，请升级手机端。",
+    "unsupported_room_direct": "当前手机端不支持管理员在群里主动外发或原生 @，请升级手机端。",
     "unsupported_empty_mention": "当前手机端不支持只 @ 成员而不带正文，请升级手机端。",
     "binding_mismatch": "手机配对已变化。",
+    "ledger_mismatch": "手机配对的发送账本已变化。",
+    "identity_unverified": "手机尚未核实微信登录账号。",
     "binding_changed": "手机配对已变化。",
     "deadline": "手机发送期限已过。",
     "expired": "发送期限已过。",
     "dependency_failed": "上一条微信消息尚未成功。",
     "target_denied": "手机未授权该收件人或当前外发身份。",
+    "room_member_changed": "群成员或群名片已变更，请重新核实提醒对象。",
+    "not_a_friend": "收件人已非当前微信好友。",
+    "directory_unavailable": "手机暂时无法核实好友或群成员，请稍后重试。",
     "queue_full": "手机发送队列已满。",
     "insufficient_storage": "手机可用存储空间不足。",
     "pre_submit_failed": "手机在提交给微信前已停止本次发送。",
@@ -266,6 +280,8 @@ def _check_support(phone, source, confirmation, part):
 
     if source == "owner_dm" and _PROOF.fullmatch(confirmation):
         require("owner_dm_direct", "unsupported_dm_direct")
+    if source == "owner_room" and confirmation:
+        require("owner_room_direct", "unsupported_room_direct")
     if _mention(part):
         require("room_mention", "unsupported_capability")
         if source == "cron":
@@ -277,19 +293,19 @@ def _check_support(phone, source, confirmation, part):
 
 
 def _claim(db, scope, keys, digest):
-    """Reserve the entire plan atomically, preserving the first attempt's deadline."""
-    expires = int(time.time()) + 600
+    """Reserve one immutable plan. Only a confirmed non-admission can be reopened."""
     with db:
         db.executemany("""INSERT OR IGNORE INTO wn_dispatch(idem,scope,digest,expires)
-                          VALUES(?,?,?,?)""", [(k, scope, digest, expires) for k in keys])
-        first = _row(db, keys[0])
-        if first["digest"] != digest or any(_row(db, k)["digest"] != digest for k in keys[1:]):
+                          VALUES(?,?,?,0)""", [(k, scope, digest) for k in keys])
+        if any(_row(db, k)["digest"] != digest for k in keys):
             db.rollback()
-            return None
-        return first["expires"]
+            return False
+        db.executemany("""UPDATE wn_dispatch SET state='ready'
+                        WHERE idem=? AND state='retryable' AND action IS NULL""", [(k,) for k in keys])
+        return True
 
 
-def _stage_pending(db, phone, keys, parts, expires, allowed, cancelled):
+def _stage_pending(db, phone, keys, parts, allowed, cancelled):
     """Stage every file before the first new POST, never ahead of a lost receipt."""
     payloads = {}
     for key, part in zip(keys, parts):
@@ -297,8 +313,6 @@ def _stage_pending(db, phone, keys, parts, expires, allowed, cancelled):
             continue
         if not allowed():
             raise AccessError(_DENIED)
-        if time.time() >= expires:
-            raise PhoneError(0, "expired")
         if _mention(part):
             payloads[key] = part
         elif isinstance(part, str):
@@ -331,18 +345,23 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
     result = {"state": "denied", "sent": 0, "parts": 0}
     try:
         owner = owner_id(service)
-        reply = source == "owner_room"
+        reply = source == "owner_room" and confirmation == ""
 
         def authorized_target():
             scope = owner_room.current.get()
-            if reply:
-                # This existing phone channel independently checks the original
-                # event, its sender, expiry, native mention and exact room.
-                return bool(scope and not confirmation and not member_id and not member_ids
-                            and scope[1].chat == target and scope[1].event["event_id"] == event_id
-                            and owner_room.live(service, owner))
-            return (not scope and sandbox_allows(owner, target, service=service)
-                    and _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation))
+            if source == "owner_room":
+                # Both room transports are bound to the real incoming event.
+                # The legacy unsigned reply is restricted to its own chat.
+                if not scope or scope[1].event["event_id"] != event_id or not owner_room.live(service, owner):
+                    return False
+                if reply:
+                    return scope[1].chat == target and not member_id and not member_ids
+            elif scope:
+                return False
+            if not _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation):
+                return False
+            require_target(owner, target, service=service)
+            return True
 
         if (not isinstance(operation, str) or not operation.strip() or not 0 < timeout <= 600
                 or not callable(live) or not live() or not authorized_target()):
@@ -390,8 +409,7 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                 result["mention_mode"] = mode
             result["parts"] = len(parts)
             keys = [key(index) for index in range(len(parts))]
-            expires = _claim(db, service.access.scope, keys, _plan_digest(target, parts, confirmation))
-            if expires is None:
+            if not _claim(db, service.access.scope, keys, _plan_digest(target, parts, confirmation)):
                 return _failure(result, "conflict", state="conflict")
             if prior and prior["state"] != "ready":
                 result["replayed"] = True
@@ -399,24 +417,27 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
             def cancelled():
                 # Runs on each 128 KiB read. Check the active grant before each
                 # attachment and POST, not by querying SQLite on each block.
-                return time.time() >= expires or service.phone is not phone or phone.binding != binding
+                return service.phone is not phone or phone.binding != binding
 
-            payloads = None
+            payloads = {}
             for index, k in enumerate(keys):
-                if payloads is None and _row(db, k)["state"] == "ready":
-                    payloads = _stage_pending(db, phone, keys[index:], parts[index:], expires, allowed, cancelled)
                 row = _row(db, k)
                 if row["state"] == "ready":
-                    if time.time() >= expires:
-                        return _failure(result, "expired")
+                    if k not in payloads:
+                        payloads = _stage_pending(db, phone, keys[index:], parts[index:], allowed, cancelled)
+                    if k not in payloads:
+                        # A concurrent request claimed this segment during staging.
+                        row = _row(db, k)
+                if row["state"] == "ready" and k in payloads:
                     if not allowed():
                         return result
                     content = payloads[k]
                     _check_support(phone, source, confirmation, content)
-                    if (_mention(content) or source == "owner_dm") and not allowed():
+                    if (_mention(content) or source in ("owner_dm", "owner_room")) and not allowed():
                         return result
-                    if time.time() >= expires:
-                        return _failure(result, "expired")
+                    # Each action's offline-queue deadline begins after the
+                    # actual file transfer and the preceding action's receipt.
+                    expires = int(time.time()) + 600
                     request = {"binding": binding, "action": "send", "content": content,
                                "target": {"type": "room" if target.endswith("@chatroom") else "contact", "id": target},
                                "offline_policy": "reject" if _mention(content) else "queue_until_deadline",
@@ -431,7 +452,7 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                                      confirmation=confirmation, secret=_secret())
                     result.pop("replayed", None)
                     result["state"] = "unknown"
-                    _submit(db, phone, k, request, **proof)
+                    _submit(db, phone, k, request, expires=expires, **proof)
                 if _row(db, k)["state"] == "unknown":
                     result["state"] = "unknown"
                 # A completed part should not consume a later part's receipt budget.
@@ -439,11 +460,18 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                 if row["state"] != "sent":
                     if row["action"]:
                         result["action_id"] = row["action"]
+                    if row["state"] == "retryable":
+                        return _failure({**result, "retryable": True}, row["reason"])
+                    if row["state"] == "ready":
+                        return _failure(result, "in_progress", state="unknown")
                     return _failure(result, row["reason"] or "receipt_timeout", state=row["state"])
                 result.update(state="denied", action_id=row["action"], sent=result["sent"] + 1)
         return {**result, "state": "sent"}
-    except AccessError:
-        return result
+    except AccessError as exc:
+        if result["state"] == "unknown":
+            return _failure(result, "unknown", state="unknown")
+        code = exc.code if isinstance(exc, TargetPolicyError) else "delivery_access"
+        return _failure(result, code, state="denied", message=str(exc) or _DENIED)
     except (OSError, KeyError, AttributeError, TypeError, ValueError, RuntimeError, sqlite3.Error, PhoneError, Unsendable) as exc:
         state = "unknown" if result["state"] == "unknown" else "failed"
         if isinstance(exc, PhoneError):

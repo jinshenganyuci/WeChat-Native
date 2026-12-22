@@ -40,6 +40,27 @@ func (s *Store) Inbox(b model.Binding) (int64, []string, int64, error) {
 }
 
 func (s *Store) AcceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound) error {
+	return s.acceptInbox(b, after, generation, next, items, nil)
+}
+
+// AcceptScannedInbox additionally fences a pause, re-pair or owner change
+// while a native page was being read. The hook cannot provide the lease.
+func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan RoomWindow) error {
+	return s.acceptInbox(b, after, generation, next, items, &scan)
+}
+
+func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan *RoomWindow) error {
+	// The deployment policy can itself consult the store, never read it inside a transaction.
+	var policy *DeliveryPolicy
+	for _, m := range items {
+		if m.OwnerFollowup != "" || (m.CreatedMS > 0 && m.Conversation.Type == "room") {
+			policy = s.delivery()
+			if scan != nil && (scan.pairing != policy.ActivePair || !policy.isOwner(b, scan.Owner)) {
+				policy.ActivePair = ""
+			}
+			break
+		}
+	}
 	_, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (bool, error) {
 		p, err := checkpoint(tx, b)
 		if err != nil {
@@ -77,8 +98,23 @@ func (s *Store) AcceptInbox(b model.Binding, after, generation, next int64, item
 			if !allowed {
 				continue
 			}
-			if _, err = appendInbound(tx, now, model.NativeClient, b, m); err != nil {
+			if m.OwnerFollowup != "" {
+				keep, err := policy.acceptFollowup(tx, b, now, m)
+				if err != nil {
+					return false, err
+				}
+				if !keep {
+					continue
+				}
+			}
+			added, err := appendInbound(tx, now, model.NativeClient, b, m)
+			if err != nil {
 				return false, err
+			}
+			if added && policy != nil && m.MentionsSelf && m.Conversation.Type == "room" && policy.isOwner(b, m.SenderID) {
+				if err := policy.startFollowup(tx, b, now, m); err != nil {
+					return false, err
+				}
 			}
 		}
 		if next != p.pos {

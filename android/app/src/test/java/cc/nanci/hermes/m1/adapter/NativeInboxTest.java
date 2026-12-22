@@ -67,6 +67,38 @@ public final class NativeInboxTest {
         assertEquals(Set.of(SELF, "wxid_b"), h.recipients(SELF, mention("wxid_b," + SELF)));
     }
 
+    @Test public void fixedWindowCarriesOnlyThisOwnersUnaddressedMessages() {
+        long now = 500000;
+        NativeInbox.Followup w = new NativeInbox.Followup(FRIEND, 120000, "", "", 0);
+        NativeInbox.Header start = new NativeInbox.Header(1, 101, ROOM, 1, FRIEND, now, "", false);
+        NativeInbox.Header next = new NativeInbox.Header(2, 102, ROOM, 1, FRIEND, now + 50, "", false);
+        assertNull(w.candidate(next, now).recipients(SELF, null));
+        w.advance(start, true, "查一下", now);
+        NativeInbox.Header h = w.candidate(next, now + 50);
+        assertEquals("101", h.followup);
+        assertEquals(Set.of(), h.recipients(SELF, null));
+        assertEquals(Set.of(), h.recipients(SELF, mention("")));
+        assertEquals(Set.of(SELF), h.recipients(SELF, mention(SELF)));
+        assertNull(h.recipients(SELF, mention("other")));
+        assertNull(h.recipients(SELF, mention("all")));
+        assertNull(h.recipients(SELF, mention("all," + SELF)));
+        assertNull(h.recipients(SELF, new byte[]{1, 2, 3}));
+        for (long type : new long[]{1, 3, 34, 43, 49, 0x41000031}) {
+            NativeInbox.Header owner = new NativeInbox.Header(3, 103, ROOM, type, FRIEND, now + 500, "", false);
+            NativeInbox.Header stranger = new NativeInbox.Header(4, 104, ROOM, type, "other", now + 500, "", false);
+            NativeInbox.Header otherRoom = new NativeInbox.Header(5, 105, "7@chatroom", type, FRIEND, now + 500, "", false);
+            assertEquals(Set.of(), w.candidate(owner, now + 500).recipients(SELF, null));
+            assertNull(w.candidate(stranger, now + 500).recipients(SELF, null));
+            assertNull(w.candidate(otherRoom, now + 500).recipients(SELF, null));
+        }
+        w.advance(h, false, "继续发吧", now + 50);
+        assertNull(w.candidate(next, now + 120000).recipients(SELF, null));
+        w.advance(h, false, "/结束跟进", now + 100);
+        assertNull(w.candidate(next, now + 150).recipients(SELF, null));
+        assertEquals(Set.of(), new NativeInbox.Header(2, 102, ROOM, 3, FRIEND, "101").recipients(SELF, null));
+        assertNull(new NativeInbox.Header(2, 102, ROOM, 3, FRIEND, "102").recipients(SELF, null));
+    }
+
     @Test public void metadataOnlyForKnownMediaAndNoUnknownXmlForwarding() {
         assertEquals("image", header(FRIEND, 3, "").kind());
         assertEquals("native_gif", header(FRIEND, 0x100031, "").kind());

@@ -37,11 +37,11 @@ class Service:
         self.progress = ProgressStore(self.root, self.phone.binding)
         self.typing_supported = False
         self.access = Access(self.root / "grants.sqlite", self.phone, self.profiles)
-        self.owner_dm_only = os.environ.get("WN_LIVE_SCOPE") != "authorized"
+        self.friends_enabled = os.environ.get("WN_LIVE_SCOPE") == "authorized"
         self.pump = None
 
     def route(self, event):
-        return self.access.route(event, owner_dm_only=self.owner_dm_only)
+        return self.access.route(event, owner_only=not self.friends_enabled)
 
     def receive(self, event, token, dispatch):
         if not token or self.route(event) != token:
@@ -66,7 +66,7 @@ class Service:
             online = info.get("hook") == "ready" and info.get("service") == "ready"
         except PhoneError:
             online = False
-        return {**state, "online": online, "owner_dm_only": self.owner_dm_only}
+        return {**state, "online": online, "friends_enabled": self.friends_enabled, "owner_dm_only": False}
 
     def run(self, stop, dispatch):
         from .dispatch import reconcile_pending
@@ -124,7 +124,13 @@ class Service:
             try:
                 if rec:
                     pump.on_ready = lambda: manager.online(rec)
-                pump.run(stop)
+                from .. import ACTIVE_REVISION
+                from ..updates.control import mark_running
+                mark_running(ACTIVE_REVISION)
+                try:
+                    pump.run(stop)
+                finally:
+                    mark_running(ACTIVE_REVISION, stopped=True)
             finally:
                 self.pump = None
                 pump.close()

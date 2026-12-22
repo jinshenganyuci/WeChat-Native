@@ -23,6 +23,7 @@ type Binding = Friend & { profile: string }
 type Contact = Omit<Friend, 'wxid'> & { target: { id: string; type: string }; is_friend: boolean }
 type Snapshot = {
   owner_dm_only: boolean
+  friends_enabled?: boolean
   sync_pending?: boolean
   online: boolean
   admin: string
@@ -310,6 +311,7 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
   const [loading, setLoading] = useState(true)
   const [unavailable, setUnavailable] = useState(false)
   const [busy, setBusy] = useState<PairAction>()
+  const [updating, setUpdating] = useState(false)
   const [intent, setIntent] = useState<'replace' | 'disconnect'>()
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -380,7 +382,7 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
   }, [status, unavailable, busy, intent, requestStatus, stillTargeted])
 
   async function change(action: PairAction, body?: PairBody) {
-    if (running.current || loading || !stillTargeted() || (action === 'restart' && gatewayRestarting)) return
+    if (running.current || loading || updating || !stillTargeted() || (action === 'restart' && gatewayRestarting)) return
     const current = generation.current
     const scope = route ? { connectionId: route, profile: 'default' } : 'default'
     const currentTarget = () => generation.current === current && stillTargeted()
@@ -448,7 +450,7 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
 
   const showForm = status && ((!status.paired && !status.restart_required) || intent === 'replace') && !unavailable
   const managed = status?.paired && status.managed
-  const blocked = loading || Boolean(busy)
+  const blocked = loading || Boolean(busy) || updating
   const showManager = busy === undefined && intent === undefined && !status?.restart_required &&
     ((status?.paired && (status.enabled || !status.managed)) || (!setup && unavailable))
 
@@ -542,6 +544,8 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
         {error && <p className="mt-3 text-xs text-destructive" role="alert">{error}</p>}
         {notice && <p className="mt-3 text-xs text-primary" role="status">{notice}</p>}
       </section>
+      <UpdatePanel route={route} stillTargeted={stillTargeted} onChanging={setUpdating}
+        blocked={loading || Boolean(busy || intent) || gatewayRestarting} />
       {showManager && (
         <>
           <Manager key={status?.account_id || 'legacy'} />
@@ -554,6 +558,220 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
         </>
       )}
     </>
+  )
+}
+
+type UpdateStatus = {
+  current: string
+  builtin: string
+  previous?: string
+  available?: string
+  revision?: string
+  running?: string
+  restart_started?: boolean
+  state: 'current' | 'available' | 'image_required' | 'pending' | 'staged' | 'rolled_back' | 'disabled'
+  message?: string
+}
+type UpdateAction = 'status' | 'check' | 'install' | 'rollback' | 'restart'
+const versionNumber = /^\d+\.\d+\.\d+$/
+
+function readUpdate(value: UpdateStatus): UpdateStatus {
+  const version = (s: unknown) => typeof s === 'string' && versionNumber.test(s)
+  if (!version(value?.current) || !version(value.builtin) ||
+      !['current', 'available', 'image_required', 'pending', 'staged', 'rolled_back', 'disabled'].includes(value.state) ||
+      [value.previous, value.available, value.running].some(s => s != null && s !== '' && !version(s)) ||
+      (value.message != null && typeof value.message !== 'string') ||
+      (value.restart_started != null && typeof value.restart_started !== 'boolean') ||
+      (value.state === 'available' && (!version(value.available) || typeof value.revision !== 'string' ||
+        !/^[a-f0-9]{40}$/.test(value.revision)))) throw new Error()
+  return value
+}
+
+function updateError(error: unknown) {
+  if (error instanceof Error && 'body' in error && typeof error.body === 'string') {
+    try {
+      const { detail } = JSON.parse(error.body)
+      if (detail === 'not_owner') return '请使用本人的默认智能体管理微信插件。'
+      // The updater emits short Chinese messages. Never echo an exception, an archive or the whole response.
+      if (typeof detail === 'string' && detail.length <= 240 && /[\u4e00-\u9fff]/.test(detail)) return detail
+    } catch { /* The connection can drop while the gateway restarts. */ }
+  }
+  return '暂时无法确认插件状态。请稍后刷新。'
+}
+
+function UpdatePanel({ route, stillTargeted, blocked, onChanging }: {
+  route: string | null; stillTargeted: () => boolean; blocked: boolean; onChanging: (busy: boolean) => void
+}) {
+  const [view, setView] = useState<UpdateStatus>()
+  const [action, setAction] = useState<UpdateAction>()
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const generation = useRef(0)
+  const lock = useRef(false)
+  const request = useCallback(async (method: Exclude<UpdateAction, 'restart'>, body?: object) => {
+    if (!stillTargeted()) throw new Error()
+    return readUpdate(await hermesApiAs<UpdateStatus>({ connectionId: route, profile: 'default' }, {
+      path: '/api/plugins/wechat_native/updates/' + method + '?profile=default',
+      method: method === 'status' ? 'GET' : 'POST', body, timeoutMs: method === 'status' ? 6000 : 60000
+    }))
+  }, [route, stillTargeted])
+
+  // Opening the platform reads only local state. The remote check always needs a click.
+  const refresh = useCallback(async () => {
+    if (lock.current) return
+    const key = ++generation.current
+    const accepts = () => key === generation.current && stillTargeted()
+    setAction('status')
+    setNotice('')
+    setError('')
+    try {
+      const next = await request('status')
+      if (accepts()) setView(next)
+    } catch (err) {
+      if (accepts()) {
+        setView(undefined)
+        setError(updateError(err))
+      }
+    } finally {
+      if (accepts()) setAction(undefined)
+    }
+  }, [request, stillTargeted])
+
+  useEffect(() => {
+    void refresh()
+    return () => { generation.current++ }
+  }, [refresh])
+
+  async function change(kind: Exclude<UpdateAction, 'status'>) {
+    if (blocked || action || lock.current || !view || !stillTargeted()) return
+    const key = ++generation.current
+    const accepts = () => key === generation.current && stillTargeted()
+    const scope = route ? { connectionId: route, profile: 'default' } : 'default'
+    const expected = view.current
+    const target = kind === 'install' ? view.available : kind === 'rollback' ? view.previous : view.current
+    if (!target || (kind === 'install' && view.state !== 'available')) return
+    lock.current = true
+    onChanging(kind !== 'check')
+    setAction(kind)
+    setNotice('')
+    setError('')
+    try {
+      const next = kind === 'restart' ? view : await request(kind,
+        kind === 'check' ? {} : kind === 'rollback' ? { expected } : { expected, revision: view.revision })
+      if (!accepts()) return
+      setView(next)
+      if (kind === 'check') {
+        if (next.state === 'current' && !next.message) setNotice('已是最新版本。')
+        return
+      }
+      if (next.state === 'image_required' || next.state === 'disabled') return
+      if (next.current !== target) {
+        setError('插件版本已改变，请核对当前版本。')
+        return
+      }
+      if (next.state === 'staged') {
+        setNotice('版本已暂存，消息网关下次启用时生效。')
+        return
+      }
+      if (next.state === 'pending') {
+        setAction('restart')
+        // A restart request is not evidence that the new plugin loaded.
+        if (kind !== 'restart' && next.restart_started) await watchGatewayRestartOutcome(scope)
+        else if (!await runGatewayRestart(scope)) {
+          if (accepts()) setError('网关尚未完成重启。可稍后重新应用或回滚。')
+          return
+        }
+      }
+      for (let attempt = 0; attempt < 15 && accepts(); attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 1500))
+        if (!accepts()) return
+        let active: UpdateStatus
+        try { active = await request('status') } catch { continue }
+        if (!accepts()) return
+        setView(active)
+        if (active.current !== target) {
+          setError(active.state === 'rolled_back' ? '新版未能启动，插件已自动回退。' : '插件版本已改变，请核对当前版本。')
+          return
+        }
+        if (active.running === target && active.state !== 'pending') {
+          setNotice(kind === 'rollback' ? '已回滚，当前运行 v' + target + '。' : '插件 v' + target + ' 已生效。')
+          return
+        }
+      }
+      if (accepts()) setError('尚未确认新版本运行。请刷新状态，必要时回滚。')
+    } catch (err) {
+      if (!accepts()) return
+      setError(updateError(err))
+      // A broken response can follow a successful switch. Only read back, never repeat a mutation.
+      if (kind !== 'check' || view.state === 'available') {
+        try {
+          const latest = await request('status')
+          if (accepts()) setView(latest)
+        } catch { if (accepts()) setView(undefined) }
+      }
+    } finally {
+      if (accepts()) {
+        lock.current = false
+        onChanging(false)
+        setAction(undefined)
+      }
+    }
+  }
+
+  const busy = blocked || Boolean(action)
+  const candidate = view?.state === 'available'
+  const pending = view?.state === 'pending'
+  const staged = view?.state === 'staged'
+  const imageRequired = view?.state === 'image_required'
+  const progress = action && {
+    status: '正在读取本地版本…', check: '正在检查更新和兼容性…', install: '正在下载并校验插件…',
+    rollback: '正在恢复上一版…', restart: '正在等待网关加载插件…'
+  }[action]
+  return (
+    <section aria-label="微信插件" className="mt-5 grid min-w-0 gap-3 rounded-xl border border-border bg-background p-4 text-sm text-foreground">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <h4 className="font-semibold">微信插件</h4>
+        {view && <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs">v{view.current}</span>}
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          {view && view.state !== 'disabled' && !pending && (
+            <Button disabled={busy} loading={action === 'check'} onClick={() => void change('check')}
+              size="sm" type="button" variant="outline">检查更新</Button>
+          )}
+          <Button aria-label="刷新插件状态" disabled={busy} onClick={() => void refresh()}
+            size="icon-xs" type="button" variant="ghost">
+            <RefreshCw aria-hidden className={action === 'status' ? 'animate-spin' : undefined} />
+          </Button>
+        </div>
+      </div>
+      {view && <div className={'flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 ' + caption}>
+        <span className="inline-flex items-center gap-1.5">
+          <StatusDot tone={pending ? 'warn' : view.running === view.current ? 'good' : 'muted'} />
+          {view.running ? '运行中 v' + view.running : '尚未确认运行版本'}
+        </span>
+        <span>镜像内置 v{view.builtin}</span>
+      </div>}
+      {view && candidate && <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/50 p-3">
+        <p className="text-xs">可升级至 v{view.available} <code className="ml-1 text-muted-foreground">{view.revision?.slice(0, 8)}</code></p>
+        <Button disabled={busy} loading={action === 'install'} onClick={() => void change('install')}
+          size="sm" type="button">升级微信插件</Button>
+      </div>}
+      <div className="grid gap-1 text-xs empty:hidden" aria-live="polite">
+        {imageRequired && !view?.message?.includes('本次需要更新 Docker 镜像') && <p className="font-medium">本次需要更新 Docker 镜像。</p>}
+        {(pending || staged) && !action && !view?.message && <p>{pending ? '已切换插件，等待网关加载。' : '版本已暂存，消息网关下次启用时生效。'}</p>}
+        {view?.state === 'disabled' && !view.message && <p>当前镜像未启用插件更新。</p>}
+        {view?.message && !progress && <p className={caption}>{view.message}</p>}
+        {progress && <p className={caption}>{progress}</p>}
+        {notice && <p className="text-primary">{notice}</p>}
+        {error && <p role="alert" className="text-destructive">{error}</p>}
+        {(candidate || pending || staged || view?.previous) && <p className={caption}>{staged ? '网关当前未运行，启用后会加载暂存版本。微信配对和聊天记录会保留。' : '升级或回滚会短暂重启消息网关。微信配对和聊天记录会保留。'}</p>}
+      </div>
+      {view && (pending || (view.previous && view.state !== 'disabled')) && <div className="flex flex-wrap items-center gap-2">
+        {pending && <Button disabled={busy} onClick={() => void change('restart')}
+          size="sm" type="button" variant="outline">重新应用插件</Button>}
+        {view.previous && <Button disabled={busy} loading={action === 'rollback'} onClick={() => void change('rollback')}
+          size="sm" type="button" variant="outline">回滚到 v{view.previous}</Button>}
+      </div>}
+    </section>
   )
 }
 
@@ -639,7 +857,7 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
               onCheckedChange={enabled => void save(enabled)} size="xs" />
           </div>
           <p className={caption}>默认智能体的一次性或周期定时任务可自动投递结果，也可在满足条件时调用微信工具或 MCP 发送给不同好友和群，无需逐次确认。</p>
-          <p className={caption}>管理员微信私聊可直接操作。好友、群成员和其他智能体无权代发。</p>
+          <p className={caption}>管理员可以私聊机器人，也可以在群里 @ 机器人，给好友或其他群发消息、文件和原生提醒。其他群成员、好友和独立智能体无权代发。</p>
           <p className={caption}>手机 App 的「Hermes 配对」管理当前绑定的「主动外发授权」。关闭本页的投递开关后，只能发给管理员或文件传输助手。</p>
           {snapshot?.editable === false && <p className={caption}>此设置由服务环境固定。</p>}
           {!snapshot && !error && <p className={caption} role="status">正在读取…</p>}
@@ -749,7 +967,7 @@ function OwnerMcpSettings({ route, stillTargeted }: OwnerMcpProps) {
   return (
     <div className="grid min-w-0 gap-3 border-t border-border p-4">
       <p className={caption}>Hermes 默认智能体已经内置微信工具。仅在你本人使用独立的标准 MCP 客户端时，才需要生成专用凭据。</p>
-      <p className={caption}>持有凭据即可查找联系人、发微信和创建定时任务。仅将它配置给专用 stdio 服务进程的 <code>WN_MCP_OWNER_TOKEN</code>，请勿放入聊天、共享环境或其他智能体配置。</p>
+      <p className={caption}>持有凭据即可查找联系人、发微信、读写收藏和创建定时任务。仅将它配置给专用 stdio 服务进程的 <code>WN_MCP_OWNER_TOKEN</code>，请勿放入聊天、共享环境或其他智能体配置。</p>
       {snapshot && (
         <div className="flex flex-wrap items-center gap-2">
           <span className="mr-auto text-xs">{snapshot.enabled ? '已签发凭据' : '未签发凭据'}</span>
@@ -1135,8 +1353,9 @@ function Manager() {
           {state.sync_pending && <p role="status" className="mt-2 text-xs text-destructive">手机授权名单正在同步</p>}
           <p className={'mt-2 ' + caption}>
             {!state.admin ? '首次使用，请搜索并核对你本人的微信，设为唯一管理员。' :
-              state.owner_dm_only ? '当前仅回复管理员私聊。' :
-                '已授权好友可私聊，也可在共同群聊中 @ 机器人。'}
+              state.friends_enabled === false ? '当前仅管理员可私聊或在群里 @ 机器人。' :
+                state.owner_dm_only ? '当前仅回复管理员私聊。' :
+                  '管理员和已授权好友可私聊，也可在共同群聊中 @ 机器人。仅管理员可主动代发。'}
           </p>
           {state.admin && (
             <div className={row}>

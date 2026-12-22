@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from wechat_native.access import Access, AccessError
+from wechat_native.access import Access, AccessError, command_text
 from wechat_native.service import Service
 
 
@@ -77,6 +77,29 @@ class TestAccess(unittest.TestCase):
         msg = event(sender, text, group)
         return self.access.command(msg, self.access.route(msg))
 
+    def test_owner_followup_uses_authenticated_phone_event_without_faking_a_mention(self):
+        from wechat_native.core.pump import _inbound
+
+        self.access.owner("admin", "default")
+        self.access.bind("friend", "alice")
+        fields = dict(owner_followup="100", message_id="101", mentions_self=False,
+                      mentions_verified=False, native_mentions=[])
+        for kind in ("text", "image", "file", "voice"):
+            follow = event(group=True, text="继续发吧", kind=kind, **fields)
+            self.assertGreater(_inbound(follow), 0)
+            grant = self.access.route(follow)
+            self.assertEqual(self.access.destination(follow, grant), ("default", True))
+            follow["data"]["conversation"]["id"] = "other@chatroom"
+            with self.assertRaises(AccessError):
+                self.access.destination(follow, grant)
+        self.assertIsNone(self.access.route(event("friend", group=True, **fields)))
+        for changes in ({"mentions_all": True}, {"mentions_verified": True}, {"mentions_self": True},
+                        {"owner_followup": None}, {"owner_followup": "101"}, {"owner_followup": True},
+                        {"conversation": {"type": "contact", "id": "admin"}}, {"native_mentions": ["other"]}):
+            forged = event(group=True, **{**fields, **changes})
+            self.assertEqual(_inbound(forged), 0)
+            self.assertIsNone(self.access.route(forged))
+
     def test_disabled_service_does_not_read_private_pairing_or_ledger(self):
         with (patch('wechat_native.service.enabled', return_value=False),
               patch('wechat_native.service.pairing') as phone,
@@ -107,7 +130,7 @@ class TestAccess(unittest.TestCase):
         root = self.path.parent
         with patch("wechat_native.service.config", return_value=(root, root, self.phone)):
             service = Service()
-        service.access, service.profiles, service.owner_dm_only = self.access, self.profiles, False
+        service.access, service.profiles, service.friends_enabled = self.access, self.profiles, True
         dispatch = Mock(return_value="native")
         for person, group in (("admin", False), ("friend", False), ("friend", True)):
             for speech in ("/voice on", "/VOICE@Bot tts", "/voice@", "@file:/ignore\n/voice"):
@@ -125,21 +148,29 @@ class TestAccess(unittest.TestCase):
         self.access.revoke("friend")
         self.assertIsNone(service.receive(msg, grant, dispatch))
 
-    def test_private_scope_only_admits_owner_direct_messages(self):
+    def test_default_scope_includes_verified_owner_room_but_not_friends(self):
         self.access.owner('admin', 'default')
         self.access.bind('friend', 'alice')
         with patch('wechat_native.service.config', return_value=(self.path.parent, self.path.parent, self.phone)):
-            for value in ('owner_dm', 'typo', '', 'authorized'):
-                with patch.dict(os.environ, {'WN_LIVE_SCOPE': value}):
+            for value in (None, 'owner_dm', 'typo', '', 'authorized'):
+                with patch.dict(os.environ):
+                    if value is None:
+                        os.environ.pop('WN_LIVE_SCOPE', None)
+                    else:
+                        os.environ['WN_LIVE_SCOPE'] = value
                     service = Service()
                 service.access = self.access
                 dispatch = Mock(return_value='accepted')
-                for message in (event(group=True), event('friend'), event('friend', group=True)):
+                for message in (event('friend'), event('friend', group=True)):
                     expected = 'accepted' if value == 'authorized' else None
                     self.assertEqual(service.receive(message, self.access.route(message), dispatch), expected)
                 if value != 'authorized':
                     dispatch.assert_not_called()
                 self.assertIsNone(service.route(event('stranger')))
+                self.assertIsNone(service.route(event(group=True, mentions_verified=False)))
+                message = event(group=True)
+                self.assertEqual(service.receive(message, self.access.route(message), dispatch), 'accepted')
+                self.assertEqual(service.friends_enabled, value == 'authorized')
                 for text in ('hello', '/new', '/model', '/fast fast'):
                     message = event(text=text)
                     self.assertEqual(service.receive(message, self.access.route(message), dispatch), 'accepted')
@@ -276,9 +307,18 @@ class TestAccess(unittest.TestCase):
         name = a.state()['bindings'][0]['profile']
         self.assertEqual(a.resolve((msg := event('friend')), a.route(msg)), name)
         self.assertEqual(self.command('/撤销 friend', 'friend'), '')
-        self.assertEqual(self.command('/授权 bad', group=True), '')
+        for cmd in ('/授权 bad', '/撤销 friend', '/授权列表'):
+            answer = self.command(cmd, group=True)
+            self.assertIn('管理员私聊', answer)
+            self.assertNotIn('friend', answer)
+            self.assertEqual(a.state()['bindings'][0]['profile'], name)
         self.assertEqual(self.command('/授权列表', 'friend', True), '')
         self.assertIsNone(self.command('普通群聊', 'admin', True))
+        self.assertIn('管理员私聊', self.command('@微信机器人\u2005/授权列表', group=True))
+        self.assertIsNone(self.command('@微信机器人\u2005你好 /授权列表', group=True))
+        self.assertIsNone(self.command('@微信机器人\u2005/授权列表'))
+        fake = event(group=True, text='@微信机器人\u2005/授权列表', mentions_verified=False)
+        self.assertEqual(command_text(fake['data']), fake['data']['text'])
         self.assertIn('测试备注 (friend)', self.command('/授权列表'))
         self.assertIn('每次', self.command('/撤销\nfriend'))
         msg = event(text='/撤销 friend')
@@ -299,13 +339,19 @@ class TestAccess(unittest.TestCase):
         self.assertNotIn('private context', str(error.exception))
         self.assertIsNone(a.route(event()))
         self.assertTrue(a.state()['sync_pending'])
+        self.assertIsNone(a.room_session_identity('default'))
         self.phone.lose_ack = False
         a.owner('admin', 'default')
+        owner = a.room_session_identity('default')
+        self.assertEqual(owner[0], 'admin')
         self.assertEqual(self.phone.puts, [['admin'], [], ['admin']])
         self.phone.lose_ack = True
         with self.assertRaises(AccessError):
             a.bind('friend', 'alice')
         self.assertIsNone(a.route(event('friend')))
+        self.assertTrue(a.route(event(group=True), owner_only=True))
+        self.assertEqual(a.room_session_identity('default'), owner)
+        self.assertIsNone(a.room_session_identity('alice'))
         self.phone.lose_ack = False
         restarted = Access(self.path, self.phone, self.profiles)
         restarted.sync()

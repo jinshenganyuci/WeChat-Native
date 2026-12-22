@@ -119,6 +119,21 @@ func (p *peer) readPage(call *directoryCall, m message) directoryResult {
 		if (!contact && !room) || id <= last {
 			return rejected
 		}
+		if item.RoomNickname != "" && (call.room == "" || utf8.RuneCountInString(item.RoomNickname) > 128 ||
+			strings.IndexFunc(item.RoomNickname, unicode.IsControl) >= 0) {
+			return rejected
+		}
+		if call.room != "" {
+			// Older hooks may return the account's private remark as a display name.
+			item.Remark = ""
+			item.DisplayName = item.RoomNickname
+			if item.DisplayName == "" {
+				item.DisplayName = item.Nickname
+			}
+			if item.DisplayName == "" {
+				item.DisplayName = id
+			}
+		}
 		last = id
 		item.CachedAt = now
 	}

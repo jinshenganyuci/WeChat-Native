@@ -79,6 +79,16 @@ final class NativeQuote {
         return new NativeInbox.Header(local, server, chat, type, reply.sender);
     }
 
+    // The checked native row can supply its media kind to an owner reply.
+    // No content, filename or sender is taken from a quoted preview. Reading
+    // bytes still needs an independently accepted, currently authorized event.
+    static boolean ownerMediaPreview(NativeInbox.Header reply, String chat, long local, long server,
+                                     int direction, String kind) {
+        return reply != null && reply.owner && reply.room && reply.chat.equals(chat) && direction == 0
+                && local > 0 && local < reply.local && server > 0 && server != reply.server
+                && ("image".equals(kind) || "native_gif".equals(kind) || "file".equals(kind) || "video".equals(kind));
+    }
+
     private static Original original(ClassLoader loader, String chat, long server, boolean sending,
                                      String self, NativeInbox.Header reply) throws Exception {
         if (server <= 0 || !(NativeTarget.person(chat) || NativeTarget.room(chat))) return null;
@@ -101,11 +111,15 @@ final class NativeQuote {
             NativeInbox.Header source = previewHeader(self, reply, chat, local, server, type, direction);
             if (source == null) return null;
             admitted = NativeInbox.read(loader, self, source, "candidate");
-            if (admitted == null) return null;
+            if (admitted == null && !reply.owner) return null;
         }
         String kind = new NativeInbox.Header(local, server, chat, type, null).kind();
         if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
         if (kind == null) return null;
+        if (roomPreview && admitted == null) {
+            return ownerMediaPreview(reply, chat, local, server, direction, kind)
+                    ? new Original(row, local, kind, null) : null;
+        }
         String text = null;
         if ("text".equals(kind) && admitted != null) {
             text = NativeInbox.checkedText(admitted.getString("text"));

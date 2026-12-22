@@ -11,7 +11,7 @@ import (
 )
 
 // The paired client identity and current binding come from TLS and the four
-// binding headers. Only the ledger can resolve the administrator's DM event.
+// binding headers. The ledger verifies the owner proof and any inbox events.
 type favoriteService interface {
 	QueryFavorites(context.Context, string, model.Binding, model.FavoriteQuery) (model.FavoritePage, error)
 	AddFavorite(context.Context, string, model.Binding, string, model.FavoriteAdd) (model.FavoriteReceipt, error)
@@ -30,6 +30,21 @@ func (f *favoriteField) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Distinguish a missing proof on a legacy DM request from a partial proof.
+type favoriteProofFields struct {
+	OwnerID   favoriteField `json:"owner_id"`
+	Timestamp *int64        `json:"timestamp"`
+	Signature favoriteField `json:"signature"`
+}
+
+func (fields favoriteProofFields) proof() (model.FavoriteProof, bool) {
+	if fields.Timestamp == nil {
+		return model.FavoriteProof{}, fields.OwnerID == "" && fields.Signature == ""
+	}
+	return model.FavoriteProof{OwnerID: string(fields.OwnerID), Timestamp: *fields.Timestamp,
+		Signature: string(fields.Signature)}, *fields.Timestamp > 0
+}
+
 func (h *handler) favorite(w http.ResponseWriter, r *http.Request, client string, b model.Binding, add bool) {
 	service, ok := h.backend.(favoriteService)
 	if !ok {
@@ -41,7 +56,8 @@ func (h *handler) favorite(w http.ResponseWriter, r *http.Request, client string
 		return
 	}
 	var body struct {
-		OriginEventID string        `json:"origin_event_id"`
+		favoriteProofFields
+		OriginEventID favoriteField `json:"origin_event_id"`
 		Q             favoriteField `json:"q"`
 		Kind          favoriteField `json:"kind"`
 		Limit         *int          `json:"limit"`
@@ -52,8 +68,10 @@ func (h *handler) favorite(w http.ResponseWriter, r *http.Request, client string
 		decodeError(w, err)
 		return
 	}
+	proof, valid := body.proof()
 	query := model.FavoriteQuery{
-		OriginEventID: body.OriginEventID, Q: string(body.Q), Kind: string(body.Kind),
+		FavoriteProof: proof,
+		OriginEventID: string(body.OriginEventID), Q: string(body.Q), Kind: string(body.Kind),
 		Cursor: string(body.Cursor), ID: string(body.ID),
 	}
 	if body.Limit != nil {
@@ -65,7 +83,7 @@ func (h *handler) favorite(w http.ResponseWriter, r *http.Request, client string
 	} else if query.ID == "" {
 		query.Limit = 10
 	}
-	if !query.Valid() {
+	if !valid || !query.Valid() {
 		fail(w, 400, "invalid_request")
 		return
 	}
@@ -98,7 +116,8 @@ func addFavorite(w http.ResponseWriter, r *http.Request, service favoriteService
 		return
 	}
 	var body struct {
-		OriginEventID string        `json:"origin_event_id"`
+		favoriteProofFields
+		OriginEventID favoriteField `json:"origin_event_id"`
 		Kind          string        `json:"kind"`
 		Text          favoriteField `json:"text"`
 		URL           favoriteField `json:"url"`
@@ -109,11 +128,13 @@ func addFavorite(w http.ResponseWriter, r *http.Request, service favoriteService
 		decodeError(w, err)
 		return
 	}
+	proof, valid := body.proof()
 	input := model.FavoriteAdd{
-		OriginEventID: body.OriginEventID, Kind: body.Kind, Text: string(body.Text),
+		FavoriteProof: proof,
+		OriginEventID: string(body.OriginEventID), Kind: body.Kind, Text: string(body.Text),
 		URL: string(body.URL), Title: string(body.Title), SourceEventID: string(body.SourceEventID),
 	}
-	if !input.Valid() {
+	if !valid || !input.Valid() {
 		fail(w, 400, "invalid_request")
 		return
 	}

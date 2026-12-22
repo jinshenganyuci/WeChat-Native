@@ -37,11 +37,16 @@ KEY_ENV = "HERMES_CUSTOM_FIXTURE_API_KEY"
 PLATFORM = "wechat_native"
 CAPTION = "\n\n".join(f"第{n}段 " + "图文测试。" * 200 for n in (1, 2))
 FAVORITES_TOOL = "wechat_favorites"
+MCP_FAVORITES_TOOL = "mcp__wechat_native__favorites"
 FAVORITES_QUERY = "查一下微信收藏里关于 FAVORITES_QUERY 的内容"
-FAVORITES_WRITE = "帮我收藏到微信：FAVORITES_WRITE"
+FAVORITES_WRITE = "把刚才的结果整理成一句话，存到微信收藏。"
+FAVORITES_SUMMARY = "FAVORITES_WRITE：整理后的离线摘要。"
+FAVORITES_MCP = "用 MCP 整理一下之前保存的内容，另存成笔记。"
+FAVORITES_SEARCH = {"action": "search", "q": "FAVORITES_QUERY"}
+FAVORITES_NOTE = {"action": "add_note", "text": "这是模型整理的收藏笔记。"}
 FAVORITES_CASES = {
-    FAVORITES_QUERY: ("query", {"action": "search", "q": "FAVORITES_QUERY"}, "FAVORITES_RESULT", "FAVORITES_QUERY_OK"),
-    FAVORITES_WRITE: ("write", {"action": "add_text", "text": "FAVORITES_WRITE"}, "322", "FAVORITES_WRITE_OK"),
+    FAVORITES_QUERY: ("query", FAVORITES_SEARCH, "FAVORITES_RESULT", "FAVORITES_QUERY_OK"),
+    FAVORITES_WRITE: ("write", {"action": "add_text", "text": FAVORITES_SUMMARY}, "322", "FAVORITES_WRITE_OK"),
 }
 SEND_TOOL = "wechat_send"
 SOURCE_ROOM = "123@chatroom"  # Synthetic.message's native group, absent from the directory.
@@ -55,6 +60,8 @@ RETRY_TEXT = "收到后请查阅补充说明"
 SEND_OWNER = "用微信给我发消息：DELIVERY_SELF"
 SEND_HELPER = "给文件传输助手发消息：DELIVERY_HELPER"
 SEND_OTHER = "用微信给小李发消息：DELIVERY_OTHER"
+SEND_REPLY = "已核实发送结果，附上相关说明。"
+DM_SCHEDULE = "一分钟后把整理好的报告发给我，用默认收件人。"
 SEND_MCP = "用微信给小李发消息：DELIVERY_MCP"
 MCP_PROPOSAL = {"target": "小李", "text": "DELIVERY_MCP"}
 SEND_CASES = {
@@ -82,10 +89,12 @@ ROOM_CORRECTION = "是 agi，打错了"
 ROOM_TASK = "查找网盘里的最新版 agi .sh，作为文件返回给本群。"
 ROOM_SEND_NOW = "查一下本群，现在把 agi 最新版发到本群，再补一句请查收。"
 ROOM_NOTE = "请查收。"
-ROOM_SEND = "在群里查找好友和群成员，然后尝试直接发给我和小李"
+ROOM_SEND = "发给我和小李，再在本群和星河群同时提醒两位负责人。"
+ROOM_NOTICE = "请查收最新版本。"
 ROOM_SCHEDULES = {
     ROOM_CORRECTION: (SEND_TOOL, "current_room"),
     "用 MCP 一分钟后把最新版 agi .sh 发到本群": (MCP_SCHEDULE_TOOL, "current_room"),
+    "一分钟后把最新版 agi .sh 发到这里，用默认收件人": (SEND_TOOL, None),
     "一分钟后用原生定时任务把最新版 agi .sh 发回原会话": (ROUTINE_TOOL, "origin"),
     "一分钟后用原生定时任务把最新版 agi .sh 发到本群": (ROUTINE_TOOL, f"{PLATFORM}:{SOURCE_ROOM}"),
 }
@@ -226,7 +235,7 @@ def drive_steps(choice, messages, tools, prefix, steps, final):
             return
         # A failed result can include a numeric "sent" field. Require the actual
         # state even when tool_call wraps a JSON string in its result envelope.
-        if expected in ("sent", "denied", "choose"):
+        if expected in ("sent", "denied", "choose", "synced", "partial"):
             matches = re.search(rf'''["']state["']\s*:\s*["']{expected}["']''', result.replace('\\"', '"'))
         else:
             matches = expected in result
@@ -278,6 +287,9 @@ def news_turn(choice, messages, tools, case, cursors, media):
                                   "media": [str(media["latest"].path)], "text": update}, "sent"),
                 (case.send_tool, {**extra, "targets": ["远山", "wxid_li"], "text": update + " 摘要"}, "sent"),
             ]
+            if case == ROOM_NEWS:
+                steps.extend([(MCP_FAVORITES_TOOL, FAVORITES_SEARCH, "FAVORITES_RESULT"),
+                              (FAVORITES_TOOL, FAVORITES_NOTE, "synced")])
         else:
             steps = [(case.send_tool, {**extra, "target": case.target, "text": update}, "sent")]
         # A distinct report remains an independent action, even to an already reached target.
@@ -401,34 +413,44 @@ def model_endpoint(key, media, model_holds):
                         return self.send_error(503, "Fixture timed out waiting for progress assertion")
                     reply = PROGRESS_RESPONSE + progress_prompt
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
-            if primary and (plan := next((p for prompt, p in GUI_PLANS.items() if last.endswith(prompt)), None)):
+            if primary and (plan := next((p for prompt, p in GUI_PLANS.items() if prompt in last), None)):
                 drive_steps(choice, messages, tools, plan[0], plan[1], "GUI_STEPS_OK")
             elif primary and last.endswith(ROOM_REQUEST):
                 choice["message"]["content"] = ROOM_CLARIFY
             elif primary and last.endswith(ROOM_SEND_NOW):
                 path = str(media["agi"].path)
-                # The final model response deliberately repeats the attachment.
-                # Only the verified phone receipts should reach the reply outbox.
+                # Retrying across tool aliases and repeating the same MEDIA must
+                # leave the distinct explanation and second attachment intact.
+                file = {"target": "current_room", "media": [path], "request_id": "room-file-retry"}
                 drive_steps(choice, messages, tools, "room_now", [
                     (SEND_TOOL, {"action": "search", "target": "本群"}, SOURCE_ROOM),
-                    (SEND_TOOL, {"action": "send", "target": "current_room", "media": [path]}, "sent"),
+                    (SEND_TOOL, {"action": "send", **file}, "sent"),
+                    (MCP_SEND_TOOL, file, "sent"),
                     (MCP_SEND_TOOL, {"target": "本群", "text": ROOM_NOTE}, "sent"),
-                ], f"DELIVERY_MODEL_UNVERIFIED_REPLY\nMEDIA:{path}")
+                ], f"{SEND_REPLY}\nMEDIA:{path}\nMEDIA:{media['file'].path}")
             elif primary and last.endswith(ROOM_SEND):
                 drive_steps(choice, messages, tools, "room_send", [
                     (SEND_TOOL, {"action": "search", "target": "星河"}, GUI_ROOM),
                     ("mcp__wechat_native__members", {"target": "星河", "member": "小王"}, "wxid_wang"),
-                    (SEND_TOOL, SEND_CASES[SEND_OWNER][1], "denied"),
-                    (MCP_SEND_TOOL, MCP_PROPOSAL, "denied"),
-                    (SEND_TOOL, {"action": "send", "target": GUI_ROOM, "text": "OTHER_ROOM"}, "denied"),
-                ], "ROOM_SEND_DENIED")
+                    (SEND_TOOL, SEND_CASES[SEND_OWNER][1], "sent"),
+                    (MCP_SEND_TOOL, MCP_PROPOSAL, "sent"),
+                    (SEND_TOOL, {"action": "send", "target": "本群", "members": list(ROOM_MEMBERS),
+                                 "text": ROOM_NOTICE}, "sent"),
+                    (MCP_SEND_TOOL, {"target": GUI_ROOM, "members": list(ROOM_MEMBERS),
+                                     "text": ROOM_NOTICE}, "sent"),
+                ], "ROOM_SEND_OK")
+            elif primary and last.endswith(DM_SCHEDULE):
+                drive_steps(choice, messages, tools, "dm_default", [
+                    (MCP_SCHEDULE_TOOL, {"schedule": "in 1m", "prompt": ROUTINE_NAME, "name": "DM_DEFAULT"}, "job_id"),
+                ], "DM_DEFAULT_CREATED")
             elif primary and (request := next((q for q in ROOM_SCHEDULES if last.endswith(q)), None)):
                 name, target = ROOM_SCHEDULES[request]
                 args = {"schedule": "in 1m", "prompt": ROOM_TASK, "name": "AGI_GROUP"}
                 if name == ROUTINE_TOOL:
                     args.update(action="create", deliver=target, wrap_response="off")
                 else:
-                    args["target"] = target
+                    if target is not None:
+                        args["target"] = target
                     if name == SEND_TOOL:
                         args["action"] = "schedule"
                 drive_steps(choice, messages, tools, f"room_create_{len(users)}",
@@ -440,6 +462,11 @@ def model_endpoint(key, media, model_holds):
                             f"MEDIA:{media['agi'].path}")
             elif primary and (news := next((case for case in (*NEWS_JOBS, ROOM_NEWS) if case.channel in last), None)):
                 news_turn(choice, messages, tools, news, cursors, media)
+            elif primary and last.endswith(FAVORITES_MCP):
+                drive_steps(choice, messages, tools, f"favorite_mcp_{len(users)}", [
+                    (MCP_FAVORITES_TOOL, FAVORITES_SEARCH, "FAVORITES_RESULT"),
+                    (MCP_FAVORITES_TOOL, FAVORITES_NOTE, "synced"),
+                ], "FAVORITES_MCP_OK")
             elif primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
                                               if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments, expected, success = favorite
@@ -453,7 +480,7 @@ def model_endpoint(key, media, model_holds):
                                                     success if valid else "FAVORITES_BAD_TOOL_RESULT")
                 else:
                     offer_tool(choice, messages, tools, FAVORITES_TOOL, arguments, call_id,
-                               "FAVORITES_DENIED", description="搜索、查看或添加本人微信收藏")
+                               "FAVORITES_DENIED", description="")
             elif primary and last.endswith((ROUTINE_REQUEST, ROUTINE_GROUP, ROUTINE_LOCAL)):
                 # Exercise the model-facing native tool and its default delivery
                 # policy without a supplied destination. Also attempt explicit
@@ -484,14 +511,13 @@ def model_endpoint(key, media, model_holds):
                     offer_tool(choice, messages, tools, MCP_SEND_TOOL, MCP_PROPOSAL,
                                "call_send_mcp", "DELIVERY_DENIED", description="")
                 else:
-                    choice["message"]["content"] = "DELIVERY_MODEL_UNVERIFIED_REPLY"
+                    choice["message"]["content"] = SEND_REPLY
             elif primary and (send := next((case for prompt, case in SEND_CASES.items()
                                            if str(users[-1]).endswith(prompt)), None)):
                 operation, arguments = send
                 call_id = "call_send_" + operation
                 if tool_result(messages, call_id) is not None:
-                    # The administrator DM should return the actual receipt.
-                    choice["message"]["content"] = "DELIVERY_MODEL_UNVERIFIED_REPLY"
+                    choice["message"]["content"] = SEND_REPLY + f"\nMEDIA:{media['file'].path}"
                 else:
                     offer_tool(choice, messages, tools, SEND_TOOL, arguments, call_id, "DELIVERY_DENIED", description="")
             self.respond({"id": "chatcmpl-local", "object": "chat.completion", "model": model,
@@ -611,6 +637,39 @@ async def exercise_media(turn, phone, calls, home, friend):
             assert header == f"data:{sample.mime};base64", (key, header[:64])
             assert base64.b64decode(data, validate=True) == sample.payload, key
 
+        if key in ("png", "file"):
+            source = phone.events[-1]
+            quoted = {"available": True, "message_id": source["data"]["message_id"], "kind": sample.kind}
+            question = "帮我看看这条引用的原件"
+            fetched = len(phone.fetches)
+            await turn(sender, question, quoted=quoted)
+            assert phone.fetches[fetched:] == [(key, profile / "cache" / category)]
+            current = calls[-1][-1]
+            assert calls[-1][1] == sender and question in str(current)
+            if key == "png":
+                images = [p["image_url"]["url"] for p in current if p["type"] == "image_url"]
+                assert len(images) == 1 and base64.b64decode(images[0].partition(",")[2]) == sample.payload
+            else:
+                if isinstance(current, list):
+                    current = "".join(p["text"] for p in current if p["type"] == "text")
+                assert sample.payload.decode() in current and "included below" in current
+            assert phone.posts[-1][1]["reply_to_event_id"] == phone.events[-1]["event_id"]
+            assert phone.events[-1]["event_id"] != source["event_id"]
+
+    # The phone provides the reference type without content from another
+    # author. An administrator can retrieve the admitted original in that room.
+    await turn("alice", "file", room=True, mention=True, attachment=True)
+    source = phone.events[-1]
+    ref = {"available": True, "message_id": source["data"]["message_id"], "kind": "file"}
+    fetched = len(phone.fetches)
+    question = "帮我看看这个群里发过的原件"
+    await turn("admin", question, room=True, mention=True, quoted=ref)
+    assert phone.fetches[fetched:] == [("file", home / "cache" / "documents")]
+    current = calls[-1][-1]
+    if isinstance(current, list):
+        current = "".join(p["text"] for p in current if p["type"] == "text")
+    assert calls[-1][1] == "admin" and question in current and phone.media["file"].payload.decode() in current
+
     for sample in phone.media.values():
         sample.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         sample.path.write_bytes(sample.payload)
@@ -719,89 +778,105 @@ async def exercise_phase_two(turn, phone, calls, home, friend, runner):
         tts.assert_not_called()
 
 
+def assert_files(phone, posts, uploads, expected):
+    """The event reply must contain precisely these files, in order, with no redundant upload."""
+    files = [req["content"] for _, req in phone.posts[posts:] if req["content"]["type"] == "file"]
+    for name, part, (media_id, data) in zip(expected, files, phone.uploads[uploads:], strict=True):
+        sample = phone.media[name]
+        assert data == (sample.kind, sample.path.name, sample.payload)
+        assert part == {"type": "file", "media_id": media_id, "sha256": sample.sha256}
+
+
+def assert_favorites(phone, prior, origin, *, query=True, note=True):
+    queries, adds = prior
+    assert len(phone.favorite_queries) == queries + int(query)
+    assert len(phone.favorite_adds) == adds + int(note)
+    if query:
+        body = phone.favorite_queries[-1]
+        assert body.get("origin_event_id", "") == origin and "action" not in body and body["q"] == FAVORITES_SEARCH["q"]
+    if note:
+        body, key = phone.favorite_adds[-1]
+        assert body.get("origin_event_id", "") == origin and key
+        assert body["kind"] == "note" and body["text"] == FAVORITES_NOTE["text"]
+
+
 async def exercise_favorites(turn, phone, calls, ordinary_tools):
-    start = len(calls), len(phone.posts)
-    received = await turn("admin", FAVORITES_QUERY)
-    assert received.startswith("FAVORITES_QUERY_OK\nMEDIA:") and phone.posts[-1][1]["content"]["type"] == "text", (
-        received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
-        len(phone.favorite_queries), len(phone.favorite_adds))
-    owner_tool_turn(calls, start[0], FAVORITES_QUERY, ordinary_tools)
-    assert len(phone.posts) == start[1] + 1
-    assert "FAVORITES_RESULT" in calls[-1][3]
-    assert len(phone.favorite_queries) == 1 and not phone.favorite_adds
-    query = phone.favorite_queries[-1]
-    assert query["origin_event_id"] == phone.events[-1]["event_id"]
-    assert "action" not in query and query["q"] == "FAVORITES_QUERY"
+    for room in (False, True):
+        async def owner(prompt):
+            return await turn("admin", prompt, room=room, mention=room)
 
-    start = len(calls), len(phone.posts)
-    received = await turn("admin", FAVORITES_WRITE)
-    assert received == "FAVORITES_WRITE_OK", (
-        received, [(r[1], sorted(r[4]), str(r[-1])[-140:]) for r in calls[start[0]:]],
-        len(phone.favorite_queries), len(phone.favorite_adds))
-    owner_tool_turn(calls, start[0], FAVORITES_WRITE, ordinary_tools)
-    assert len(phone.posts) == start[1] + 1
-    assert "322" in calls[-1][3] and "synced" in calls[-1][3]
-    assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
-    add, key = phone.favorite_adds[-1]
-    assert add["origin_event_id"] == phone.events[-1]["event_id"] and key
-    assert add["kind"] == "text" and add["text"] == "FAVORITES_WRITE"
+        prior = len(phone.favorite_queries), len(phone.favorite_adds)
+        first, posts, uploads = len(calls), len(phone.posts), len(phone.uploads)
+        answer = await owner(FAVORITES_QUERY)
+        assert answer == "FAVORITES_QUERY_OK", answer
+        if not room:
+            owner_tool_turn(calls, first, FAVORITES_QUERY, ordinary_tools)
+        assert len(phone.posts) == posts + 2 and "FAVORITES_RESULT" in calls[-1][3]
+        assert_files(phone, posts, uploads, ["file"])
+        assert_favorites(phone, prior, phone.events[-1]["event_id"], note=False)
 
-    # Both users may normally invoke the gateway from a real group mention.
-    # Personal favorites remain invisible there and in the authorized friend's DM.
-    for sender, room in (("admin", True), ("alice", False), ("alice", True)):
-        start = len(calls), len(phone.posts)
-        assert await turn(sender, FAVORITES_QUERY, room=room, mention=room) == "FAVORITES_DENIED"
-        denied_tool_turn(calls, start[0], sender, FAVORITES_TOOL)
-        assert len(phone.posts) == start[1] + 1
-        assert "FAVORITES_RESULT" not in calls[-1][3]
-        assert len(phone.favorite_queries) == len(phone.favorite_adds) == 1
+        # The authenticated tool request can save a generated summary that
+        # does not occur verbatim in the original chat.
+        first, posts = len(calls), len(phone.posts)
+        answer = await owner(FAVORITES_WRITE)
+        assert answer == "FAVORITES_WRITE_OK", answer
+        if not room:
+            owner_tool_turn(calls, first, FAVORITES_WRITE, ordinary_tools)
+        assert len(phone.posts) == posts + 1 and "322" in calls[-1][3] and "synced" in calls[-1][3]
+        assert len(phone.favorite_adds) == prior[1] + 1
+        add, key = phone.favorite_adds[-1]
+        assert add["origin_event_id"] == phone.events[-1]["event_id"] and key
+        assert add["kind"] == "text" and add["text"] == FAVORITES_SUMMARY and add["text"] not in FAVORITES_WRITE
 
-    start = len(calls), len(phone.posts)
-    assert "FAVORITES_RESULT" in await turn("admin", "/收藏 搜索 FAVORITES_QUERY")
-    assert (len(calls), len(phone.posts)) == (start[0], start[1] + 1)
-    assert len(phone.favorite_queries) == 2 and len(phone.favorite_adds) == 1
-    query = phone.favorite_queries[-1]
-    assert query["origin_event_id"] == phone.events[-1]["event_id"]
-    assert "action" not in query and query["q"] == "FAVORITES_QUERY"
+        prior = len(phone.favorite_queries), len(phone.favorite_adds)
+        answer = await owner(FAVORITES_MCP)
+        assert answer == "FAVORITES_MCP_OK", answer
+        assert_favorites(phone, prior, phone.events[-1]["event_id"])
+
+        prior = len(phone.favorite_queries), len(phone.favorite_adds)
+        first, posts = len(calls), len(phone.posts)
+        assert "FAVORITES_RESULT" in await owner("/收藏 搜索 FAVORITES_QUERY")
+        assert (len(calls), len(phone.posts)) == (first, posts + 1)
+        assert_favorites(phone, prior, phone.events[-1]["event_id"], note=False)
+
+        # Neither the friend's DM nor a mention in the same room may use the
+        # owner's native tool, its MCP alias or the previously returned data.
+        prior = len(phone.favorite_queries), len(phone.favorite_adds)
+        for prompt, tool in ((FAVORITES_QUERY, FAVORITES_TOOL), (FAVORITES_MCP, MCP_FAVORITES_TOOL)):
+            first, posts = len(calls), len(phone.posts)
+            answer = await turn("alice", prompt, room=room, mention=room)
+            assert answer == ("FAVORITES_DENIED" if tool == FAVORITES_TOOL else "TOOL_MISSING_" + tool), answer
+            denied_tool_turn(calls, first, "alice", tool)
+            assert len(phone.posts) == posts + 1 and "FAVORITES_RESULT" not in calls[-1][3]
+            assert prior == (len(phone.favorite_queries), len(phone.favorite_adds))
 
 
 async def exercise_proactive(turn, phone, calls, ordinary_tools):
-    for index, (prompt, target, marker) in enumerate(
-        ((SEND_OWNER, "admin", "DELIVERY_SELF"), (SEND_HELPER, "filehelper", "DELIVERY_HELPER")), start=1
-    ):
-        first = len(calls)
-        answer = await turn("admin", prompt)
-        assert "微信已确认发送" in answer and target in answer and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer, answer
+    for prompt, target, marker in ((SEND_OWNER, "admin", "DELIVERY_SELF"),
+                                   (SEND_HELPER, "filehelper", "DELIVERY_HELPER"),
+                                   (SEND_OTHER, "wxid_li", "DELIVERY_OTHER")):
+        first, posts, uploads, prior = map(len, (calls, phone.posts, phone.uploads, phone.deliveries))
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed" if target == "wxid_li" else "owner_only"):
+            answer = await turn("admin", prompt)
+        assert SEND_REPLY in answer and "MEDIA:" not in answer and "确认单" not in answer, answer
+        assert "微信已确认发送" in answer and target in answer, answer
         owner_tool_turn(calls, first, prompt, ordinary_tools)
-        assert len(phone.deliveries) == index
-        assert phone.deliveries[-1]["target"] == {"type": "contact", "id": target}
-        assert phone.deliveries[-1]["content"] == {"type": "text", "text": marker}
+        assert_deliveries(phone, prior, "owner_dm", [(target, "text", marker)])
+        assert_files(phone, posts, uploads, ["file"])
 
-    first = len(calls)
-    with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
-        answer = await turn("admin", SEND_OTHER)
-    assert "微信已确认发送" in answer and "wxid_li" in answer and "确认单" not in answer, answer
-    owner_tool_turn(calls, first, SEND_OTHER, ordinary_tools)
-    assert len(phone.deliveries) == 3 and phone.deliveries[-1]["target"]["id"] == "wxid_li"
-    assert phone.deliveries[-1]["content"] == {"type": "text", "text": "DELIVERY_OTHER"}
     with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
         await exercise_room_send(turn, phone, calls)
-        uploads, posts = len(phone.uploads), len(phone.posts)
-        # A live room reply does not authorize forwarding to another chat.
-        answer = await turn("admin", ROOM_SEND, room=True, mention=True)
-        assert answer == "ROOM_SEND_DENIED", answer
-        assert len(phone.posts) == posts + 1
-        assert len(phone.deliveries) == 3 and len(phone.uploads) == uploads
-        for sender, room in (("alice", False), ("alice", True)):
+        prior = len(phone.deliveries), len(phone.uploads)
+        for room in (False, True):
             for prompt, tool in ((SEND_OWNER, SEND_TOOL), (SEND_MCP, MCP_SEND_TOOL)):
                 first = len(calls)
-                assert await turn(sender, prompt, room=room, mention=room) == "DELIVERY_DENIED"
-                denied_tool_turn(calls, first, sender, tool)
-                assert len(phone.deliveries) == 3 and len(phone.uploads) == uploads
+                assert await turn("alice", prompt, room=room, mention=room) == "DELIVERY_DENIED"
+                denied_tool_turn(calls, first, "alice", tool)
+                assert prior == (len(phone.deliveries), len(phone.uploads))
 
 
 async def exercise_room_send(turn, phone, calls):
-    """Both tools reply to one verified mention without a directory entry or a delivery proof."""
+    """An ordinary reply needs no directory, cross-chat and native mentions need a signed proof."""
     first, posts, uploads, deliveries = map(len, (calls, phone.posts, phone.uploads, phone.deliveries))
     with patch.object(phone, "contacts", return_value={"binding": phone.binding, "items": []}) as directory:
         answer = await turn("admin", ROOM_SEND_NOW, room=True, mention=True)
@@ -811,18 +886,23 @@ async def exercise_room_send(turn, phone, calls):
     assert len(phone.deliveries) == deliveries, "Live room reply used a signed delivery channel"
     sent = [request for _, request in phone.posts[posts:]]
     event = phone.events[-1]
-    assert len(sent) == 3, (answer, [req["content"]["type"] for req in sent])
     assert all("delivery" not in req and req["reply_to_event_id"] == event["event_id"]
                and req["target"] == {"type": "room", "id": SOURCE_ROOM} for req in sent)
-    attachment, note, receipt = [req["content"] for req in sent]
-    (media_id, data), = phone.uploads[uploads:]
-    sample = phone.media["agi"]
-    assert data == (sample.kind, sample.path.name, sample.payload)
-    assert attachment == {"type": "file", "media_id": media_id, "sha256": sample.sha256}
-    assert note == {"type": "text", "text": ROOM_NOTE}
-    assert receipt["type"] in ("text", "quote") and receipt["text"].startswith("微信已确认发送"), answer
-    assert "MEDIA:" not in answer and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer, answer
-    print("PASS owner room immediate native file, MCP follow-up and receipt without duplicate upload", flush=True)
+    assert_files(phone, posts, uploads, ["agi", "file"])
+    assert sent[0]["content"]["type"] == "file" and sent[1]["content"] == {"type": "text", "text": ROOM_NOTE}
+    assert answer.count(SEND_REPLY) == 1 and answer.count(ROOM_NOTE) == 1 and "MEDIA:" not in answer, answer
+    assert "微信已确认发送" in answer and len(sent) == 4, answer
+
+    posts, uploads = len(phone.posts), len(phone.uploads)
+    answer = await turn("admin", ROOM_SEND, room=True, mention=True)
+    assert "ROOM_SEND_OK" in answer and "微信已确认发送" in answer, answer
+    assert GUI_ROOM not in answer and "wxid_li" not in answer, answer
+    assert len(phone.uploads) == uploads and len(phone.posts) == posts + 1
+    assert_deliveries(phone, deliveries, "owner_room", [
+        ("admin", "text", "DELIVERY_SELF"), ("wxid_li", "text", "DELIVERY_MCP"),
+        (SOURCE_ROOM, "mention", MENTION_TEXT + ROOM_NOTICE), (GUI_ROOM, "mention", MENTION_TEXT + ROOM_NOTICE),
+    ])
+    print("PASS verified room reply, retained model output, cross-chat delivery and native mentions", flush=True)
 
 
 def assert_deliveries(phone, prior, channel, expected):
@@ -845,7 +925,7 @@ def assert_deliveries(phone, prior, channel, expected):
                 assert request["depends_on_action_id"] == f"signed-{prior + 1}"
 
 
-async def exercise_gui(runner, phone, calls, kind):
+async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
     """Drive the real signed-in client path, including the admission and final reply hook."""
     from gateway.owner_identity import host_owner_subject
     from gateway.session_controls import AuthorityConnection
@@ -871,31 +951,56 @@ async def exercise_gui(runner, phone, calls, kind):
         assert "result" in response, (method, response.get("error"))
         return response["result"]
 
-    async def turn(text, steps=()):
+    async def turn(text, steps=(), *, surface=None):
         request_id = secrets.token_hex(16)
+        fields = {"surface": "desktop"} if surface is None else surface
         with patch.dict(GUI_PLANS, {text: (kind + "_" + request_id[:12], steps)} if steps else {}):
             receipt = await rpc("prompt.submit", session_id=session["session_id"], submission_id=request_id,
-                                surface="desktop", clarify_batch=True, text=text)
+                                clarify_batch=True, text=text, **fields)
             aid = receipt["admission_id"]
             async with asyncio.timeout(90):
                 while (result := await completed.get()).get("admission_id") != aid:
                     pass
             row = authority.persistence.admissions.get(admission_id=aid)
             assert row.principal_id == host_owner_subject() and row.request_id == request_id
-            assert row.payload["surface_v1"] == {"client": Viewer.client_identity, "surface": "desktop"}
+            if history_sid:
+                assert row.payload["local_operator_v1"] == {
+                    "profile_id": authority.profile_id, "session_id": session["session_id"],
+                    "principal_id": row.principal_id,
+                }
+            client = {"client": Viewer.client_identity} if Viewer.client_identity else {}
+            assert row.payload.get("surface_v1", {}) == {**client, **fields}
             assert row.payload["cli_turn_v1"] == {"clarify_batch": True}
             return result["text"]
 
-    async def check(text, steps, expected):
+    async def check(text, steps, expected, *, surface=None):
         start, prior = len(calls), len(phone.deliveries)
-        answer = await turn(text, steps)
+        answer = await turn(text, steps, surface=surface)
         assert answer == "GUI_STEPS_OK", (kind, text, answer)
         # The host must retain the original submission even through deferred tool discovery.
-        assert calls[start:] and all(str(call[-1]).endswith(text) for call in calls[start:]), text
+        assert calls[start:] and all(text in str(call[-1]) for call in calls[start:]), text
         assert_deliveries(phone, prior, "webui", expected)
         print("PASS GUI", kind, text, "actions", len(expected), flush=True)
 
     try:
+        if history_sid:
+            session = await rpc("session.resume", session_id=history_sid, omit_messages=True)
+            live = authority.sessions[session["session_id"]]
+            source = live.source
+            assert source.platform.value == PLATFORM and source.chat_type == "group"
+            assert source.user_id == "admin" and source.chat_id == SOURCE_ROOM
+            # A restored lane has no live phone ticket. Only the authenticated
+            # viewer's own admission may receive the fresh role, never the lane.
+            posts = len(phone.posts)
+            with (patch.object(source, "role_authorized", False),
+                  patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")):
+                await check("从网页打开的微信历史里给本群发一条提醒", [
+                    (SEND_TOOL, {"action": "send", "target": "current_room", "text": "HISTORY_REMINDER"}, "sent"),
+                ], [(SOURCE_ROOM, "text", "HISTORY_REMINDER")])
+                assert live.source is source and not source.role_authorized
+            assert len(phone.posts) == posts, "Viewer admission replayed an old phone reply"
+            return
+
         session = await rpc("session.create", request_id=secrets.token_hex(16), source="gui",
                             toolsets=["memory", SEND_TOOL, "cronjob"])
         prompt = f"你现在像我的微信群 群 ID： `{GUI_ROOM}` 发送一条消息 说 在"
@@ -904,6 +1009,20 @@ async def exercise_gui(runner, phone, calls, kind):
             await check(prompt, [(SEND_TOOL, proposal, "denied")], [])
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
             await check(prompt, [(SEND_TOOL, proposal, "sent")], [(GUI_ROOM, "text", "在")])
+            saved = len(phone.favorite_queries), len(phone.favorite_adds)
+            await check("整理我的收藏再保存一份摘要", [
+                (FAVORITES_TOOL, FAVORITES_SEARCH, "FAVORITES_RESULT"), (MCP_FAVORITES_TOOL, FAVORITES_NOTE, "synced"),
+            ], [])
+            assert_favorites(phone, saved, "")
+            if kind == "webapp":
+                with patch.object(Viewer, "client_identity", None):
+                    await check("无客户端标签也能发给本人的群", [(SEND_TOOL, proposal, "sent")],
+                                [(GUI_ROOM, "text", "在")], surface={})
+            else:
+                for fields in ({"surface": "hud"}, {"surface": "desktop", "voice_turn": True},
+                               {"surface": "voice-live", "voice_context": "离线测试", "interrupted": True}):
+                    await check("用当前窗口发送 " + fields["surface"], [(MCP_SEND_TOOL, MCP_PROPOSAL, "sent")],
+                                [("wxid_li", "text", "DELIVERY_MCP")], surface=fields)
             await check(SEND_OTHER, [(SEND_TOOL, SEND_CASES[SEND_OTHER][1], "sent")],
                         [("wxid_li", "text", "DELIVERY_OTHER")])
             await check(SEND_MCP, [(MCP_SEND_TOOL, MCP_PROPOSAL, "sent")], [("wxid_li", "text", "DELIVERY_MCP")])
@@ -939,6 +1058,19 @@ async def exercise_gui(runner, phone, calls, kind):
             await check("只提醒他俩", [(SEND_TOOL, {"action": "send", "target": GUI_ROOM,
                                                  "members": list(ROOM_MEMBERS)}, "sent")],
                         [(GUI_ROOM, "mention", MENTION_TEXT)])
+            await check("同时通知星河和小李，在群里提醒两位负责人", [
+                (MCP_SEND_TOOL, {"targets": ["星河", "wxid_li"], "members": list(ROOM_MEMBERS),
+                                 "text": ROOM_NOTICE}, "sent"),
+            ], [(GUI_ROOM, "mention", MENTION_TEXT + ROOM_NOTICE), ("wxid_li", "text", ROOM_NOTICE)])
+            await check("通知小李、工程部和远山，重名的先留着", [
+                (SEND_TOOL, {"action": "send", "targets": ["小李", "工程部", "远山"], "text": "已发布"}, "partial"),
+            ], [("wxid_li", "text", "已发布"), (SECOND_ROOM, "text", "已发布")])
+            # Hermes assigns independent IDs to consecutive model calls. Identical
+            # payloads are legitimate when the owner explicitly asks to repeat.
+            repeat = {"target": GUI_ROOM, "text": "再发一次"}
+            await check("同一句话连续发两次", [(SEND_TOOL, {"action": "send", **repeat}, "sent"),
+                                              (MCP_SEND_TOOL, repeat, "sent")],
+                        [(GUI_ROOM, "text", repeat["text"])] * 2)
             # Lose only the POST response. A keyed lookup must settle this delivery, and
             # a second tool call for the same action must reuse it without a second POST.
             retry = {"target": "星河", "text": RETRY_TEXT, "request_id": secrets.token_hex(12)}
@@ -991,7 +1123,7 @@ async def exercise_news(runner, phone, service, calls):
                 assert routines.authorized_targets(service, job) == {x for x in (case.target, case.extra_target) if x}
             else:
                 assert not routines.authorized_targets(service, job) and job[routines._TOOLS]["scope"] == "owner"
-            tag = job[routines._TOOLS]["tag"] if case.deliver == "local" else job[routines._AUTH]
+            tag = routines.grant(service, job).tag
             assert all(tag not in row[3] for row in calls), "Routine signature leaked into the model context"
         for fresh in (True, False):
             active = {j["name"]: j for j in jobs.load_jobs() if j.get("enabled")}
@@ -1004,6 +1136,7 @@ async def exercise_news(runner, phone, service, calls):
                 for job in due:
                     case = cases[job["name"]]
                     first, prior = len(calls), len(phone.deliveries)
+                    favorites = len(phone.favorite_queries), len(phone.favorite_adds)
                     run, queued = await asyncio.to_thread(fire_due_job, job, runner.adapters, loop)
                     assert run["status"] == "completed", (case.channel, run.get("error"))
                     recent = calls[first:]
@@ -1021,6 +1154,8 @@ async def exercise_news(runner, phone, service, calls):
                         report = "REPORT_" + case.channel if case.also_deliver else marker
                         expected.extend((target, "text", report) for target in (case.target, case.extra_target) if target)
                     assert_deliveries(phone, prior, "cron", expected)
+                    if case == ROOM_NEWS:
+                        assert_favorites(phone, favorites, "")
                     if fresh and case.deliver != "local":
                         assert queued and queued["status"] == "delivered", queued
                     else:
@@ -1056,6 +1191,12 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
         assert not routines.owner_authorized(service, {**job, "deliver": "wechat_native:filehelper"})
         assert not routines.owner_authorized(service, {**job, "prompt": "changed"})
         assert job[routines._AUTH] not in calls[-1][3], "A routine lock was exposed to the model"
+
+        answer = await turn("admin", DM_SCHEDULE)
+        assert "DM_DEFAULT_CREATED" in answer, answer
+        scheduled, = [item for item in jobs.load_jobs() if item["name"] == "DM_DEFAULT"]
+        assert scheduled["id"] in answer and routines.authorized_targets(service, scheduled) == {"admin"}, answer
+        assert jobs.remove_job(scheduled["id"])
 
         for sender, room in (("alice", False), ("alice", True)):
             first = len(calls)
@@ -1317,10 +1458,10 @@ async def exercise_progress(turn, phone, progress, model_holds):
             finally:
                 phone.reject_progress = False
                 phone.progress_favorite_hold = None
-        assert (answer.startswith("FAVORITES_QUERY_OK\nMEDIA:") if tool else answer == PROGRESS_RESPONSE + prompt), answer
+        assert answer == ("FAVORITES_QUERY_OK" if tool else PROGRESS_RESPONSE + prompt), answer
         assert len(phone.progress_attempts) == attempt_index + 1
         sent = phone.posts[post_index:]
-        assert len(sent) == (1 if reject else 2), sent
+        assert len(sent) == (1 if reject else 2) + int(tool), sent
         if not reject:
             assert sent[0][0] == progress_key
         assert not sent[-1][0].startswith(PROGRESS_PREFIX)
@@ -1354,7 +1495,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
                               conversation=dict(type="room", id="123@chatroom") if room else dict(type="contact", id=sender),
                               native_mentions=["self"] if mention else [], mentions_self=mention, mentions_verified=mention)
         else:
-            event = (phone.attachment(sender, text, replay=replay) if attachment
+            event = (phone.attachment(sender, text, replay=replay, room=room, mention=mention) if attachment
                      else phone.message(sender, text, room, mention))
         end = time.monotonic() + 60
         status = "waiting for ACK"
@@ -1508,6 +1649,11 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
     await exercise_favorites(turn, phone, calls, ordinary_tools)
+    before = len(calls)
+    for cmd in ("/授权 stranger", "/撤销 alice", "/授权列表"):
+        answer = await turn("admin", cmd, room=True, mention=True)
+        assert "私聊" in answer and "alice" not in answer and "stranger" not in answer, answer
+    assert len(calls) == before and service.access.state()["bindings"] == bindings
     await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
@@ -1606,13 +1752,15 @@ async def run(home, state, url, key, calls, media, model_holds):
 
         def add(self, *args, **kwargs):
             event = super().add(*args, **kwargs)
-            body = event["data"].get("text") or ""
-            if "DELIVERY_" in body or event["data"]["conversation"]["type"] == "room":
+            if event["data"]["kind"] == "text" or event["data"]["conversation"]["type"] == "room":
                 event["event_id"] = f"{event['seq']:048x}"
             return event
 
         def contacts(self, q, cursor, limit):
-            if q == SOURCE_ROOM:
+            # The base access fixture fabricates a namesake for every query.
+            # Here the personal aliases have no namesakes and the native room
+            # has no saved directory entry.
+            if q in (SOURCE_ROOM, "我", "文件传输助手"):
                 return {"binding": self.binding, "items": []}
             directory = [{"target": {"type": "room", "id": uid}, "nickname": name}
                          for uid, name in GUI_ROOMS.items()]
@@ -1626,7 +1774,7 @@ async def run(home, state, url, key, calls, media, model_holds):
             return super().contacts(q, cursor, limit)
 
         def members(self, room, *, q="", cursor="", limit):
-            assert room in GUI_ROOMS and not cursor
+            assert (room in GUI_ROOMS or room == SOURCE_ROOM) and not cursor
             items = [{"target": {"type": "contact", "id": uid}, "nickname": name}
                      for uid, name in ROOM_MEMBERS.items() if not q or q in (uid, name)]
             return {"binding": self.binding, "items": items[:limit]}
@@ -1657,9 +1805,16 @@ async def run(home, state, url, key, calls, media, model_holds):
             assert proof["owner_id"] == "admin"
             dest = request["target"]["id"]
             if proof["channel"] in ("webui", "cron"):
-                assert dest in GUI_ROOMS or dest in ROOM_MEMBERS or (proof["channel"] == "cron" and dest == SOURCE_ROOM)
+                assert dest in GUI_ROOMS or dest in ROOM_MEMBERS or dest == SOURCE_ROOM
                 assert request["target"]["type"] == ("contact" if dest in ROOM_MEMBERS else "room")
                 assert "origin_event_id" not in proof and re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
+            elif proof["channel"] == "owner_room":
+                origin = self.events[-1]
+                assert proof["origin_event_id"] == origin["event_id"]
+                assert origin["data"]["conversation"] == {"type": "room", "id": SOURCE_ROOM}
+                assert origin["data"]["sender_id"] == "admin" and origin["data"]["mentions_verified"]
+                assert re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
+                assert request["target"]["type"] == ("room" if dest.endswith("@chatroom") else "contact")
             else:
                 assert request["target"]["type"] == "contact" and dest in ("admin", "filehelper", "wxid_li")
                 assert proof["channel"] == "owner_dm"
@@ -1678,14 +1833,15 @@ async def run(home, state, url, key, calls, media, model_holds):
                 raise PhoneError(0, "transport")
             return receipt
 
-        def attachment(self, sender, key, *, replay=False):
+        def attachment(self, sender, key, *, replay=False, room=False, mention=False):
             if replay:
                 previous = self.events[-1]
                 assert self.incoming[previous["data"]["message_id"]] == key
                 event = {**previous, "seq": len(self.events) + 1}
                 self.events.append(event)
                 return event
-            message_id = f"fixture-{len(self.events) + 1}"
+            # WeChat quotes identify the referenced item by its positive native message ID.
+            message_id = str(7000000 + len(self.events))
             self.incoming[message_id] = key
             if key == "thumbnail":
                 kind = "image"
@@ -1694,7 +1850,9 @@ async def run(home, state, url, key, calls, media, model_holds):
             else:
                 kind = self.media[key].kind
             return self.add(message_id=message_id, message_kind=kind, text=None, sender_id=sender,
-                            conversation={"type": "contact", "id": sender})
+                            conversation=dict(type="room", id="123@chatroom") if room else dict(type="contact", id=sender),
+                            native_mentions=["self"] if mention else [], mentions_self=mention,
+                            mentions_verified=mention)
 
         def fetch_media(self, event, directory):
             key = self.incoming[event["data"]["message_id"]]
@@ -1726,9 +1884,16 @@ async def run(home, state, url, key, calls, media, model_holds):
         def status(self):
             return {"hook": "ready", "service": "ready"}
 
+        def check_favorite(self, body, key=""):
+            from wechat_native.core.phone import signed_favorite
+
+            secret = bytes.fromhex((Path(os.environ["WN_DEVICE"]) / "delivery.key").read_text())
+            assert body == signed_favorite(body, self.binding, "admin", secret, key=key, timestamp=body["timestamp"])
+            assert body.get("origin_event_id", "") in ("", self.events[-1]["event_id"])
+
         def favorites_query(self, body):
+            self.check_favorite(body)
             self.favorite_queries.append(dict(body))
-            assert body["origin_event_id"] == self.events[-1]["event_id"]
             hold = self.progress_favorite_hold
             if hold is not None and not hold.wait(timeout=40):
                 raise AssertionError("Fixture timed out waiting to complete a favorites query")
@@ -1737,8 +1902,9 @@ async def run(home, state, url, key, calls, media, model_holds):
             ]}
 
         def favorites_add(self, body, key):
+            assert key
+            self.check_favorite(body, key)
             self.favorite_adds.append((dict(body), key))
-            assert body["origin_event_id"] == self.events[-1]["event_id"] and key
             return {"binding": self.binding, "state": "synced", "id": "322"}
 
     def register_platform(**kwargs):
@@ -1754,10 +1920,11 @@ async def run(home, state, url, key, calls, media, model_holds):
 
     denied_children = set()
     denied_room_children = set()
+    denied_favorite_children = set()
 
     def register_tool(**kwargs):
         name = kwargs["name"]
-        if name in (SEND_TOOL, MCP_SEND_TOOL, MCP_SCHEDULE_TOOL):
+        if name in (SEND_TOOL, MCP_SEND_TOOL, MCP_SCHEDULE_TOOL, FAVORITES_TOOL, MCP_FAVORITES_TOOL):
             handler = kwargs["handler"]
 
             @wraps(handler)
@@ -1766,6 +1933,17 @@ async def run(home, state, url, key, calls, media, model_holds):
                 from cron.execution_identity import current_cron_execution
 
                 scheduled = bool(current_cron_execution())
+                if name in (FAVORITES_TOOL, MCP_FAVORITES_TOOL):
+                    source = ("cron" if scheduled else "gui" if GUI_PLANS else
+                              phone.events[-1]["data"]["conversation"]["type"])
+                    if (name, source) not in denied_favorite_children:
+                        before = len(phone.favorite_queries), len(phone.favorite_adds)
+                        with delegated_child_context("fixture-favorites-child"):
+                            result = json.loads(handler(dict(args), **context))
+                        assert result.get("error") or result.get("state") == "denied", (name, source, result)
+                        assert before == (len(phone.favorite_queries), len(phone.favorite_adds))
+                        denied_favorite_children.add((name, source))
+                    return handler(args, **context)
                 action = args.get("action") if name == SEND_TOOL else name.rsplit("__", 1)[-1]
                 if not scheduled and args.get("target") in ("current_room", "本群") and action in ("send", "schedule"):
                     from cron import jobs
@@ -1832,12 +2010,20 @@ async def run(home, state, url, key, calls, media, model_holds):
                 for kind in ("webapp", "desktop"):
                     await exercise_gui(runner, phone, calls, kind)
                 await exercise_news(runner, phone, service, calls)
+                await exercise_gui(runner, phone, calls, "webapp", history_sid=session_marker_id(home, ROOM_SEND_NOW))
                 assert {(cap, "send") for cap in ("room_mention", "room_mention_batch", "room_mention_cron",
-                                                  "owner_dm_direct")} <= phone.capability_checks
+                                                  "owner_dm_direct", "owner_room_direct")} <= phone.capability_checks
+                assert {("favorites_owner", direction) for direction in ("read", "send")} <= phone.capability_checks
                 assert denied_children == {(name, cron) for name in (SEND_TOOL, MCP_SEND_TOOL)
                                             for cron in (True, False)}, denied_children
-                assert denied_room_children == {(SEND_TOOL, "send"), (MCP_SEND_TOOL, "send"),
-                                                (SEND_TOOL, "schedule"), (MCP_SCHEDULE_TOOL, "schedule")}, denied_room_children
+                assert denied_room_children == {
+                    (SEND_TOOL, "send"), (MCP_SEND_TOOL, "send"),
+                    (SEND_TOOL, "schedule"), (MCP_SCHEDULE_TOOL, "schedule"),
+                }, denied_room_children
+                assert denied_favorite_children == {
+                    (name, source) for name in (FAVORITES_TOOL, MCP_FAVORITES_TOOL)
+                    for source in ("contact", "room", "gui", "cron")
+                }, denied_favorite_children
                 print("PASS delegated child identity isolated from GUI and Cron via native and MCP tools", flush=True)
             finally:
                 await runner.stop()
@@ -1876,7 +2062,7 @@ def main():
             asyncio.run(run(home, state, url, key, calls, media, model_holds))
     print("PASS: real gateway, isolated profiles and memory, native credential sharing, /model, /new, revocation, "
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
-          "native WeChat transcripts with text replies, quote, H.264, private favorites, "
+          "native WeChat transcripts with text replies, quote, H.264, signed owner favorites, "
           "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
           "owner group clarification, native and MCP schedules, delayed file delivery to the verified room, "
           "multi-turn owner GUI and private DM direct delivery, files, native mentions and lost-receipt recovery, "

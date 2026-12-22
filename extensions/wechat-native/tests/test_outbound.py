@@ -193,11 +193,13 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
 
     def test_sweep_only_expired_attempts_and_never_follow_links(self):
         source = self.write(self.docs / "keep.txt")
-        old, fresh = (Path(self.spool.snapshot(source, self.home, False)["path"]) for _ in range(2))
+        old, pending, fresh = (Path(self.spool.snapshot(source, self.home, False)["path"]) for _ in range(3))
         unrelated = self.write(self.spool.root / "unrelated/keep.txt")
         link = self.spool.root / ("e" * 32)
         link.symlink_to(self.docs, target_is_directory=True)
-        expired = time.time() - 90000
+        last_week = time.time() - 6 * 86400
+        os.utime(pending.parent, (last_week, last_week))
+        expired = time.time() - 9 * 86400
         for directory in (old.parent, unrelated.parent, self.docs):
             os.utime(directory, (expired, expired))
         for path in (source, unrelated, link / source.name):
@@ -206,7 +208,7 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         self.spool.sweep()
         self.assertFalse(old.parent.exists())
         self.assertTrue(link.is_symlink())
-        for path in (source, unrelated, fresh):
+        for path in (source, unrelated, pending, fresh):
             self.assertEqual(path.read_bytes(), b"test")
 
     async def stage(self, *files, local=(), urls=(), caption="", document=False, voices=(), quote=False):
@@ -234,6 +236,21 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         files = [self.write(self.docs / f"report-{i}.txt") for i in range(13)]
         self.assertTrue(await self.stage(*files, files[0]))
         self.assertEqual([p["filename"] for p in self.parts()], [f.name for f in files])
+
+    async def test_current_chat_receipt_skips_only_matching_name_and_bytes(self):
+        self.ticket.owner = True
+        self.ticket.profile = "default"
+        self.service.profiles.path.return_value = self.owner
+        sent = self.write(self.owner / "sent/日报.txt", b"original")
+        changed = self.write(self.owner / "updated/日报.txt", b"updated")
+        other = self.write(self.owner / "sent/摘要.txt", b"original")
+        self.event._wn_delivered_files = frozenset({(sent.name, hashlib.sha256(b"original").hexdigest())})
+        self.assertTrue(await self.stage(sent, changed, other, caption="附更新和摘要"))
+        text, report, summary = self.parts()
+        self.assertEqual(text, {"type": "text", "text": "附更新和摘要"})
+        self.assert_snapshot(report, changed.name, b"updated", "file")
+        self.assert_snapshot(summary, other.name, b"original", "file")
+        self.assertEqual(len(list(self.spool.root.iterdir())), 2)
 
     async def test_owner_x_gif_scratch_stages_original_animation_and_hash(self):
         self.ticket.owner = True

@@ -66,7 +66,8 @@ func ConsoleMask(b model.Binding, id string) string {
 func consoleReason(reason string) string {
 	switch reason {
 	case "", "pending_evidence", "native_id_missing", "receipt_timeout", "daemon_restart", "binding_changed",
-		"deadline", "dependency_failed", "target_denied", "cancelled_by_client", ReasonPreSubmitFailed:
+		"deadline", "dependency_failed", "target_denied", "cancelled_by_client", ReasonPreSubmitFailed,
+		"not_a_friend", "room_member_changed", "directory_unavailable":
 		return reason
 	default:
 		return "other"

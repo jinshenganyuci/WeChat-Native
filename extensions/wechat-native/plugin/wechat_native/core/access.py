@@ -78,6 +78,37 @@ def supported_message(data):
     return kind == 'voice' or kind in OUTBOUND_MEDIA_KINDS
 
 
+def command_text(data):
+    """Read a command after the leading native group at-mention, if present."""
+    text = data.get('text')
+    if not isinstance(text, str):
+        return ''
+    if (data['conversation']['type'] == 'room' and data.get('mentions_verified') is True
+            and data.get('mentions_self') is True):
+        head, separator, rest = text.lstrip().partition('\u2005')
+        if separator and head.startswith('@'):
+            return rest
+    return text
+
+
+def owner_followup(data):
+    """A paired daemon attests to the preceding same-owner, same-room native @.
+
+    This only validates the envelope. Access._check also requires the current
+    administrator grant and signs the whole event, including the anchor ID.
+    """
+    chat = data.get("conversation")
+    anchor = data.get("owner_followup")
+    current = data.get("message_id")
+    return (isinstance(chat, dict) and chat.get("type") == "room"
+            and isinstance(chat.get("id"), str)
+            and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", chat["id"]))
+            and data.get("mentions_self") is False and data.get("mentions_verified") is False
+            and data.get("mentions_all") is False and data.get("native_mentions") == []
+            and anchor != current and all(isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,18}", v)
+                                          and int(v) < 2**63 for v in (anchor, current)))
+
+
 def _sender(event, binding):
     if (event.get('type') != 'message' or _encode(event.get('binding')) != binding
             or not isinstance(event.get('event_id'), str) or not event['event_id']):
@@ -90,6 +121,8 @@ def _sender(event, binding):
     if not _person(sender) or not isinstance(chat, dict) or data.get('mentions_all') is not False:
         return None
     ids = data.get('native_mentions')
+    if 'owner_followup' in data:
+        return sender if owner_followup(data) else None
     if chat == {'type': 'contact', 'id': sender}:
         return sender if ids == [] and data.get('mentions_self') is False else None
     # Only the paired phone knows the actual login wxid. AccountID is opaque.
@@ -313,7 +346,9 @@ class Access:
         """Expected sender and thread for a visible room in this grant's profile."""
         with self._db() as db:
             admin = self._admin(db)
-            if not admin or self._pending(db):
+            # A pending phone list update does not invalidate the committed
+            # owner grant. The initial owner is committed only after the PUT.
+            if not admin or (profile != 'default' and self._pending(db)):
                 return None
             row = admin
             if profile != 'default':
@@ -342,6 +377,8 @@ class Access:
                 if not row or not stamp.tzinfo or stamp.timestamp() < row['since']:
                     return None
                 if not row['owner']:
+                    if 'owner_followup' in event['data']:
+                        return None
                     if self.profiles.identity(row['profile'], create=False) != row['identity']:
                         return None
                     self.profiles.check_friend(row['profile'])
@@ -355,10 +392,9 @@ class Access:
         except (AccessError, TypeError, KeyError, ValueError, OSError, AttributeError, OverflowError):
             return None
 
-    def route(self, event: dict, *, owner_dm_only=False) -> str | None:
+    def route(self, event: dict, *, owner_only=False) -> str | None:
         result = self._check(event)
-        if result and owner_dm_only and (not result[0]["owner"]
-                                         or event["data"]["conversation"]["type"] != "contact"):
+        if result and owner_only and not result[0]["owner"]:
             return None
         return result[1] if result else None
 
@@ -380,13 +416,16 @@ class Access:
         data = event['data']
         if data['kind'] != 'text':
             return None
-        words = data['text'].strip().split()
-        if words[0] not in ('/授权', '/撤销', '/授权列表'):
+        text = command_text(data).strip()
+        words = text.split()
+        if not words or words[0] not in ('/授权', '/撤销', '/授权列表'):
             return None
-        if not row['owner'] or data['conversation']['type'] != 'contact':
+        if not row['owner']:
             return ''
+        if data['conversation']['type'] != 'contact':
+            return '请在管理员私聊中管理好友授权，避免在群里公开名单。'
         try:
-            if len(data['text'].strip().splitlines()) == 1:
+            if len(text.splitlines()) == 1:
                 if words[0] == '/授权' and len(words) in (2, 3):
                     name = self.bind(*words[1:])
                     return f'已授权 {words[1]} → {name}'

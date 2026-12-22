@@ -48,9 +48,13 @@ public final class NativeFavorites {
         String expected = kind, expectedText = request.optString("text", "");
         if (message) {
             String chat = request.getString("target");
-            if (!chat.equals(request.getString("sender_id"))) throw new IOException();
+            String sender = request.getString("sender_id");
+            if (!NativeFavoriteMessage.validSource(login.user, chat, sender)) throw new IOException();
             NativeQuote.Original row = NativeQuote.original(login.loader, chat, Long.parseLong(source), true);
             if (row == null || row.local != IncomingMedia.localId(request.opt("local_id"))) throw new IOException();
+            int messageType = (int) login.loader.loadClass("com.tencent.mm.storage.i9").getMethod("getType").invoke(row.row);
+            IncomingMedia.recheck(login, new NativeInbox.Header(row.local, Long.parseLong(source), chat,
+                    messageType, sender, request.optString("owner_followup", "")), row.kind);
             expected = row.kind;
             if (!("image".equals(expected) || "file".equals(expected) || "voice".equals(expected)
                     || "video".equals(expected) || "text".equals(expected))) throw new IOException();

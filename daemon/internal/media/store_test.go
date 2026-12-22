@@ -37,7 +37,7 @@ func appendFixture(s *Store, id string, d declaration, offset int64, data io.Rea
 	return err
 }
 
-func TestUploadExpirationAndQuota(t *testing.T) {
+func TestUploadExpirationAndSize(t *testing.T) {
 	s, d := newStoreFixture(t)
 	now := time.Now()
 	s.now = func() time.Time { return now }
@@ -63,23 +63,51 @@ func TestUploadExpirationAndQuota(t *testing.T) {
 	if !errors.Is(d.validate(), errLarge) {
 		t.Fatal("oversize GIF accepted")
 	}
-	d.Kind, d.MIME, d.Bytes = "file", "application/octet-stream", 1
+}
+
+func TestCatalogUsesBytesInsteadOfAccountAndStoreCounts(t *testing.T) {
+	s, d := newStoreFixture(t)
 	s.freeBytes = func() (int64, error) { return diskReserve + MaxBytes, nil }
 	rows := make(index)
-	for i := 0; i < accountItems; i++ {
-		rows[strconv.Itoa(i)] = record{declaration: d, Client: "other"}
+	for i := 0; i < 150; i++ {
+		rows[fmt.Sprintf("%032x", i)] = record{declaration: d, Client: "client", Expires: s.now().Add(uploadTTL)}
 	}
-	d.Binding.Epoch++
-	if !errors.Is(s.capacity(rows, d), model.ErrFull) {
-		t.Fatal("switching client or epoch reset account quota")
+	if err := s.saveIndex(rows, true); err != nil {
+		t.Fatal(err)
 	}
-	for i := len(rows); i < storeItems; i++ {
-		d.Binding.AccountID = strconv.Itoa(i)
-		rows[strconv.Itoa(i)] = record{declaration: d}
+	id, _, err := s.create("client", d)
+	if err != nil {
+		t.Fatal(err)
 	}
-	d.Binding.AccountID = "another"
-	if !errors.Is(s.capacity(rows, d), model.ErrFull) {
-		t.Fatal("global item reservation exceeded")
+	if err = appendFixture(s, id, d, 0, strings.NewReader("test")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.complete(id, "client", d.Binding); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.load()
+	if err != nil || len(rows) != 151 || !rows[id].Published {
+		t.Fatalf("lost prior reservations above former count limit: %d, %v", len(rows), err)
+	}
+	for i := 150; i < 8000; i++ {
+		rows[fmt.Sprintf("%032x", i)] = rows[id]
+	}
+	if err = s.saveIndex(rows, true); !errors.Is(err, errCatalogFull) {
+		t.Fatalf("catalog error: %v", err)
+	}
+	if kept, err := s.load(); err != nil || len(kept) != 151 || !kept[id].Published {
+		t.Fatalf("index rejected after valid rows were lost: %v", err)
+	}
+	for _, tc := range []struct {
+		err  error
+		code int
+		name string
+	}{{errCatalogFull, 429, "media_cache_full"}, {model.ErrFull, 507, "insufficient_storage"}} {
+		w := httptest.NewRecorder()
+		serveError(w, httptest.NewRequest("POST", "/v1/uploads", nil), tc.err)
+		if w.Code != tc.code || w.Header().Get("X-Error-Code") != tc.name {
+			t.Fatalf("wrong capacity error: %s", w.Body)
+		}
 	}
 }
 

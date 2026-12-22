@@ -1,0 +1,5 @@
+{
+  "epoch": 1,
+  "backward_compatible": true,
+  "migration": "Python-only releases preserve the previous SQLite, JSON, and phone protocol layout. Changes to this contract require a Docker image and an explicit migration plan."
+}

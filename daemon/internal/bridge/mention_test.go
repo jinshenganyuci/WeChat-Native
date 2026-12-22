@@ -147,14 +147,14 @@ func TestCronBatchMentionIPCThroughDowngradeAndReceiptRecovery(t *testing.T) {
 		t.Helper()
 		caps := map[string]bool{}
 		for _, c := range l.Capabilities() {
-			if c.Name == "owner_dm_direct" || c.Name == "room_mention_batch" || c.Name == "room_mention_cron" {
+			if c.Name == "owner_dm_direct" || c.Name == "owner_room_direct" || c.Name == "room_mention_batch" || c.Name == "room_mention_cron" {
 				if c.Direction != "send" || !c.Enabled || caps[c.Name] {
 					t.Fatal("unexpected capability", c)
 				}
 				caps[c.Name] = true
 			}
 		}
-		if !caps["owner_dm_direct"] || caps["room_mention_batch"] != batch || caps["room_mention_cron"] != batch {
+		if !caps["owner_dm_direct"] || !caps["owner_room_direct"] || caps["room_mention_batch"] != batch || caps["room_mention_cron"] != batch {
 			t.Fatal("incorrect negotiated capabilities", caps)
 		}
 	}
@@ -242,5 +242,34 @@ func TestCronBatchMentionIPCThroughDowngradeAndReceiptRecovery(t *testing.T) {
 	exchange(t, hook, report, "recorded")
 	if final, replay, err := l.Submit(model.NativeClient, key, r); err != nil || !replay || final.ActionID != a.ActionID || final.State != "sent" {
 		t.Fatal("retry failed to recover batch receipt", err)
+	}
+}
+
+func TestOwnerCapabilitiesFollowCurrentPeer(t *testing.T) {
+	l := startIPC(t, t.TempDir())
+	hello := message{Op: "hello", Account: strings.Repeat("c", 64), UID: 99910355, Build: 3240,
+		M3: true, M4: true, Phase2: true, Favorites: true}
+	for _, flags := range [][2]bool{{false, true}, {true, true}, {true, false}} {
+		hello.M3, hello.Favorites = flags[0], flags[1]
+		exchange(t, l.pair(t), hello, "bound")
+		want := map[string]bool{
+			"owner_room_direct/send": hello.M3,
+			"favorites_owner/read":   hello.M3 && hello.Favorites,
+			"favorites_owner/send":   hello.M3 && hello.Favorites,
+		}
+		for _, c := range l.Capabilities() {
+			if c.Name == "owner_room_direct" || c.Name == "favorites_owner" {
+				k := c.Name + "/" + c.Direction
+				if !c.Enabled || !want[k] || c.MaxBytes != 0 || len(c.MIMETypes) != 0 {
+					t.Fatal("stale, duplicate or unexpected owner capability", c)
+				}
+				delete(want, k)
+			}
+		}
+		for name, required := range want {
+			if required {
+				t.Fatal("missing owner capability", name)
+			}
+		}
 	}
 }

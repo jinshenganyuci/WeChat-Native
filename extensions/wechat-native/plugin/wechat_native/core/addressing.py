@@ -50,21 +50,32 @@ def lookup(service, query):
                 kind == "contact" and _person(uid) and item.get("is_friend") is True
                 or kind == "room" and _ROOM_ID.fullmatch(uid))):
             continue
-        labels = [_label(item.get(k)) for k in ("remark", "nickname")]
-        name = " / ".join(dict.fromkeys(filter(None, labels))) or _label(item.get("display_name")) or uid
+        labels = list(dict.fromkeys(filter(None, (_label(item.get(k)) for k in ("remark", "nickname")))))
+        name = " / ".join(labels) or _label(item.get("display_name")) or uid
         hits[uid] = {"type": kind, "id": uid, "name": name}
+        if len(labels) > 1:
+            hits[uid]["labels"] = labels
         if uid == query and (query.startswith("wxid_") or _ROOM_ID.fullmatch(query)):
             return [hits[uid]]
     return list(hits.values())
 
 
+def matches_name(row, query):
+    return query in row.get("labels", [row["name"]])
+
+
 def unique(rows, query, *, room=None):
-    """IDs take precedence. A directory substring must never redirect a stale ID."""
-    exact = [row for row in rows if query == row["id"]]
-    if not exact and not (query.startswith("wxid_") or query.endswith("@chatroom")):
-        exact = [row for row in rows if query in row["name"].split(" / ")] or rows
-    if not exact:
+    """Search can be broad. Only a stable ID or an exact name selects a destination."""
+    for row in rows:
+        if query == row["id"]:
+            return row
+    if not rows or query.startswith("wxid_") or query.endswith("@chatroom"):
         raise Invalid("未在目标群找到该成员。" if room else "未在当前微信通讯录中找到该好友或群。")
+    exact = [row for row in rows if matches_name(row, query)]
+    if not exact:
+        raise Ambiguous("只找到名称相近的群成员。" if room else "只找到名称相近的好友或群。", rows, room=room)
     if len(exact) > 1:
         raise Ambiguous("匹配到多个群成员。" if room else "匹配到多个好友或群。", exact, room=room)
+    if not room and any(row["type"] != exact[0]["type"] for row in rows):
+        raise Ambiguous("同时找到了好友和群聊。", rows)
     return exact[0]

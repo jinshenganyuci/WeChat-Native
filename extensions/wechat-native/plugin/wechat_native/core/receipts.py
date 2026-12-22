@@ -35,6 +35,8 @@ def _proof_ok(source, external, event_id, confirmation):
         return False
     if source == "cron":
         return not event_id and _PROOF.fullmatch(confirmation)
+    if source == "owner_room":
+        return _EVENT.fullmatch(event_id) and _PROOF.fullmatch(confirmation)
     if source == "owner_dm":
         if not _EVENT.fullmatch(event_id):
             return False
@@ -76,7 +78,7 @@ def _row(db, key):
 _RECEIPT_REASONS = {
     "pending_evidence", "native_id_missing", "receipt_timeout", "daemon_restart", "binding_changed",
     "deadline", "dependency_failed", "target_denied", "cancelled_by_client", "pre_submit_failed",
-    "unsupported_capability",
+    "unsupported_capability", "room_member_changed", "not_a_friend", "directory_unavailable",
 }
 
 
@@ -100,7 +102,7 @@ def _record(db, binding, key, action):
     if status not in ("sent", "failed"):
         status = "unknown"
     with db:
-        updated = db.execute("""UPDATE wn_dispatch SET action=?, state=?, due=? WHERE idem=?
+        updated = db.execute("""UPDATE wn_dispatch SET action=?, state=?, due=?, upload=NULL WHERE idem=?
                              AND state='unknown' AND (action IS NULL OR action=?)""",
                              (ident, status, int(time.time()) + 30 if status == "unknown" else None, key, ident))
         if updated.rowcount:
@@ -127,20 +129,36 @@ def _upload(db, phone, key, part, cancelled):
                               AND upload IS NULL AND state='ready'""", (handle, key)).rowcount:
                 raise PhoneError(409, "in_progress")
 
-    content = phone.upload_media(Path(part["path"]), part["type"], part["filename"],
-                                 sha256=part["sha256"], upload_id=_row(db, key)["upload"],
-                                 checkpoint=checkpoint, cancelled=cancelled)
+    def transfer(handle):
+        return phone.upload_media(Path(part["path"]), part["type"], part["filename"],
+                                  sha256=part["sha256"], upload_id=handle,
+                                  checkpoint=checkpoint, cancelled=cancelled)
+
+    handle = _row(db, key)["upload"]
+    try:
+        content = transfer(handle)
+    except PhoneError as exc:
+        # A phone upload handle can expire while the preceding message waits
+        # for its receipt. Re-stage only this unsubmitted immutable file.
+        if handle is None or exc.status not in (404, 410):
+            raise
+        with db:
+            if not db.execute("""UPDATE wn_dispatch SET upload=NULL WHERE idem=?
+                              AND upload=? AND state='ready' AND action IS NULL""", (key, handle)).rowcount:
+                raise PhoneError(409, "in_progress") from None
+        content = transfer(None)
     if (content.keys() != {"type", "media_id", "sha256"} or content["type"] not in (part["type"], "file")
             or content["sha256"] != part["sha256"] or not _action_id(content["media_id"])):
         raise PhoneError(0, "invalid_upload_receipt")
     return content
 
 
-def _submit(db, phone, key, request, **proof):
+def _submit(db, phone, key, request, *, expires, **proof):
     with db:
-        if not db.execute("""UPDATE wn_dispatch SET state='unknown',due=?,upload=NULL
-                         WHERE idem=? AND state='ready'""", (int(time.time()) + 30, key)).rowcount:
+        if not db.execute("""UPDATE wn_dispatch SET state='unknown',due=?,expires=?
+                         WHERE idem=? AND state='ready'""", (int(time.time()) + 30, expires, key)).rowcount:
             return
+        _reason(db, key, None)
     # From here on a process death, timeout or missing by-key result can only
     # lead to lookup. Never infer that a lost HTTP response means 'unsent'.
     try:
@@ -154,13 +172,18 @@ def _submit(db, phone, key, request, **proof):
         local = {"request_too_large", "invalid_mention", "disabled", "invalid_delivery"}
         known = local | _ACTION_ERRORS | {"tls", "transport"}
         code = exc.code if exc.code in known else f"http_{exc.status}" if exc.status else "receipt_missing"
-        rejected = (code in local or exc.status in (400, 401, 403, 409, 410, 413, 422)
-                    or (exc.status, code) in ((429, "queue_full"), (503, "wechat_not_ready"),
-                                               (507, "insufficient_storage")))
+        # Only these exact daemon responses guarantee a transient rejection
+        # before admission. A generic 503 may have happened after commit.
+        if exc.retryable_rejection:
+            state = "retryable"
+        elif code in local or exc.rejected:
+            state = "failed"
+        else:
+            state = "unknown"
         with db:
             updated = db.execute("""UPDATE wn_dispatch SET state=?,due=? WHERE idem=?
                                  AND state='unknown' AND action IS NULL""",
-                                 ("failed" if rejected else "unknown", None if rejected else int(time.time()) + 30, key))
+                                 (state, int(time.time()) + 30 if state == "unknown" else None, key))
             if updated.rowcount:
                 _reason(db, key, code)
         return

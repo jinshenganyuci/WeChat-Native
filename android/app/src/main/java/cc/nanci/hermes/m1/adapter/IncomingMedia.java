@@ -124,7 +124,8 @@ public final class IncomingMedia implements AutoCloseable {
         if (!login.valid() || !NativeDirectory.friend(loader, self, sender)) throw new Missing("unavailable");
         Object row = lookup(loader, local, server, chat, sender);
         long type = (int) loader.loadClass(MESSAGE).getMethod("getType").invoke(row);
-        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender);
+        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender,
+                task.optString("owner_followup", ""));
         if (!h.candidate(self, Collections.singleton(sender)) || NativeInbox.read(loader, self, h, kind) == null
                 || !kind.equals(h.kind() == null ? Media3240.subtype(loader, row, type) : h.kind())
                 || !login.valid()) throw new Missing("unavailable");

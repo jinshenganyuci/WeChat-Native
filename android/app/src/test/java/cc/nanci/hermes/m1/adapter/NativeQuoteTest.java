@@ -230,6 +230,23 @@ public final class NativeQuoteTest {
         assertNull(nested.recipients(self, null));
     }
 
+    @Test public void quotedMediaHintIsLimitedToOlderIncomingMediaInTheVerifiedOwnersRoom() {
+        String room = "212@chatroom";
+        NativeInbox.Header admin = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT, 1234, "", true);
+        NativeInbox.Header friend = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT);
+        for (String kind : new String[]{"image", "native_gif", "file", "video"}) {
+            assertTrue(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 0, kind));
+            assertFalse(NativeQuote.ownerMediaPreview(friend, room, 24, 498, 0, kind));
+            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 1, kind));
+            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 29, 498, 0, kind));
+            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 500, 0, kind));
+            assertFalse(NativeQuote.ownerMediaPreview(admin, "213@chatroom", 24, 498, 0, kind));
+        }
+        for (String kind : new String[]{"text", "quote", "voice", "unknown", null}) {
+            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 0, kind));
+        }
+    }
+
     @Test public void roomPreviewNeverFallsBackToAnUnscopedConversationLookup() throws Exception {
         String room = "212@chatroom", self = "wxid_me";
         NativeInbox.Header reply = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT);

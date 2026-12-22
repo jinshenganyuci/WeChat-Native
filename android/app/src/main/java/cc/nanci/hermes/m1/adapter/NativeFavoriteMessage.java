@@ -22,7 +22,7 @@ final class NativeFavoriteMessage {
                 || !"add".equals(request.opt("mode")) || !"message".equals(request.opt("kind"))
                 || !(request.opt("key") instanceof String key) || !key.matches("[0-9a-f]{64}")
                 || !(request.opt("target") instanceof String chat) || !(request.opt("sender_id") instanceof String sender)
-                || !privateSource(login.user, chat, sender) || !login.valid()
+                || !validSource(login.user, chat, sender) || !login.valid()
                 || !NativeDirectory.friend(login.loader, login.user, sender)) throw unavailable();
         long local = IncomingMedia.localId(request.opt("local_id"));
         long server = IncomingMedia.messageId(request.opt("message_id"));
@@ -35,7 +35,8 @@ final class NativeFavoriteMessage {
         if (kind == 0 || (kind == 8 && !"file".equals(Media3240.subtype(loader, original.row, 49)))) {
             throw unavailable();
         }
-        NativeInbox.Header header = new NativeInbox.Header(local, server, chat, messageType, sender);
+        NativeInbox.Header header = new NativeInbox.Header(local, server, chat, messageType, sender,
+                request.optString("owner_followup", ""));
         IncomingMedia.recheck(login, header, original.kind);
 
         Class<?> eventType = loader.loadClass(EVENT);
@@ -51,7 +52,7 @@ final class NativeFavoriteMessage {
                 .getMethod("k", eventType, message, boolean.class).invoke(null, event, original.row, false)
                 || data != eventType.getField("g").get(event)
                 || !matchesPayload(dataType, data, loader.loadClass("ci5.ws0"), loader.loadClass("ci5.it0"),
-                        loader.loadClass("ci5.xr0"), kind, original.text, chat, login.user, server)) throw unavailable();
+                        loader.loadClass("ci5.xr0"), kind, original.text, chat, sender, login.user, server)) throw unavailable();
 
         // Detect a logout, revocation, or a replaced message while building the event.
         IncomingMedia.recheck(login, header, original.kind);
@@ -64,8 +65,11 @@ final class NativeFavoriteMessage {
         return event;
     }
 
-    static boolean privateSource(String self, String chat, String sender) {
-        return NativeTarget.person(self) && NativeDirectory.personal(sender, self) && sender.equals(chat);
+    // This only validates the address shape. Both native row checks above
+    // independently match the owner sender prefix, conversation and IDs.
+    static boolean validSource(String self, String chat, String sender) {
+        return NativeTarget.person(self) && NativeDirectory.personal(sender, self)
+                && (sender.equals(chat) || NativeTarget.room(chat));
     }
 
     static int favoriteType(int messageType, String kind) {
@@ -81,9 +85,10 @@ final class NativeFavoriteMessage {
     }
 
     static boolean matchesPayload(Class<?> dataType, Object data, Class<?> recordType, Class<?> sourceType,
-                                  Class<?> mediaType, int kind, String text, String chat, String self, long server)
+                                  Class<?> mediaType, int kind, String text, String chat, String sender, String self,
+                                  long server)
             throws ReflectiveOperationException {
-        if (!dataType.isInstance(data) || !privateSource(self, chat, chat) || server <= 0
+        if (!dataType.isInstance(data) || !validSource(self, chat, sender) || server <= 0
                 || !(kind >= 1 && kind <= 4 || kind == 8 || kind == 16)
                 || dataType.getField("l").getInt(data) != 0 || dataType.getField("m").getInt(data) != CHAT_SCENE
                 || dataType.getField("n").getBoolean(data) || dataType.getField("q").getBoolean(data)
@@ -92,11 +97,16 @@ final class NativeFavoriteMessage {
         if (!recordType.isInstance(record)) return false;
         Object source = recordType.getField("d").get(record);
         String id = Long.toString(server);
-        if (!sourceType.isInstance(source) || sourceType.getField("d").getInt(source) != 1
-                || !chat.equals(sourceType.getField("f").get(source)) || !self.equals(sourceType.getField("h").get(source))
-                || !id.equals(sourceType.getField("m").get(source)) || !id.equals(sourceType.getField("s").get(source))) {
+        if (!sourceType.isInstance(source) || !id.equals(sourceType.getField("m").get(source))
+                || !id.equals(sourceType.getField("s").get(source))) {
             return false;
         }
+        int sourceKind = sourceType.getField("d").getInt(source);
+        Object from = sourceType.getField("f").get(source), to = sourceType.getField("h").get(source);
+        if (NativeTarget.room(chat)) {
+            if ((sourceKind != 1 && sourceKind != 2) || !(sender.equals(from) || chat.equals(from))
+                    || !(self.equals(to) || chat.equals(to)) || Objects.equals(from, to)) return false;
+        } else if (sourceKind != 1 || !sender.equals(from) || !self.equals(to)) return false;
         if (!(recordType.getField("f").get(record) instanceof List<?> attachments)) return false;
         if (kind == 1) return attachments.isEmpty() && NativeInbox.checkedText(text) != null
                 && text.equals(dataType.getField("e").get(data));

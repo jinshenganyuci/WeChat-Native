@@ -203,10 +203,32 @@ func (s *Store) ByKey(client string, b model.Binding, key string) (model.Action,
 }
 
 func (s *Store) Cancel(client string, b model.Binding, id string) (model.Action, error) {
+	return s.cancel(client, b, id, "cancelled_by_client")
+}
+
+// Decline records a fixed directory result before the native send permit.
+// It is available only to the local worker, never to an HTTP cancel request.
+func (s *Store) Decline(client string, b model.Binding, id, reason string) (model.Action, error) {
+	switch reason {
+	case "": // Older workers reported only that their directory check failed.
+		reason = "directory_unavailable"
+	case "room_member_changed", "not_a_friend", "directory_unavailable":
+	default:
+		return model.Action{}, model.ErrConflict
+	}
+	return s.cancel(client, b, id, reason)
+}
+
+func (s *Store) cancel(client string, b model.Binding, id, reason string) (model.Action, error) {
 	return transact(s, &b, func(tx *sql.Tx, now time.Time) (model.Action, error) {
 		x, err := owned(tx, client, b, id)
 		if err == nil && (x.Action.State == "queued" || x.Action.State == "preparing") {
-			err = x.move(tx, now, "cancelled", "cancelled_by_client")
+			if reason != "cancelled_by_client" && (x.Action.State != "preparing" || x.Permit != "" ||
+				(reason == "room_member_changed" && x.Request.Content.Type != "mention") ||
+				(reason == "not_a_friend" && x.Request.Target.Type != "contact")) {
+				return model.Action{}, model.ErrConflict
+			}
+			err = x.move(tx, now, "cancelled", reason)
 		}
 		return x.Action, err
 	})

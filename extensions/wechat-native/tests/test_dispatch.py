@@ -1,5 +1,6 @@
 """The delivery boundary is paired to the live primary profile, not a model-supplied flag."""
 from contextlib import contextmanager, closing
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -203,8 +204,20 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.send()["state"], "denied")
         self.delegated = False
         self.key.chmod(0o644)
-        self.assertEqual(self.send()["state"], "denied")
+        result = self.send()
+        self.assertEqual(result["state"], "denied")
+        self.assertIn("投递密钥", result["message"])
+        self.key.unlink()
+        self.assertIn("未找到", self.send()["message"])
         self.assertFalse(self.sent)
+
+    def test_pending_friend_list_does_not_remove_the_committed_owner(self):
+        self.s.access._pending = lambda db: True
+        self.assertEqual(dispatch.owner_id(self.s), self.admin)
+        self.assertEqual(self.send()["state"], "sent")
+        self.s.access._row = lambda db: None
+        self.assertEqual(self.send(operation="no-owner")["state"], "denied")
+        self.assertEqual(len(self.sent), 1)
 
     def _owner_room(self):
         from test_pump import Device
@@ -307,6 +320,44 @@ class DispatchTests(unittest.TestCase):
         self.phone.submit.assert_called_once()
         self.assertFalse(self.sent)
 
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_authenticated_room_uses_signed_actions_for_all_destinations_and_native_mentions(self):
+        _, ticket = self._owner_room()
+        self.phone.submit_delivery = Mock(wraps=self.phone.submit_delivery)
+        self.phone.submit = Mock(side_effect=AssertionError("must not use the ordinary reply transport"))
+        proof = dict(source="owner_room", event_id=ticket.event["event_id"], confirmation="c" * 64)
+        for target in (self.admin, "filehelper", "wxid_friend", "new@chatroom", ticket.chat):
+            args = {**proof, "target": target, "operation": "room-" + target}
+            if target.endswith("@chatroom"):
+                args.update(member_ids=["wxid_first", "wxid_second"], text="@甲\u2005@乙\u2005请查收")
+            result = self.send(**args)
+            self.assertEqual(result["state"], "sent", result)
+            self.assertTrue(self.send(**args)["replayed"])
+            attempt = self.phone.submit_delivery.call_args
+            self.assertEqual(attempt.kwargs["channel"], "owner_room")
+            self.assertEqual(attempt.kwargs["origin_event_id"], ticket.event["event_id"])
+            self.assertEqual(attempt.kwargs["confirmation"], proof["confirmation"])
+            self.assertNotIn("reply_to_event_id", attempt.args[1])
+            self.assertEqual(attempt.args[1]["target"]["id"], target)
+        self.assertEqual(len(self.sent), 5)
+        checks = [call.args for call in self.phone.require_capability.call_args_list]
+        self.assertEqual(checks.count(("owner_room_direct", "send")), 5)
+        self.assertEqual(checks.count(("room_mention", "send")), 2)
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_owner_room_cannot_borrow_a_different_event_or_use_an_old_phone_for_direct_send(self):
+        args = dict(source="owner_room", target="wxid_friend", event_id="b"*48, confirmation="e"*64)
+        self.assertEqual(self.send(**args)["state"], "denied")
+        self._owner_room()
+        for change in ({"event_id": "c"*48}, {"confirmation": "b"*48 + ":12345678"},
+                       {"confirmation": ""}, {"source": "owner_dm"}):
+            self.assertEqual(self.send(**{**args, **change})["state"], "denied")
+        self.phone.require_capability.side_effect = PhoneError(422, "unsupported_capability")
+        result = self.send(**args)
+        self.assertEqual(result["code"], "unsupported_room_direct")
+        self.assertIn("升级手机端", result["message"])
+        self.assertFalse(self.sent)
+
     def test_replay_and_changed_tail_rejected_across_processes(self):
         text = "标题\n" + "测试🍵文本。" * 680 + "\n代码"
         result = self.send(text=text)
@@ -400,6 +451,28 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(self.send(media=[path], text="")["state"], "sent")
         self.assertEqual(len(self.sent), 1)
 
+    def test_long_transfer_gets_a_fresh_phone_deadline_for_each_action(self):
+        path = self.home / "large.bin"
+        path.write_bytes(b"payload")
+        with patch.object(dispatch.time, "time", return_value=1800000000) as clock:
+            def transfer(*args, sha256, cancelled, **kwargs):
+                clock.return_value += 7200
+                self.assertFalse(cancelled())
+                return dict(type="file", sha256=sha256, media_id="original")
+
+            submit = self.phone.submit_delivery
+
+            def send_part(key, request, **proof):
+                self.assertEqual(datetime.fromisoformat(request["deadline"]).timestamp(), clock.return_value + 600)
+                clock.return_value += 45
+                return submit(key, request, **proof)
+
+            self.phone.upload_media.side_effect = transfer
+            self.phone.submit_delivery = send_part
+            self.assertEqual(self.send(media=[path])["sent"], 2)
+            self.assertTrue(self.send(media=[path])["replayed"])
+        self.assertEqual(len(self.sent), 2)
+
     def test_role_revoked_before_post_and_unapproved_path(self):
         for path in (self.key, self.state / "grants.sqlite", self.home / "wechat-native-private/credentials.json"):
             path.parent.mkdir(exist_ok=True)
@@ -420,6 +493,9 @@ class DispatchTests(unittest.TestCase):
         secret = bytes([161]) * 32
         sig = _delivery_signature(secret, "mention-1", body)
         self.assertEqual(sig, "5e1fd67b22f3a95db3545935722b7d6c24540a32d2697e30b81340e581b907fa")
+        body["delivery"].update(channel="owner_room", origin_event_id="a" * 48)
+        sig = _delivery_signature(secret, "mention-1", body)
+        self.assertEqual(sig, "8e16494e57fc3b07eb0d61e2b3daaea4b2abb5c504e451f424832e5fd47623f3")
         body["content"]["member_ids"].reverse()
         self.assertNotEqual(sig, _delivery_signature(secret, "mention-1", body))
 
@@ -535,6 +611,66 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual((result["state"], result["sent"], result["parts"]), ("failed", 1, 3))
             self.assertNotIn("private-raw-detail", str(result))
         self.assertEqual(self.phone.submit_delivery.call_count, 2)
+
+    def test_rejected_before_admission_is_retryable_without_repeating_the_prefix(self):
+        for http, code in ((429, "queue_full"), (503, "wechat_not_ready"),
+                           (507, "insufficient_storage"), (429, "media_cache_full")):
+            self.phone.submit_delivery = Mock(side_effect=[self.receipt("first", "sent"),
+                                                          PhoneError(http, code), self.receipt("last", "sent")])
+            args = dict(operation=code, text="x" * 1900)
+            result = self.send(**args)
+            self.assertEqual((result["state"], result["code"], result["sent"]), ("failed", code, 1))
+            self.assertTrue(result["retryable"])
+            if code == "media_cache_full":
+                self.assertIn("缓存", result["message"])
+                self.assertNotIn("存储空间不足", result["message"])
+            self.assertEqual(self.send(**dict(args, text="改正文"))["state"], "conflict")
+            self.assertEqual(self.send(**args)["sent"], 2)
+            self.assertTrue(self.send(**args)["replayed"])
+            calls = self.phone.submit_delivery.call_args_list
+            self.assertEqual(len(calls), 3)
+            self.assertNotEqual(calls[0].args[0], calls[1].args[0])
+            self.assertEqual(calls[1].args[0], calls[2].args[0])
+            self.assertEqual(calls[2].args[1]["depends_on_action_id"], "first")
+
+    def test_uncertain_server_error_does_not_grant_a_new_attempt(self):
+        for status, code in ((503, "service_not_ready"), (409, "binding_mismatch")):
+            self.phone.submit_delivery = Mock(side_effect=PhoneError(status, code))
+            for _ in range(2):
+                self.assertEqual(self.send(operation=code, timeout=.01)["state"], "unknown")
+            self.phone.submit_delivery.assert_called_once()
+
+    def test_unsubmitted_file_can_restage_an_expired_phone_handle(self):
+        path = self.home / "report.txt"
+        path.write_bytes(b"report")
+        attempts = []
+
+        def upload(path, kind, filename, **kw):
+            attempts.append(kw["upload_id"])
+            if len(attempts) == 1:
+                kw["checkpoint"]("old")
+                raise PhoneError(0, "transport")
+            if len(attempts) == 2:
+                raise PhoneError(410, "not_found")
+            kw["checkpoint"]("new")
+            return dict(type=kind, sha256=kw["sha256"], media_id="media")
+
+        self.phone.upload_media.side_effect = upload
+        self.assertEqual(self.send(media=[path], text="")["code"], "transport")
+        self.assertFalse(self.sent)
+        self.assertEqual(self.send(media=[path], text="")["state"], "sent")
+        self.assertEqual(attempts, [None, "old", None])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_phone_directory_failures_have_specific_receipts(self):
+        for code, detail in (("room_member_changed", "群成员"), ("not_a_friend", "好友"),
+                             ("directory_unavailable", "核实")):
+            self.phone.submit_delivery = Mock(return_value=dict(self.receipt("a", "cancelled"), reason_code=code))
+            result = self.send(operation=code)
+            self.assertEqual(result["code"], code)
+            self.assertIn(detail, result["message"])
+            self.assertEqual(self.send(operation=code)["state"], "failed")
+            self.phone.submit_delivery.assert_called_once()
 
     def test_unresolved_first_post_does_not_upload_tail_again_until_reconciled(self):
         path = self.home / "report.txt"

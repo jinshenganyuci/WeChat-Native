@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"mobileprobe/internal/ledger"
 	"mobileprobe/internal/model"
 )
 
@@ -47,6 +48,7 @@ func (p *peer) validWork(w model.Work) bool {
 
 type inboxScan struct {
 	after, generation int64
+	window            ledger.RoomWindow
 }
 
 func (p *peer) nextRead() (reply, error) {
@@ -56,9 +58,14 @@ func (p *peer) nextRead() (reply, error) {
 			return nil, err
 		}
 		if len(people) > 0 {
-			p.scan = &inboxScan{after: after, generation: generation}
+			window, err := p.s.OwnerRoomWindow(p.b, people)
+			if err != nil {
+				return nil, err
+			}
+			p.scan = &inboxScan{after: after, generation: generation, window: window}
 			p.lastExtra = true
-			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.support.Phase2}, nil
+			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.support.Phase2,
+				"owner_window": window}, nil
 		}
 		// No authorization means no native message query, even for a watermark.
 		p.nextScan = time.Time{}
@@ -104,7 +111,7 @@ func (p *peer) completeRead(m message) (reply, error) {
 					return nil, model.ErrUnsupported
 				}
 			}
-			err := p.s.AcceptInbox(p.b, scan.after, scan.generation, *m.After, items)
+			err := p.s.AcceptScannedInbox(p.b, scan.after, scan.generation, *m.After, items, scan.window)
 			if err != nil && !errors.Is(err, model.ErrConflict) {
 				return nil, err
 			}

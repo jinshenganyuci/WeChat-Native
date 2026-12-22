@@ -244,7 +244,8 @@ func run(parent context.Context) int {
 		// enable a proactive delivery or a reply to another sender.
 		room, roomOK := hexFile("reply.owner-room", 64)
 		return ledger.DeliveryPolicy{
-			OwnerPin: pin, KeyHex: secret, AllowExternal: legacyExternal(pin),
+			ActivePair: enrollment.ActiveLocalLease(),
+			OwnerPin:   pin, KeyHex: secret, AllowExternal: legacyExternal(pin),
 			AllowProactiveExternal: proactive.permits(pin, secret),
 			AllowOwnerRoomReplies:  roomOK && pin == room,
 		}
@@ -349,7 +350,7 @@ func run(parent context.Context) int {
 				// Each interface address has its own Host/Origin checks and a
 				// separate browser listener. It cannot authorize /v1 calls.
 				panel, err := console.New(service, console.Config{Host: address, DataDir: dataDir,
-					NativePaired: creds.pluginPin != "", Version: "0.12.0", Media: files})
+					NativePaired: creds.pluginPin != "", Version: "0.13.0", Media: files})
 				if err != nil {
 					return nil, err
 				}

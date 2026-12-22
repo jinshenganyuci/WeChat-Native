@@ -1,4 +1,6 @@
 """Direct, structured owner actions. No network or third-party recipients."""
+from contextvars import ContextVar
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -59,7 +61,8 @@ class ProactiveTests(unittest.TestCase):
         self.file.write_bytes(b'fixture only')
 
     def actor(self, words="", turn="a", *, source="webui", live=lambda: True):
-        return p.Actor(source, OWNER, self.root.name, turn*48, BINDING.copy(), live)
+        room = "333@chatroom" if source == "owner_room" else ""
+        return p.Actor(source, OWNER, self.root.name, turn*48, BINDING.copy(), live, room_id=room)
 
     def request(self, words="", turn="a", *, source="webui", args=None, **kw):
         if args is None:
@@ -136,11 +139,95 @@ class ProactiveTests(unittest.TestCase):
         self.assertEqual(result['target'],'wxid_zhang2')
         self.assertFalse((self.root / 'send-approval.sqlite').exists())
 
-    def test_no_ambiguous_or_missing_batch_side_effects(self):
-        for bad in ['小张','不存在']:
-            result = self.post(targets=['星河',bad], text='完成')
-            self.assertIn(result['state'], ('failed','choose'))
+    def test_ambiguous_and_missing_destinations_do_not_cancel_other_recipients(self):
+        result = self.post(targets=["小张", "星河", "不存在", " ", "小李"], text="完成")
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual([r["state"] for r in result["results"]], ["choose", "sent", "failed", "failed", "sent"])
+        self.assertEqual(len(result["results"][0]["items"]), 2)
+        self.assertEqual(result["results"][2]["target"], "不存在")
+        self.assertEqual([call.kwargs["target"] for call in self.send.call_args_list],
+                         ["888@chatroom", "wxid_li"])
+
+    def test_lookup_error_for_one_recipient_and_restriction_for_another(self):
+        directory = self.service.phone.contacts
+        def sometimes_offline(q, **kwargs):
+            if q == "星河":
+                raise PhoneError(503, "not_ready")
+            return directory(q=q, **kwargs)
+        self.service.phone.contacts = sometimes_offline
+        with patch.dict("os.environ", WN_DELIVERY_SCOPE="owner_only"):
+            result = self.post(targets=["星河", "小李", "owner"], text="通知")
+        self.assertEqual([row["state"] for row in result["results"]], ["failed", "denied", "sent"])
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.kwargs["target"], OWNER)
+
+    def test_incomplete_automatic_routes_never_silently_modify_a_schedule(self):
+        with patch.object(routines, "create_direct") as create:
+            result = self.request(args=dict(action="schedule", targets=["星河", "小张"],
+                                            schedule="1m", prompt="发更新"))
+            self.assertEqual(result["state"], "choose")
+            create.assert_not_called()
         self.send.assert_not_called()
+
+    def test_only_exact_names_and_stable_ids_select_a_recipient(self):
+        # One substring is a search result, not an instruction to send to it.
+        self.contacts += [entry("wxid_daily", "日报"), entry("wxid_a", "小刘 / 设计"),
+                          entry("919@chatroom", "管理员", friend=False)]
+        for query, count in (("远", 1), ("日报", 2), ("小刘", 1), ("管理员", 2)):
+            with self.subTest(query=query):
+                result = self.post(target=query, text="通知")
+                self.assertEqual(result["state"], "choose")
+                self.assertEqual(len(result["items"]), count)
+        self.assertEqual(self.post(target="星河", member="小", text="查收")["state"], "choose")
+        self.assertEqual(self.post(target="星河", member="李", text="查收")["state"], "choose")
+        self.send.assert_not_called()
+        self.assertEqual(self.post(target="919@chatroom", text="通知")["target"], "919@chatroom")
+        self.assertEqual(self.post(target="wxid_daily", text="通知")["target"], "wxid_daily")
+
+    def test_owner_room_can_forward_or_mention_but_plain_reply_is_still_event_bound(self):
+        result = self.request(source="owner_room", args=dict(action="send", text="最新消息",
+                              targets=["本群", "owner", "filehelper", "星河", "小李"]))
+        self.assertEqual(result["state"], "sent")
+        self.assertNotIn("wxid_li", result["message"])
+        self.assertNotIn("技术一组", result["message"])
+        self.assertNotIn("888@chatroom", result["message"])
+        for index, call in enumerate(self.send.call_args_list):
+            kw = call.kwargs
+            self.assertEqual((kw["source"], kw["event_id"]), ("owner_room", "a"*48))
+            self.assertEqual(len(kw["confirmation"]), 0 if index == 0 else 64)
+        self.send.reset_mock()
+        self.request(source="owner_room", args=dict(action="send", target="本群", members=["小王", "小李"]))
+        self.assertEqual(self.send.call_args.kwargs["member_ids"], ["wxid_wang", "wxid_li"])
+        self.assertRegex(self.send.call_args.kwargs["confirmation"], "^[0-9a-f]{64}$")
+        self.assertEqual(self.send.call_args.kwargs["target"], "333@chatroom")
+
+    def test_mix_rooms_and_friends_and_only_skip_unresolved_mentions(self):
+        original = self.service.phone.members
+        self.service.phone.members = lambda room, **kw: (
+            {"items": []} if room == "999@chatroom" else original(room, **kw))
+        result = self.request(source="owner_room", args=dict(action="send", text="查阅更新",
+                              targets=["本群", "远山", "小李", "星河"], members=["小李", "小王"]))
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual([item["state"] for item in result["results"]], ["sent", "failed", "sent", "sent"])
+        first, friend, last = [call.kwargs for call in self.send.call_args_list]
+        self.assertEqual(first["member_ids"], last["member_ids"])
+        self.assertEqual(first["member_ids"], ["wxid_li", "wxid_wang"])
+        self.assertNotIn("member_ids", friend)
+        self.assertEqual(friend["text"], "查阅更新")
+
+    def test_group_card_and_public_nickname_both_match_without_exposing_private_remarks(self):
+        first = self.members[0]
+        first.update(room_nickname="值班小李", display_name="我的私人备注")
+        self.service.phone.members = lambda room, q, **_: {"items": [first]}
+        for query in ("值班小李", "小李", "wxid_li"):
+            self.assertEqual(self.post(target="星河", member=query)["state"], "sent")
+            self.assertEqual(self.send.call_args.kwargs["text"], "@值班小李\u2005")
+        first.pop("room_nickname")
+        self.assertEqual(self.post(target="星河", member="小李")["state"], "sent")
+        self.assertEqual(self.send.call_args.kwargs["text"], "@小李\u2005")
+        candidate = self.post(target="星河", member="我的私人备注")
+        self.assertEqual(candidate["state"], "choose")
+        self.assertNotIn("私人", str(candidate["items"]))
 
     def test_partial_failure_preserves_each_result(self):
         self.send.side_effect = [{'state':'sent','sent':1}, {'state':'failed','code':'queue_full','message':'手机队列已满'}]
@@ -220,6 +307,17 @@ class ProactiveTests(unittest.TestCase):
                 self.assertEqual(len(result['targets']),len(recipients))
         self.send.assert_called_once()
 
+    def test_omitted_schedule_target_uses_origin_and_empty_array_is_tools_only(self):
+        base = dict(action="schedule", schedule="in 1m", prompt="收集频道更新")
+        with patch.object(routines, "create_direct", return_value={"id": "job"}):
+            for source, expected in (("owner_dm", [OWNER]), ("owner_room", ["333@chatroom"]),
+                                     ("webui", []), ("mcp", [])):
+                with self.subTest(source=source):
+                    self.assertEqual(self.request(source=source, args=base)["targets"], expected)
+                    self.assertEqual(self.request(source=source, args=dict(base, targets=[]))["targets"], [])
+            resumed = p.Actor("webui", OWNER, "s", "t", BINDING.copy(), lambda: True, room_id="333@chatroom")
+            self.assertEqual(p._run(self.service, resumed, base)["targets"], ["333@chatroom"])
+
     def test_file_then_text_with_repeat_uses_actual_receipts(self):
         phone = self.real_receipts()
         file = dict(action='send',target='星河',media=[str(self.file)])
@@ -252,6 +350,43 @@ class ProactiveTests(unittest.TestCase):
         for key in ('a','b','a'):
             self.assertEqual(self.post(target='星河',text='在',request_id=key)['state'],'sent')
         self.assertEqual(phone.submit_delivery.call_count,2)
+
+    def test_distinct_hermes_invocations_can_intentionally_send_identical_content(self):
+        phone = self.real_receipts()
+        key = ContextVar("test_call")
+        with patch("wechat_native.compat.native._approval_tool_call_id", key):
+            for call_id in ("one", "two", "one"):
+                token = key.set(call_id)
+                try:
+                    result = self.post(target="星河", text="在吗")
+                    self.assertEqual(result["state"], "sent")
+                finally:
+                    key.reset(token)
+        self.assertTrue(result["replayed"])
+        self.assertEqual(phone.submit_delivery.call_count, 2)
+
+    def test_explicit_retry_key_wins_over_new_invocation_and_pins_successful_destinations(self):
+        phone = self.real_receipts()
+        with patch.object(p, "_live_call_id", side_effect=["a", "b", "c"]):
+            for _ in range(2):
+                result = self.post(targets=["小张", "星河"], text="提醒", request_id="ping")
+                self.assertEqual(result["state"], "partial")
+            self.assertTrue(result["results"][1]["replayed"])
+            result = self.post(targets=["小李", "星河"], text="提醒", request_id="ping")
+            self.assertEqual(result["state"], "conflict")
+        phone.submit_delivery.assert_called_once()
+
+    def test_recipient_recovery_does_not_require_repeating_successful_delivery(self):
+        phone = self.real_receipts()
+        args = dict(targets=["owner", "小李"], text="更新", request_id="case")
+        with patch.dict("os.environ", WN_DELIVERY_SCOPE="owner_only"):
+            first = self.post(**args)
+        self.assertEqual([r["state"] for r in first["results"]], ["sent", "denied"])
+        second = self.post(**args)
+        self.assertEqual(second["state"], "sent")
+        self.assertTrue(second["results"][0]["replayed"])
+        self.assertEqual([c.args[1]["target"]["id"] for c in phone.submit_delivery.call_args_list],
+                         [OWNER, "wxid_li"])
 
     def test_retry_different_alias_and_partial_recipient_overlap(self):
         phone = self.real_receipts()
@@ -385,6 +520,55 @@ class ProactiveTests(unittest.TestCase):
         ticket=SimpleNamespace(thread=self.root.name,event={'event_id':'a'*48})
         with patch.object(p.favorites,'owner_ticket',return_value=True):
             result=p.card(ticket)
-            self.assertIn('星河',result)
-            self.assertIn('小李',result)
+            self.assertIn('星河',result.text)
+            self.assertIn('小李',result.text)
             self.assertIsNone(p.card(ticket))
+
+    def test_same_chat_receipt_records_only_the_confirmed_attachment_prefix(self):
+        second = self.file.with_name("另一个文件")
+        second.write_bytes(b"another")
+        paths = [str(self.file), str(second)]
+        ticket = SimpleNamespace(thread=self.root.name, event={"event_id": "a" * 48})
+        with patch.object(p.favorites, "owner_ticket", return_value=True):
+            args = dict(action="send", target="小李", media=paths)
+            self.request(source="owner_dm", args=args)
+            self.assertEqual(p.card(ticket).files, frozenset())
+            self.send.return_value = dict(state="failed", parts=3, sent=2, action_id="failed")
+            self.request(source="owner_dm", args=dict(args, target="owner", text="明细"))
+            self.request(source="owner_dm", args=dict(action="send", target="小张", text="更新"))
+            card = p.card(ticket)
+            self.assertEqual(card.files, {(self.file.name, hashlib.sha256(self.file.read_bytes()).hexdigest())})
+            self.assertIn("已确认 2 条", card.text)
+
+    def test_live_room_receipt_only_suppresses_delivered_files_in_that_room(self):
+        ticket = SimpleNamespace(thread=self.root.name, event={"event_id": "a" * 48})
+        with (patch.object(p.favorites, "owner_ticket", return_value=False),
+              patch.object(p.owner_room, "eligible", return_value=True)):
+            args = dict(action="send", target="星河", media=[str(self.file)])
+            self.request(source="owner_room", args=args)
+            self.assertFalse(p.card(ticket).files)
+            self.request(source="owner_room", args=dict(args, target="本群"))
+            self.assertEqual(p.card(ticket).files,
+                             {(self.file.name, hashlib.sha256(self.file.read_bytes()).hexdigest())})
+            self.request(source="owner_room", args=args)
+            p.clear_card(ticket)
+            self.assertIsNone(p.card(ticket))
+
+    def test_lost_receipt_does_not_let_final_media_repeat_an_in_flight_attachment(self):
+        media = [dict(filename=str(i), sha256=str(i)*64) for i in (1, 2)]
+        first = {("1", "1"*64)}
+        # Caption, first file, then second file. Only a posted file is covered.
+        self.assertEqual(p._handled_files(dict(state="unknown", sent=0, parts=3), media), set())
+        self.assertEqual(p._handled_files(dict(state="unknown", sent=1, parts=3), media), first)
+        self.assertEqual(p._handled_files(dict(state="unknown", sent=1, parts=3, code="in_progress"), media), set())
+        self.assertEqual(p._handled_files(dict(state="failed", sent=2, parts=3), media), first)
+        ticket = SimpleNamespace(thread=self.root.name, event={"event_id": "a" * 48})
+        args = dict(action="send", target="owner", request_id="same", media=[str(self.file)])
+        self.send.side_effect = [dict(state="unknown", parts=1, sent=0, message="尚在核实"),
+                                 dict(state="sent", sent=1, parts=1, action_id="done")]
+        for _ in range(2):
+            self.request(source="owner_dm", args=args)
+        with patch.object(p.favorites, "owner_ticket", return_value=True):
+            card = p.card(ticket)
+            self.assertNotIn("尚在核实", card.text)
+            self.assertEqual(card.text.count("微信已确认发送"), 1)

@@ -358,7 +358,7 @@
             }
           }
         },
-        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话一小时内的有效入站事件，群聊还须真实提及。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。mention 要求已签名的管理员群投递，并按 x-room-mention 协商相应的单人、多人或定时提及能力，禁用离线排队及普通文本回落。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
+        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话七天内经手机核实的有效入站事件。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。mention 要求已签名的管理员群投递，并按 x-room-mention 协商相应的单人、多人或定时提及能力，禁用离线排队及普通文本回落。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
         "x-m2": "handler",
         "x-m3": "handler",
         "x-controlled-target-scope": "people.manage",
@@ -797,6 +797,15 @@
       "post": {
         "operationId": "createUpload",
         "summary": "按绑定和客户端建立有期限的上传",
+        "parameters": [
+          {
+            "name": "X-Media-Reuse",
+            "in": "header",
+            "required": false,
+            "schema": {"type": "string", "const": "1"},
+            "description": "允许复用同一客户端、同一绑定、声明逐项相同的已发布出站媒体。命中时返回完整长度作为 offset，仍须调用 complete 核验内容。"
+          }
+        ],
         "responses": {
           "201": {
             "description": "成功",
@@ -847,7 +856,7 @@
             }
           }
         },
-        "description": "附件最多 2147483647 字节，取微信 Android 发送接口使用的有符号整数上限。手机按实际可用空间扣除安全余量和其余上传的未写入预留，暂存条目数和有效期仍有限制。媒体内容在完成上传时预检。创建原生上传明确返回 422 invalid_media 时，可在提交动作前以 file 和 application/octet-stream 另建一次上传。",
+        "description": "附件最多 2147483647 字节，取微信 Android 发送接口使用的有符号整数上限。手机按实际可用空间扣除安全余量和其余上传的未写入预留，另按缓存索引的实际字节数限制元数据。媒体内容在完成上传时预检。创建原生上传明确返回 422 invalid_media 时，可在提交动作前以 file 和 application/octet-stream 另建一次上传。",
         "x-m2": "handler",
         "x-m3": "handler",
         "x-m4": "handler",
@@ -1840,7 +1849,7 @@
       "post": {
         "operationId": "resolveEventMedia",
         "summary": "按已授权入站事件取件，返回状态或只读媒体引用",
-        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。仅支持手机入账后一小时内仍获授权且可定位的图片、动图、文件或视频。撤销、超时、未知事件、语音或旧版缺少取件信息均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。引用消息的 quoted.message_id 不能作为取件凭据。",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。仅支持手机入账后七天内仍获授权且可定位的图片、动图、文件或视频。撤销、超时、未知事件、语音或旧版缺少取件信息均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。引用消息的 quoted.message_id 不能作为取件凭据。",
         "x-required-scope": "media.read",
         "x-required-client": "wechat-native",
         "x-required-additional-scopes": [
@@ -1895,6 +1904,9 @@
           "422": {
             "$ref": "#/components/responses/Error422"
           },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           },
@@ -1912,7 +1924,7 @@
       "post": {
         "operationId": "resolveEventTranscript",
         "summary": "按已授权的微信入站语音事件请求原生转写或查询结果",
-        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，正文须为空 JSON 对象，无查询参数。仅处理手机入账一小时内当前绑定下仍获授权的入站语音。每次请求重验来源和权限。同一事件只允许一次原生启动，后续仅查询。不会返回原始语音、追加事件、推进 ACK 或创建发送动作。",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，正文须为空 JSON 对象，无查询参数。仅处理手机入账七天内当前绑定下仍获授权的入站语音。每次请求重验来源和权限。同一事件只允许一次原生启动，后续仅查询。不会返回原始语音、追加事件、推进 ACK 或创建发送动作。",
         "x-required-scope": "media.read",
         "x-required-client": "wechat-native",
         "x-required-additional-scopes": [
@@ -2087,13 +2099,13 @@
       "post": {
         "operationId": "favoriteQuery",
         "summary": "管理员列出、搜索或读取一条微信收藏",
-        "description": "仅限配对的 wechat-native。须有当前绑定下一小时内的管理员私聊入站事件，并通过独立管理员身份校验。不接受查询参数。搜索词和收藏编号仅放 JSON 正文。结果为微信本地可读信息，不传原始附件。",
+        "description": "仅限配对的 wechat-native。手机复核已配对的管理员签名和可选的微信入站来源。兼容仅凭本人私聊原始事件验证的旧版客户端。不接受查询参数。搜索词和收藏编号仅放 JSON 正文。结果为微信本地可读信息，不传原始附件。",
         "x-required-scope": "favorites.read",
         "x-required-client": "wechat-native",
         "x-required-additional-scopes": [
           "events.read"
         ],
-        "x-required-origin": "owner_direct_inbound",
+        "x-required-origin": "owner_signed_or_private_inbound",
         "parameters": [
           {
             "$ref": "#/components/parameters/Ledger"
@@ -2175,13 +2187,13 @@
       "post": {
         "operationId": "favoriteAdd",
         "summary": "管理员添加微信收藏或补查原写入结果",
-        "description": "仅限配对的 wechat-native。须有当前绑定下一小时内的管理员私聊入站事件，并通过独立管理员身份校验。不接受查询参数。按原幂等键、原正文补查，已签发的写入许可不再签发。相同键的不同载荷冲突。",
+        "description": "仅限配对的 wechat-native。手机复核已配对的管理员签名和可选的微信入站来源。兼容仅凭本人私聊原始事件验证的旧版客户端。不接受查询参数。按原幂等键、原正文补查，已签发的写入许可不再签发。相同键的不同载荷冲突。",
         "x-required-scope": "favorites.write",
         "x-required-client": "wechat-native",
         "x-required-additional-scopes": [
           "events.read"
         ],
-        "x-required-origin": "owner_direct_inbound",
+        "x-required-origin": "owner_signed_or_private_inbound",
         "parameters": [
           {
             "$ref": "#/components/parameters/Ledger"
@@ -2696,7 +2708,7 @@
         }
       },
       "Error429": {
-        "description": "queue_full、rate_limited",
+        "description": "queue_full、rate_limited、media_cache_full",
         "content": {
           "application/json": {
             "schema": {
@@ -2710,6 +2722,7 @@
                       "type": "string",
                       "enum": [
                         "queue_full",
+                        "media_cache_full",
                         "rate_limited"
                       ]
                     }
@@ -3073,7 +3086,7 @@
             "disabled_reason"
           ]
         },
-        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。room_mention、room_mention_batch 和 room_mention_cron 仅在在线分身协商后启用 send。owner_dm_direct 表示守护进程支持经原始私聊事件验证的管理员直发。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
+        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。room_mention、room_mention_batch 和 room_mention_cron 仅在在线分身协商后启用 send。owner_dm_direct 和 owner_room_direct 分别表示手机支持核验管理员私聊、群聊来源并主动发送。favorites_owner 的 read 和 send 分别表示支持经管理员签名的收藏查询和写入。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
         "allOf": [
           {
             "if": {
@@ -3244,6 +3257,45 @@
                 "mime_types": false
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "owner_room_direct"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "const": "send"
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "favorites_owner"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "read",
+                    "send"
+                  ]
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
           }
         ]
       },
@@ -3293,6 +3345,12 @@
           "nickname": {
             "type": "string",
             "maxLength": 128
+          },
+          "room_nickname": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "仅在对应群的成员列表中返回，按群成员 ID 核实的公开群名片。"
           },
           "remark": {
             "type": "string",
@@ -3537,7 +3595,7 @@
           "reply_to_event_id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_~-][a-zA-Z0-9._~-]{0,255}$",
-            "description": "wechat-native 普通回复必须提供来源 message 的外层 event_id，受理和许可时均检查同一绑定和会话、发送者授权及一小时有效期。文件传输助手和管理员主动投递禁用。"
+            "description": "wechat-native 普通回复必须提供来源 message 的外层 event_id，受理和许可时均检查同一绑定和会话、发送者授权及七天有效期。文件传输助手和管理员主动投递禁用。"
           },
           "delivery": {
             "$ref": "#/components/schemas/AdminDelivery"
@@ -3657,6 +3715,7 @@
                     "channel": {
                       "enum": [
                         "owner_dm",
+                        "owner_room",
                         "webui",
                         "cron"
                       ]
@@ -3828,7 +3887,7 @@
             "$ref": "#/components/schemas/MediaFilename"
           }
         },
-        "description": "只接受文件基名。声明的类型与 MIME 必须匹配。校验长度、暂存条目数和实际可用空间，禁止传路径或 URL。",
+        "description": "只接受文件基名。声明的类型与 MIME 必须匹配。校验长度、索引容量和实际可用空间，禁止传路径或 URL。",
         "allOf": [
           {
             "$ref": "#/components/schemas/MediaFormat"
@@ -3929,11 +3988,16 @@
             "type": "boolean",
             "description": "分身按原生提及列表和当前登录账号核对，不能从正文推断。"
           },
+          "owner_followup": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$",
+            "description": "仅管理员同群续聊。值为在当前配对下发起本次对话的微信原生提及消息的 message_id。"
+          },
           "quoted": {
             "$ref": "#/components/schemas/QuotedMessage"
           }
         },
-        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊要求原生列表中含当前账号且不含 @所有人。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。",
+        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊需要真实原生提及当前账号，管理员在该群的短时续聊则携带 owner_followup。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。",
         "allOf": [
           {
             "if": {
@@ -3962,22 +4026,58 @@
               }
             },
             "then": {
-              "properties": {
-                "mentions_all": {
-                  "const": false
+              "oneOf": [
+                {
+                  "not": {
+                    "required": [
+                      "owner_followup"
+                    ]
+                  },
+                  "properties": {
+                    "mentions_all": {
+                      "const": false
+                    },
+                    "mentions_self": {
+                      "const": true
+                    },
+                    "mentions_verified": {
+                      "const": true
+                    },
+                    "native_mentions": {
+                      "minItems": 1
+                    }
+                  }
                 },
-                "mentions_self": {
-                  "const": true
-                },
-                "mentions_verified": {
-                  "const": true
-                },
-                "native_mentions": {
-                  "minItems": 1
+                {
+                  "required": [
+                    "owner_followup"
+                  ],
+                  "properties": {
+                    "message_id": {
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "mentions_all": {
+                      "const": false
+                    },
+                    "mentions_self": {
+                      "const": false
+                    },
+                    "mentions_verified": {
+                      "const": false
+                    },
+                    "native_mentions": {
+                      "maxItems": 0
+                    }
+                  }
                 }
-              }
+              ]
             },
             "else": {
+              "not": {
+                "required": [
+                  "owner_followup"
+                ]
+              },
               "properties": {
                 "mentions_all": {
                   "const": false
@@ -4393,6 +4493,7 @@
               "invalid_content",
               "invalid_media",
               "queue_full",
+              "media_cache_full",
               "rate_limited",
               "service_not_ready",
               "wechat_not_ready",
@@ -4934,7 +5035,7 @@
         "minLength": 48,
         "maxLength": 48,
         "pattern": "^[a-f0-9]{48}$",
-        "description": "管理员私聊入站事件的外层 event_id。须由手机在本绑定下签发，入账未满一小时且仍获授权。"
+        "description": "当前绑定、授权和有效期内的管理员私聊或群聊入站事件的外层 event_id。"
       },
       "FavoriteId": {
         "type": "string",
@@ -4981,9 +5082,7 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": [
-              "origin_event_id"
-            ],
+            "required": [],
             "properties": {
               "origin_event_id": {
                 "$ref": "#/components/schemas/FavoriteEventId"
@@ -5008,14 +5107,32 @@
               },
               "cursor": {
                 "$ref": "#/components/schemas/FavoriteCursor"
+              },
+              "owner_id": {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int64",
+                "description": "Unix 秒，与手机时钟相差不超过 300 秒。"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "description": "按 x-phase3-profile.favorites.owner-signature 签名。"
               }
-            }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FavoriteAuthority"
+              }
+            ]
           },
           {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "origin_event_id",
               "id"
             ],
             "properties": {
@@ -5024,11 +5141,30 @@
               },
               "id": {
                 "$ref": "#/components/schemas/FavoriteId"
+              },
+              "owner_id": {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int64",
+                "description": "Unix 秒，与手机时钟相差不超过 300 秒。"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "description": "按 x-phase3-profile.favorites.owner-signature 签名。"
               }
-            }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FavoriteAuthority"
+              }
+            ]
           }
         ],
-        "description": "列表可同时按关键词和类型筛选。读取单项只传本轮事件编号和收藏编号。"
+        "description": "列表可同时按关键词和类型筛选。读取单项只传身份凭证和收藏编号。"
       },
       "FavoriteItem": {
         "type": "object",
@@ -5107,7 +5243,6 @@
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "origin_event_id",
               "kind",
               "text"
             ],
@@ -5130,14 +5265,32 @@
                   "pattern": "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]"
                 },
                 "pattern": "\\S"
+              },
+              "owner_id": {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int64",
+                "description": "Unix 秒，与手机时钟相差不超过 300 秒。"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "description": "按 x-phase3-profile.favorites.owner-signature 签名。"
               }
-            }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FavoriteAuthority"
+              }
+            ]
           },
           {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "origin_event_id",
               "kind",
               "url"
             ],
@@ -5160,14 +5313,32 @@
                   "pattern": "[\\u0000-\\u001F\\u007F-\\u009F]"
                 },
                 "pattern": "\\S"
+              },
+              "owner_id": {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int64",
+                "description": "Unix 秒，与手机时钟相差不超过 300 秒。"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "description": "按 x-phase3-profile.favorites.owner-signature 签名。"
               }
-            }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FavoriteAuthority"
+              }
+            ]
           },
           {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "origin_event_id",
               "kind",
               "source_event_id"
             ],
@@ -5181,11 +5352,30 @@
               },
               "source_event_id": {
                 "$ref": "#/components/schemas/FavoriteEventId"
+              },
+              "owner_id": {
+                "$ref": "#/components/schemas/PersonId"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 1,
+                "format": "int64",
+                "description": "Unix 秒，与手机时钟相差不超过 300 秒。"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$",
+                "description": "按 x-phase3-profile.favorites.owner-signature 签名。"
               }
-            }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FavoriteAuthority"
+              }
+            ]
           }
         ],
-        "description": "每次仅收藏一个对象。source_event_id 必须指向同管理员、同私聊的有效入站消息，可与 origin_event_id 相同。服务端按原始事件解析目标，禁止直接传消息行号、媒体路径或聊天标识。"
+        "description": "每次仅收藏一个对象。source_event_id 须指向同一管理员的有效入站，提供 origin_event_id 时两者须来自同一会话。手机按原事件解析目标，不接受消息行号、媒体路径或聊天标识。"
       },
       "FavoriteReceipt": {
         "oneOf": [
@@ -5249,10 +5439,11 @@
             "type": "string",
             "enum": [
               "owner_dm",
+              "owner_room",
               "webui",
               "cron"
             ],
-            "description": "webui 表示已认证的 Hermes 默认智能体或持本人专属凭据的标准 MCP。cron 表示由管理员创建并验证执行身份的任务。owner_dm 表示管理员本人的微信私聊。"
+            "description": "webui 表示已认证的 Hermes 默认智能体或持本人专属凭据的标准 MCP。cron 表示由管理员创建并验证执行身份的任务。owner_dm 表示管理员本人的微信私聊。owner_room 表示手机已核验发送者为管理员本人的微信群消息。"
           },
           "owner_id": {
             "$ref": "#/components/schemas/PersonId",
@@ -5261,11 +5452,11 @@
           "origin_event_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{48}$",
-            "description": "仅限 owner_dm。最初请求对应的管理员私聊入站事件。"
+            "description": "仅限 owner_dm 和 owner_room，使用对应管理员私聊或群聊消息的外层事件 ID。"
           },
           "confirmation": {
             "type": "string",
-            "description": "自动生成的 64 位小写十六进制投递凭据。管理员微信私聊对外直发需协商 owner_dm_direct/send，手机端也兼容旧确认事件 ID 加冒号和 8 位确认码。例行任务始终提供执行凭据。"
+            "description": "自动生成的 64 位小写十六进制投递凭据。管理员微信私聊对外直发需协商 owner_dm_direct/send，手机端也兼容旧确认事件 ID 加冒号和 8 位确认码。例行任务始终提供执行凭据。管理员群聊直发需协商 owner_room_direct/send，每个目标均自动提供 64 位小写十六进制凭据。"
           },
           "signature": {
             "type": "string",
@@ -5291,31 +5482,87 @@
           }
         },
         "else": {
-          "not": {
-            "required": [
-              "origin_event_id"
-            ]
-          },
-          "properties": {
-            "confirmation": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
-            }
-          },
           "if": {
             "properties": {
               "channel": {
-                "const": "cron"
+                "const": "owner_room"
               }
             }
           },
           "then": {
             "required": [
+              "origin_event_id",
               "confirmation"
-            ]
+            ],
+            "properties": {
+              "confirmation": {
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "origin_event_id"
+              ]
+            },
+            "properties": {
+              "confirmation": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "cron"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "confirmation"
+              ]
+            }
           }
         },
-        "description": "仅限 wechat-native 的管理员私聊、已认证默认智能体及其签名例行任务。除例行任务外，发给管理员本人或文件传输助手省略 confirmation，其他目标必须提供。手机按实际绑定判定是否本人。"
+        "description": "仅限 wechat-native 的管理员微信指令、已认证默认智能体及其签名例行任务。只有 owner_dm 和 webui 发给本人或文件传输助手时可省略 confirmation。手机按实际绑定判定是否本人，复核微信群事件的实际发送者并允许目标与来源会话不同。"
+      },
+      "FavoriteAuthority": {
+        "oneOf": [
+          {
+            "required": [
+              "origin_event_id"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "owner_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "timestamp"
+                  ]
+                },
+                {
+                  "required": [
+                    "signature"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "owner_id",
+              "timestamp",
+              "signature"
+            ]
+          }
+        ],
+        "description": "新客户端提供完整管理员签名。微信来源还提供原始事件 ID。旧客户端仅可使用真实的本人私聊事件。"
       }
     }
   },
@@ -5363,7 +5610,7 @@
       "mentions_self",
       "not_mentions_all"
     ],
-    "reply-window-seconds": 3600,
+    "reply-window-seconds": 604800,
     "max-json-bytes": 65536
   },
   "x-m4-profile": {
@@ -5397,11 +5644,11 @@
       "mentions_self",
       "not_mentions_all"
     ],
-    "reply-window-seconds": 3600,
+    "reply-window-seconds": 604800,
     "max-json-bytes": 65536,
     "event-media": {
-      "window-seconds": 3600,
-      "max-cache-seconds": 3600,
+      "window-seconds": 604800,
+      "max-cache-seconds": 604800,
       "allow-as-attachment": false
     }
   },
@@ -5436,11 +5683,11 @@
       "mentions_self",
       "not_mentions_all"
     ],
-    "reply-window-seconds": 3600,
+    "reply-window-seconds": 604800,
     "max-json-bytes": 65536,
     "event-media": {
-      "window-seconds": 3600,
-      "max-cache-seconds": 3600,
+      "window-seconds": 604800,
+      "max-cache-seconds": 604800,
       "allow-as-attachment": false
     },
     "phase2": {
@@ -5466,7 +5713,7 @@
         "peer-requires": [
           "voice_text"
         ],
-        "window-seconds": 3600,
+        "window-seconds": 604800,
         "max-native-starts": 1
       }
     }
@@ -5489,9 +5736,9 @@
       "peer-requires": [
         "favorites"
       ],
-      "origin": "owner_direct_inbound",
+      "origin": "owner_signed_or_private_inbound",
       "owner-pin": "sha256-bound-wxid",
-      "window-seconds": 3600,
+      "window-seconds": 604800,
       "max-native-writes-per-key": 1,
       "idempotency-scope": [
         "paired_client",
@@ -5500,7 +5747,34 @@
         "Idempotency-Key"
       ],
       "replay": "lookup_only",
-      "public-events": false
+      "public-events": false,
+      "owner-signature": {
+        "since": "0.13.0",
+        "capability": "favorites_owner",
+        "algorithm": "HMAC-SHA256",
+        "max-clock-skew-seconds": 300,
+        "domain": "wn-favorites-v2",
+        "fields": [
+          "ledger_id",
+          "installation_id",
+          "account_id",
+          "binding_epoch",
+          "owner_id",
+          "timestamp",
+          "operation",
+          "Idempotency-Key",
+          "origin_event_id",
+          "source_event_id",
+          "kind",
+          "q",
+          "limit",
+          "cursor",
+          "id",
+          "sha256(text)",
+          "url",
+          "title"
+        ]
+      }
     }
   },
   "x-admin-delivery": {
@@ -5513,7 +5787,7 @@
       "filehelper"
     ],
     "additional-scope": "delivery.send",
-    "owner-dm-window-seconds": 3600,
+    "owner-dm-window-seconds": 604800,
     "signature": {
       "algorithm": "HMAC-SHA256",
       "encoding": "lowercase-hex",
@@ -5549,6 +5823,16 @@
       },
       "requires-origin-event": true,
       "external-proof": "^[0-9a-f]{64}$"
+    },
+    "owner-room-direct": {
+      "since": "0.13.0",
+      "capability": {
+        "name": "owner_room_direct",
+        "direction": "send"
+      },
+      "requires-origin-event": true,
+      "window-seconds": 604800,
+      "proof": "^[0-9a-f]{64}$"
     }
   },
   "x-room-mention": {

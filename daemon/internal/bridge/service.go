@@ -83,7 +83,12 @@ func (s *Service) Capabilities() []model.Capability {
 			model.Capability{Name: "text", Direction: "receive"},
 			model.Capability{Name: "contacts", Direction: "read"},
 			model.Capability{Name: "owner_dm_direct", Direction: "send"},
+			model.Capability{Name: "owner_room_direct", Direction: "send"},
 			model.Capability{Name: "room_members", Direction: "read"})
+		if s.current.favorites != nil {
+			list = append(list, model.Capability{Name: "favorites_owner", Direction: "read"},
+				model.Capability{Name: "favorites_owner", Direction: "send"})
+		}
 		if s.current.fetches != nil {
 			for _, capability := range list {
 				if capability.Direction == "send" && capability.MaxBytes > 0 {

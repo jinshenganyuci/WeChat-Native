@@ -1,4 +1,4 @@
-# 0.5.2 微信语音转文字
+# 微信语音转文字
 
 **预期体验**　管理员用微信给分身发一条语音，分身调用微信的「转文字」，Hermes 在原会话里按文字理解并回复。普通短答只回一条文字。原有长文拆段、引用、图片、视频和普通文件规则保持不变。无需发送 `/voice on` 或新建会话。
 
@@ -8,9 +8,9 @@
 
 1. 分身上报 `kind=voice` 事件，沿用按人授权与会话隔离。插件先保存原事件和游标，再确认连续位置。事件不附录音、路径或转写正文。引用里的语音标记不能触发转写。
 2. [插件](../extensions/wechat-native/plugin/wechat_native/core/phone.py) 核对当前账号绑定和 `voice/receive` 能力，使用配对证书请求 [`POST /v1/events/{event_id}/transcript`](../protocol/README.md#按事件请求微信语音转文字)。只传原事件 ID、四个绑定头和空 JSON 对象 `{}`。手机拒绝以本地行号、原生消息编号或路径选取语音。
-3. [手机账本](../daemon/internal/ledger/attachment.go) 核对配对客户端、绑定代次、发信人、当前授权及一小时有效期。交给分身前，为原事件记录一次启动许可。即使连接在提交后中断，也不补发第二次启动许可。
+3. [手机账本](../daemon/internal/ledger/attachment.go) 核对配对客户端、绑定代次、发信人、当前授权及来源有效期。0.13.0 的来源窗口最长 7 天，旧版为 1 小时。交给分身前，为原事件记录一次启动许可。即使连接在提交后中断，也不补发第二次启动许可。
 4. [分身适配器](../android/app/src/main/java/cc/nanci/hermes/m1/adapter/IncomingMedia.java) 核对账号、会话和原消息。[3240 转写逻辑](../android/app/src/main/java/cc/nanci/hermes/m1/adapter/NativeTranscription.java) 优先查找本条语音的 `VoiceTransText` 完成记录。没有记录时，分身持首次许可等待微信下载完成，最多等待 2.4 秒。再次确认原消息及完成记录后，才可通过 `ExtTranslateVoiceEvent` 发起一次转写。后续请求只查结果，不打开聊天界面。
-5. 转写就绪后，插件核对响应与原事件一致。[入站适配器](../extensions/wechat-native/plugin/wechat_native/hermes/inbound.py) 给正文加上 `【微信语音转写】` 前缀，以原消息身份交给 [Hermes Gateway](../extensions/wechat-native/plugin/wechat_native/hermes/adapter.py)。语音沿用发信人绑定的智能体、工具权限、记忆和会话。转写内容不能触发管理员指令、斜杠命令或附件引用。
+5. 转写就绪后，插件核对响应与原事件一致。[入站适配器](../extensions/wechat-native/plugin/wechat_native/hermes/inbound.py) 给正文加上 `【微信语音转写】` 前缀，以原消息身份交给 [Hermes Gateway](../extensions/wechat-native/plugin/wechat_native/hermes/adapter.py)。语音沿用发信人绑定的智能体、工具权限、记忆和会话。管理员本人可以用语音安排发送和例行任务。转写内容不会直接触发斜杠管理命令。
 
 ## 等待与异常
 
@@ -19,7 +19,7 @@
 | 情况 | 预期结果 |
 | --- | --- |
 | `ready` 且正文有效 | 只把原事件投递一次。迟到结果和重复事件不能再触发模型 |
-| `unavailable`、超时或转写失败 | 如绑定、授权及回复时限仍有效，只尝试一次文字提示「微信暂时无法转写这条语音，请改发文字。」 |
+| `unavailable`、超时或转写失败 | 如绑定、授权及回复时限仍有效，只尝试一次文字提示，区分转写超时、识别失败、微信离线等原因 |
 | 授权已撤销、账号切换或来源失效 | 停止处理，不把旧结果送入其他会话，不跨绑定发提示 |
 | 发送回执为 `unknown` | 按原键补查。禁止换键重发或另发一条兜底消息 |
 

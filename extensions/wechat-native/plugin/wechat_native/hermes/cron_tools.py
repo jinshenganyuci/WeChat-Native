@@ -36,7 +36,8 @@ def _bound(execution):
                                and session[0].profile_id == str(native.get_hermes_home()))
 
 
-def _invoke(args):
+def context():
+    """Shared credential for the current occurrence, including in-process MCP calls."""
     from . import proactive
     from .service import Service
 
@@ -61,21 +62,22 @@ def _invoke(args):
         return bool(row and row.get("status") == "running" and row.get("job_id") == jid
                     and job and job.get("id") == jid and not job.get("paused_at")
                     and job.get("enabled", True) and job.get("state") != "paused"
-                    and routines.grant(service, job) == verified)
+                    and routines.still_authorized(service, snapshot, verified, job))
 
     if not live():
         raise AccessError(_DENIED)
-    if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members"):
-        return {"error": "定时任务可查询微信好友、群和群成员并发送消息，不能递归创建任务。"}
     actor = proactive.Actor("cron", owner, jid, eid, service.phone.binding.copy(), live,
                             room_id=verified.room_id)
-    return proactive._run(service, actor, args)
+    return service, actor
 
 
 def run(args):
     from . import proactive
     try:
-        return _invoke(args)
+        service, actor = context()
+        if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members"):
+            return {"error": "本次运行不能递归创建微信定时任务。"}
+        return proactive._run(service, actor, args)
     except AccessError as exc:
         return {"error": str(exc) or _DENIED}
     except proactive.Invalid as exc:

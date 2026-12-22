@@ -24,6 +24,9 @@ public final class NativeDirectory {
     private static final String CONTACT_FILTER = "(type & 1)=1 AND (type & 8)=0 AND verifyFlag=0";
     private static final String MEMBER_LIST = "SELECT substr(memberlist,1,132097) FROM chatroom "
             + "WHERE chatroomname COLLATE BINARY=? LIMIT 2";
+    private static final String ROOM_DATA = "SELECT substr(memberlist,1,132097),"
+            + "CASE WHEN length(roomdata) BETWEEN 1 AND " + RoomDisplayNames.MAX_BYTES
+            + " THEN roomdata END FROM chatroom WHERE chatroomname COLLATE BINARY=? LIMIT 2";
     private NativeDirectory() {}
 
     static boolean personal(String id, String self) {
@@ -104,14 +107,35 @@ public final class NativeDirectory {
         return ids;
     }
 
-    private static SortedSet<String> roster(ClassLoader loader, String self, String room)
+    private static final class Roster {
+        final SortedSet<String> ids;
+        final Map<String, String> names;
+
+        Roster(String members, String self, byte[] data) throws IOException {
+            ids = memberIds(members, self);
+            names = RoomDisplayNames.decode(data, ids, self);
+        }
+    }
+
+    private static Roster roster(ClassLoader loader, String self, String room)
             throws Exception {
-        String raw = CurrentStore.read(loader, self, MEMBER_LIST, new String[]{room}, rows -> {
-            if (!rows.next()) return "";
-            String value = rows.text(0);
-            return rows.next() ? "" : value;
+        try {
+            return CurrentStore.read(loader, self, ROOM_DATA, new String[]{room}, rows -> {
+                if (!rows.next()) throw new IOException("room_unavailable");
+                Roster result = new Roster(rows.text(0), self, rows.blob(1));
+                if (rows.next()) throw new IOException("room_unverified");
+                return result;
+            });
+        } catch (IOException unsupported) {
+            if (!"store_query".equals(unsupported.getMessage())) throw unsupported;
+        }
+        // Older stores can supply an authenticated roster without roomdata.
+        return CurrentStore.read(loader, self, MEMBER_LIST, new String[]{room}, rows -> {
+            if (!rows.next()) throw new IOException("room_unavailable");
+            Roster result = new Roster(rows.text(0), self, null);
+            if (rows.next()) throw new IOException("room_unverified");
+            return result;
         });
-        return memberIds(raw, self);
     }
 
     static boolean mentionMembers(ClassLoader loader, String self, String room, List<String> ids,
@@ -137,22 +161,29 @@ public final class NativeDirectory {
                 return null;
             });
         }
-        return matchesMembers(roster(loader, self, room), ids, labels, nicknames);
+        Roster current = roster(loader, self, room);
+        return matchesMembers(current.ids, ids, labels, nicknames, current.names);
     }
 
     static boolean matchesMembers(SortedSet<String> roster, List<String> ids, List<String> labels,
                                   Map<String, String> nicknames) {
+        return matchesMembers(roster, ids, labels, nicknames, Collections.emptyMap());
+    }
+
+    static boolean matchesMembers(SortedSet<String> roster, List<String> ids, List<String> labels,
+                                  Map<String, String> nicknames, Map<String, String> roomNames) {
         for (int i = 0; i < ids.size(); i++) {
             String id = ids.get(i), label = labels.get(i);
-            if (!roster.contains(id) || !(label.equals(id) || label.equals(nicknames.get(id)))) return false;
+            if (!roster.contains(id) || !(label.equals(id) || label.equals(nicknames.get(id))
+                    || label.equals(roomNames.get(id)))) return false;
         }
         return true;
     }
 
     private static void members(ClassLoader loader, String self, String room, String q, String after,
                                 Page page) throws Exception {
-        SortedSet<String> roster = roster(loader, self, room);
-        List<String> requested = new ArrayList<>(roster.tailSet(after));
+        Roster roster = roster(loader, self, room);
+        List<String> requested = new ArrayList<>(roster.ids.tailSet(after));
         requested.remove(after);
         for (int start = 0; start < requested.size() && !page.more; start += BATCH) {
             List<String> batch = requested.subList(start, Math.min(requested.size(), start + BATCH));
@@ -171,10 +202,13 @@ public final class NativeDirectory {
                 if (!personal(id, self)) continue;
                 Card entry = details.get(id);
                 if (entry == null) entry = new Card(id, "", "", "", false);
-                if (entry.matches(q) && !page.offer(entry)) break;
+                String name = roster.names.getOrDefault(id, "");
+                if (entry.matches(q, name) && !page.offer(entry, name)) break;
             }
         }
-        if (!roster.equals(roster(loader, self, room))) throw new IOException("room_changed");
+        Roster checked = roster(loader, self, room);
+        if (!roster.ids.equals(checked.ids) || !roster.names.equals(checked.names))
+            throw new IOException("room_changed");
     }
 
     private static Card card(CurrentStore.Rows rows, String self) throws Exception {
@@ -194,15 +228,22 @@ public final class NativeDirectory {
             this.friend = friend;
         }
         boolean matches(String q) {
+            return matches(q, "");
+        }
+        boolean matches(String q, String roomName) {
             if (q.isEmpty()) return true;
             String needle = q.toLowerCase(Locale.ROOT);
-            for (String field : Arrays.asList(id, nickname, remark, alias)) {
+            for (String field : Arrays.asList(id, nickname, remark, alias, roomName)) {
                 if (field.toLowerCase(Locale.ROOT).contains(needle)) return true;
             }
             return false;
         }
         String display() {
             if (!remark.trim().isEmpty()) return remark;
+            return nickname.trim().isEmpty() ? id : nickname;
+        }
+        String publicName(String roomName) {
+            if (!roomName.trim().isEmpty()) return roomName;
             return nickname.trim().isEmpty() ? id : nickname;
         }
     }
@@ -215,10 +256,16 @@ public final class NativeDirectory {
         String last = "";
         Page(int limit) { this.limit = limit; }
         boolean offer(Card card) throws Exception {
+            return offer(card, null);
+        }
+        boolean offer(Card card, String roomName) throws Exception {
             JSONObject target = new JSONObject().put("type", NativeTarget.room(card.id) ? "room" : "contact")
                     .put("id", card.id);
             JSONObject item = new JSONObject().put("target", target).put("nickname", card.nickname)
-                    .put("remark", card.remark).put("display_name", card.display()).put("is_friend", card.friend);
+                    .put("remark", roomName == null ? card.remark : "")
+                    .put("display_name", roomName == null ? card.display() : card.publicName(roomName))
+                    .put("is_friend", card.friend);
+            if (roomName != null && !roomName.isEmpty()) item.put("room_nickname", roomName);
             int size = item.toString().getBytes(StandardCharsets.UTF_8).length + 1;
             if (items.length() >= limit || bytes + size > MAX_RESPONSE) {
                 more = true;

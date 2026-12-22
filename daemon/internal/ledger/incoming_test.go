@@ -203,8 +203,9 @@ func TestRoomReplyScopeAndExpiry(t *testing.T) {
 	msg := roomQuestion("room")
 	roomID := oneMessage(t, s, b, msg)
 	dmID := oneMessage(t, s, b, incomingDM("dm", "friend"))
+	now = now.Add(replyWindow - time.Minute)
 	r := request(b)
-	r.Deadline, r.Target = now.Add(2*time.Hour), msg.Conversation
+	r.Deadline, r.Target = now.Add(5*time.Minute), msg.Conversation
 	denied(t, s, native, r)
 	r.ReplyToEventID = dmID
 	denied(t, s, native, r)
@@ -229,7 +230,7 @@ func TestRoomReplyScopeAndExpiry(t *testing.T) {
 	if err != nil || ready.Action.ActionID != first.ActionID {
 		t.Fatal(err)
 	}
-	now = now.Add(replyWindow)
+	now = now.Add(time.Minute)
 	if w, err := s.Permit(b, first.ActionID); !errors.Is(err, model.ErrForbidden) || w.Permit != "" {
 		t.Fatal("expired authorization permitted", err)
 	}

@@ -27,14 +27,14 @@ public final class NativeInbox {
             + "THEN substr(content,1,instr(substr(content,1,129),':')-1) "
             + "WHEN isSend=0 AND substr(talker,-9)='@chatroom' "
             + "AND instr(substr(content,1,130),':'||char(10)) BETWEEN 2 AND 129 "
-            + "THEN substr(content,1,instr(substr(content,1,130),':'||char(10))-1) END "
+            + "THEN substr(content,1,instr(substr(content,1,130),':'||char(10))-1) END,createTime "
             + "FROM message WHERE msgId>? ORDER BY msgId ASC LIMIT 32";
     // Recheck the exact row before taking any payload. Polling never returns
     // file paths, raw media XML or attachment bytes. Bound even a malformed cell.
     static final String BODY = "SELECT CASE WHEN type=1 AND length(CAST(content AS BLOB))<=32520 "
             + "THEN content WHEN type IN (34,43,62) AND substr(talker,-9)='@chatroom' "
             + "THEN substr(content,1,140) END,CASE WHEN substr(talker,-9)='@chatroom' "
-            + "AND length(lvbuffer)<=1048576 THEN lvbuffer END "
+            + "AND length(lvbuffer)<=1048576 THEN lvbuffer END,COALESCE(length(lvbuffer),0),createTime "
             + "FROM message WHERE msgId=? AND msgSvrId=? AND talker COLLATE BINARY=? "
             + "AND type=? AND isSend=0 AND (?='' OR substr(content,1,length(?))=? COLLATE BINARY)";
 
@@ -48,6 +48,11 @@ public final class NativeInbox {
 
     public static JSONObject poll(ClassLoader loader, String self, Set<String> people, long after,
                                   boolean phase2, boolean voiceText) throws Exception {
+        return poll(loader, self, people, after, phase2, voiceText, null);
+    }
+
+    public static JSONObject poll(ClassLoader loader, String self, Set<String> people, long after,
+                                  boolean phase2, boolean voiceText, JSONObject ownerWindow) throws Exception {
         if (after < -1 || !NativeTarget.person(self) || people == null || people.size() > 500)
             throw new IOException("inbox_arguments");
         JSONArray items = new JSONArray();
@@ -64,11 +69,12 @@ public final class NativeInbox {
                         List<Header> batch = new ArrayList<>();
                         while (rows.next()) {
                             batch.add(new Header(rows.number(0), rows.number(1), rows.text(2),
-                                    rows.number(3), rows.text(4)));
+                                    rows.number(3), rows.text(4), rows.number(5), "", false));
                         }
                         return batch;
                     });
             Map<String, Boolean> friends = new HashMap<>();
+            Followup window = Followup.from(ownerWindow, people);
             int used = 0;
             for (Header h : headers) {
                 if (h.local <= checkpoint) throw new IOException("inbox_order");
@@ -77,6 +83,7 @@ public final class NativeInbox {
                         friends.put(h.sender, NativeDirectory.friend(loader, self, h.sender));
                     }
                     if (Boolean.TRUE.equals(friends.get(h.sender))) {
+                        h = window.candidate(h, System.currentTimeMillis());
                         String kind = h.kind();
                         if (kind == null) kind = IncomingMedia.classify(loader, self, h);
                         JSONObject event = supported(kind, phase2, voiceText) ? read(loader, self, h, kind) : null;
@@ -87,6 +94,8 @@ public final class NativeInbox {
                             if (used + length > MAX_BYTES) break; // Retry this row in the next batch.
                             used += length;
                             items.put(event);
+                            window.advance(h, event.optBoolean("mentions_self"), event.optString("text"),
+                                    System.currentTimeMillis());
                         }
                     }
                 }
@@ -109,6 +118,51 @@ public final class NativeInbox {
     static long baseline(long after, long high) {
         // Deleting a previous high row must not reopen earlier history.
         return Math.max(Math.max(0L, after), high);
+    }
+
+    // The daemon supplies the last committed anchor and independently checks
+    // the complete page. A fresh @ can also start a window within this page.
+    // A failed IPC exchange cannot carry any tentative state to another poll.
+    static final class Followup {
+        final String owner;
+        final long duration;
+        String room, anchor;
+        long started;
+
+        Followup(String owner, long duration, String room, String anchor, long started) {
+            this.owner = owner;
+            this.duration = duration;
+            this.room = room;
+            this.anchor = anchor;
+            this.started = started;
+        }
+
+        static Followup from(JSONObject input, Set<String> people) {
+            if (input != null && people.contains(input.optString("owner")) && input.optLong("window_ms") > 0) {
+                return new Followup(input.optString("owner"), input.optLong("window_ms"), input.optString("room"),
+                        input.optString("anchor"), input.optLong("started_ms"));
+            }
+            return new Followup("", 0, "", "", 0);
+        }
+
+        Header candidate(Header h, long now) {
+            if (!h.room || !owner.equals(h.sender)) return h;
+            boolean live = started > 0 && started <= now + 1000 && now - started < duration
+                    && h.created >= started && h.created - started < duration && h.created <= now + 1000
+                    && room.equals(h.chat) && !anchor.equals(Long.toString(h.server));
+            return new Header(h.local, h.server, h.chat, h.type, h.sender, h.created, live ? anchor : "", true);
+        }
+
+        void advance(Header h, boolean mentioned, String text, long now) {
+            if (!h.room || !owner.equals(h.sender)) return;
+            if (mentioned) {
+                room = h.chat;
+                anchor = Long.toString(h.server);
+                started = h.created > 0 && h.created <= now + 1000 && now - h.created < duration ? h.created : 0;
+            } else if (h.type == 1 && "/结束跟进".equals(text.trim())) {
+                started = 0;
+            }
+        }
     }
 
     // The current message passed the exact-row, sender and native mention gates.
@@ -145,20 +199,25 @@ public final class NativeInbox {
         return CurrentStore.read(loader, self, BODY,
                 new String[]{Long.toString(h.local), Long.toString(h.server), h.chat,
                         Long.toString(h.type), prefix, prefix, prefix}, rows -> {
-                    if (!rows.next()) return null;
+                    if (!rows.next() || (h.created > 0 && rows.number(3) != h.created)
+                            || (h.room && rows.number(2) > 1048576)) return null;
                     Set<String> recipients = h.recipients(self, h.room ? rows.blob(1) : null);
                     if (recipients == null) return null;
                     String text = h.body(rows.text(0));
                     if (text == null || rows.next()) return null;
                     JSONObject conversation = new JSONObject().put("type", h.room ? "room" : "contact")
                             .put("id", h.chat);
-                    return new JSONObject().put("local_id", h.local)
+                    boolean mentioned = h.room && !recipients.isEmpty();
+                    JSONObject event = new JSONObject().put("local_id", h.local)
                             .put("message_id", Long.toString(h.server))
                             .put("conversation", conversation).put("direction", "incoming")
                             .put("sender_id", h.sender).put("kind", kind).put("text", text)
                             .put("native_mentions", new JSONArray(recipients))
-                            .put("mentions_verified", h.room).put("mentions_self", h.room)
+                            .put("mentions_verified", mentioned).put("mentions_self", mentioned)
                             .put("mentions_all", false);
+                    if (h.room && !mentioned) event.put("owner_followup", h.followup);
+                    if (h.owner && h.created > 0) event.put("created_ms", h.created);
+                    return event;
                 });
     }
 
@@ -166,14 +225,29 @@ public final class NativeInbox {
         final long local, server, type;
         final String chat, sender;
         final boolean room;
+        final long created;
+        final String followup;
+        final boolean owner;
 
         Header(long local, long server, String chat, long incomingType, String prefix) {
+            this(local, server, chat, incomingType, prefix, 0, "", false);
+        }
+
+        Header(long local, long server, String chat, long incomingType, String prefix, String followup) {
+            this(local, server, chat, incomingType, prefix, 0, followup, !followup.isEmpty());
+        }
+
+        Header(long local, long server, String chat, long incomingType, String prefix, long created,
+               String followup, boolean owner) {
             this.local = local;
             this.server = server;
             this.chat = chat;
             this.type = incomingType;
             room = NativeTarget.room(chat);
             sender = room ? prefix : chat;
+            this.created = created;
+            this.followup = followup;
+            this.owner = room && owner;
         }
 
         boolean allowed(String self, Set<String> people) {
@@ -202,10 +276,14 @@ public final class NativeInbox {
 
         String prefix() { return room ? sender + (mediaPrefix() ? ":" : ":\n") : ""; }
 
-        /** null means untrusted group metadata. A DM carries an empty list. */
+        /** An unmentioned continuation keeps both mention flags false and carries a distinct anchor. */
         Set<String> recipients(String self, byte[] buffer) {
             if (!room) return Collections.emptySet();
             Set<String> ids = InboundGroupMention.readNativeRecipients(buffer);
+            if (owner && ids.isEmpty() && followup.matches("[1-9][0-9]{0,18}")
+                    && !followup.equals(Long.toString(server)) && InboundGroupMention.isUnaddressed(buffer)) {
+                return Collections.emptySet();
+            }
             if (!ids.contains(self)) return null;
             for (String id : ids) if (!NativeTarget.person(id)) return null;
             return ids;

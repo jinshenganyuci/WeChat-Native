@@ -13,6 +13,7 @@ FAVORITE_ADD = "/favorites"
 M4_MEDIA = {"image", "native_gif", "file"}
 PHASE2_MEDIA = {"video"}
 MAX_MEDIA_BYTES = (1 << 31) - 1
+EVENT_WINDOW_SECONDS = 7 * 24 * 60 * 60
 
 
 def require(ok, reason):
@@ -135,7 +136,7 @@ def check_m3(doc):
                                       "actions.send", "contacts.read", "people.manage", "media.write"},
             "dedicated paired identity and scopes")
     require(profile["stream-scope"] == ["paired_client", "binding"]
-            and profile["reply-window-seconds"] == 3600, "binding and reply window")
+            and profile["reply-window-seconds"] == EVENT_WINDOW_SECONDS, "binding and reply window")
     paths, schemas = doc["paths"], doc["components"]["schemas"]
     for path in ("/contacts", "/rooms/{id}/members"):
         op = paths[path]["get"]
@@ -189,12 +190,18 @@ def check_m3(doc):
             and "local_id" not in msg["properties"] and not msg["additionalProperties"],
             "incoming messages only, no local row IDs")
     room_rule = next(rule for rule in msg["allOf"] if "conversation" in rule["if"]["properties"])
-    group = room_rule["then"]["properties"]
+    mention, followup = room_rule["then"]["oneOf"]
+    group, continuation = mention["properties"], followup["properties"]
     require(room_rule["if"]["properties"]["conversation"]["properties"]["type"]["const"] == "room"
             and group["mentions_verified"]["const"] is True and group["mentions_self"]["const"] is True
             and group["mentions_all"]["const"] is False and group["native_mentions"]["minItems"] == 1
-            and room_rule["else"]["properties"]["native_mentions"]["maxItems"] == 0,
-            "require explicit native mention in rooms")
+            and room_rule["else"]["properties"]["native_mentions"]["maxItems"] == 0
+            and mention["not"]["required"] == room_rule["else"]["not"]["required"] == ["owner_followup"]
+            and followup["required"] == ["owner_followup"]
+            and msg["properties"]["owner_followup"]["pattern"] == "^[1-9][0-9]{0,18}$"
+            and continuation["native_mentions"]["maxItems"] == 0
+            and all(continuation[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all")),
+            "rooms require a native mention or a distinct verified owner follow-up")
     for path, method in (("/events", "get"), ("/events/ack", "post")):
         expired = resolve(doc, paths[path][method]["responses"]["410"])
         event_error = expired["content"]["application/json"]["schema"]
@@ -207,7 +214,7 @@ def check_m4(doc):
     require(all(profile[k] == v for k, v in previous.items() if k != "scopes")
             and set(profile["scopes"]) == set(previous["scopes"]) | {"media.read"},
             "M4 must preserve M3 identity and add only media.read")
-    require(profile["event-media"] == {"window-seconds": 3600, "max-cache-seconds": 3600,
+    require(profile["event-media"] == {"window-seconds": EVENT_WINDOW_SECONDS, "max-cache-seconds": EVENT_WINDOW_SECONDS,
                                        "allow-as-attachment": False}, "inbound media lifetime and use")
     paths, schemas = doc["paths"], doc["components"]["schemas"]
     op = paths[EVENT_MEDIA]["post"]
@@ -409,16 +416,19 @@ def check_m5(doc):
     directions = {"voice": ["receive"], "video": ["send", "receive"], "quote": ["send", "receive"]}
     require(set(phase["peer-requires"]) == {"m3", "m4", "phase2"}
             and phase["capabilities"] == directions
-            and phase["voice"] == {"peer-requires": ["voice_text"], "window-seconds": 3600,
+            and phase["voice"] == {"peer-requires": ["voice_text"], "window-seconds": EVENT_WINDOW_SECONDS,
                                    "max-native-starts": 1}, "negotiated Phase 2 only")
     capability = doc["components"]["schemas"]["Capability"]
     rules = capability["allOf"]
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
-    send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct"}
-    require(names.keys() == directions.keys() | send_only and len(rules) == len(names)
+    send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron",
+                 "owner_dm_direct", "owner_room_direct"}
+    require(names.keys() == directions.keys() | send_only | {"favorites_owner"} and len(rules) == len(names)
             and all(names[k]["properties"] == {"direction": {"const": "send"},
                                                "max_bytes": False, "mime_types": False}
                     for k in send_only)
+            and names["favorites_owner"]["properties"] == {"direction": {"enum": ["read", "send"]},
+                                                           "max_bytes": False, "mime_types": False}
             and names["voice"]["properties"] == {"direction": {"const": "receive"},
                                                   "max_bytes": False, "mime_types": False}
             and all(names[k]["properties"]["direction"]["enum"] == directions[k]
@@ -464,12 +474,19 @@ def check_favorites(doc):
             and set(profile["scopes"]) == set(old["scopes"]) | {"favorites.read", "favorites.write"},
             "Phase 3 extends only the paired native client's privileges")
     rules = profile["favorites"]
-    require(rules["peer-requires"] == ["favorites"] and rules["origin"] == "owner_direct_inbound"
-            and rules["owner-pin"] == "sha256-bound-wxid" and rules["window-seconds"] == 3600
+    require(rules["peer-requires"] == ["favorites"] and rules["origin"] == "owner_signed_or_private_inbound"
+            and rules["owner-pin"] == "sha256-bound-wxid" and rules["window-seconds"] == EVENT_WINDOW_SECONDS
             and rules["public-events"] is False, "private, owner-only favorite access")
     require(rules["idempotency-scope"] == doc["x-delivery"]["idempotency-scope"]
             and rules["max-native-writes-per-key"] == 1 and rules["replay"] == "lookup_only",
             "one favorite permit and lookup-only replay")
+    signature = rules["owner-signature"]
+    require(signature["since"] == "0.13.0" and signature["algorithm"] == "HMAC-SHA256"
+            and signature["max-clock-skew-seconds"] == 300 and signature["capability"] == "favorites_owner"
+            and signature["domain"] == "wn-favorites-v2" and signature["fields"] == (
+                "ledger_id installation_id account_id binding_epoch owner_id timestamp operation "
+                "Idempotency-Key origin_event_id source_event_id kind q limit cursor id sha256(text) url title"
+            ).split(), "signed favorite request fields and order")
     for path, scope, body, response in (
             (FAVORITE_QUERY, "favorites.read", "FavoriteQuery", "FavoritePage"),
             (FAVORITE_ADD, "favorites.write", "FavoriteAdd", "FavoriteReceipt")):
@@ -512,9 +529,24 @@ def check_favorites(doc):
     require(re.fullmatch(fid["pattern"], "9223372036854775807")
             and all(not re.fullmatch(fid["pattern"], s) for s in ("0", "01", "-1", "a", "1" * 20)),
             "favorite local identifier syntax")
+    proof = ["owner_id", "timestamp", "signature"]
+    require(schemas["FavoriteAuthority"]["oneOf"] == [
+        {"required": ["origin_event_id"], "not": {"anyOf": [{"required": [k]} for k in proof]}},
+        {"required": proof},
+    ], "legacy owner DM or complete signed request only")
+
+    def authorized(branch, mandatory, optional=""):
+        fields = closed(branch, mandatory, "origin_event_id owner_id timestamp signature " + optional)
+        require(branch["allOf"] == [{"$ref": "#/components/schemas/FavoriteAuthority"}]
+                and resolve(doc, fields["owner_id"]) == schemas["PersonId"]
+                and fields["timestamp"]["type"] == "integer" and fields["timestamp"]["minimum"] == 1
+                and fields["signature"]["pattern"] == "^[a-f0-9]{64}$",
+                "complete, bound favorite authority")
+        return fields
+
     listing, detail = schemas["FavoriteQuery"]["oneOf"]
-    search = closed(listing, "origin_event_id", "q kind limit cursor")
-    lookup = closed(detail, "origin_event_id id")
+    search = authorized(listing, "", "q kind limit cursor")
+    lookup = authorized(detail, "id")
     require(resolve(doc, lookup["id"]) == fid and search["q"]["maxLength"] == 128
             and search["limit"] == {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}
             and resolve(doc, search["cursor"])["maxLength"] == 256,
@@ -528,12 +560,12 @@ def check_favorites(doc):
             and item["synced"]["type"] == "boolean" and item["text"]["maxLength"] == 4000,
             "bounded favorite metadata, no paths or native attachments")
     memo, link, message = schemas["FavoriteAdd"]["oneOf"]
-    note = closed(memo, "origin_event_id kind text")
-    web = closed(link, "origin_event_id kind url", "title")
-    source = closed(message, "origin_event_id kind source_event_id")
+    note = authorized(memo, "kind text")
+    web = authorized(link, "kind url", "title")
+    source = authorized(message, "kind source_event_id")
     require(all(resolve(doc, f["origin_event_id"]) == event for f in (search, lookup, note, web, source))
             and source["kind"]["const"] == "message" and resolve(doc, source["source_event_id"]) == event,
-            "all operations need a live origin, only message has a source event")
+            "all operations bind any supplied origin, only message has a source event")
     address = resolve(doc, web["url"])
     require(set(note["kind"]["enum"]) == {"text", "note"} and note["text"]["maxLength"] == 4000
             and not re.search(note["text"]["pattern"], " \n")
@@ -559,7 +591,7 @@ def check_admin_delivery(doc):
     require(profile["since"] == "0.7.0" and profile["extends"] == "x-phase3-profile"
             and profile["paired-client"] == "wechat-native" and profile["owner-pin"] == "sha256-bound-wxid"
             and profile["default-targets"] == ["owner", "filehelper"]
-            and profile["owner-dm-window-seconds"] == 3600
+            and profile["owner-dm-window-seconds"] == EVENT_WINDOW_SECONDS
             and profile["additional-scope"] == "delivery.send"
             and op["x-admin-delivery-scopes"] == ["actions.send", "people.manage", "delivery.send"],
             "dedicated admin signature in addition to paired client and current owner")
@@ -581,13 +613,22 @@ def check_admin_delivery(doc):
             and set(proof["required"]) == {"channel", "owner_id", "signature"}
             and props.keys() == set(proof["required"]) | {"origin_event_id", "confirmation"}
             and resolve(doc, props["owner_id"]) == schemas["PersonId"]
-            and set(props["channel"]["enum"]) == {"owner_dm", "webui", "cron"}
+            and set(props["channel"]["enum"]) == {"owner_dm", "owner_room", "webui", "cron"}
             and props["signature"]["pattern"] == "^[0-9a-f]{64}$", "closed admin delivery envelope")
-    dm, other = proof["then"], proof["else"]
+    dm, room, other = proof["then"], proof["else"]["then"], proof["else"]["else"]
     direct = profile["owner-dm-direct"]
     require(direct["since"] == "0.12.0" and direct["requires-origin-event"] is True
             and direct["capability"] == {"name": "owner_dm_direct", "direction": "send"}
             and direct["external-proof"] == "^[0-9a-f]{64}$", "authenticated owner DM direct capability")
+    group = profile["owner-room-direct"]
+    require(group["since"] == "0.13.0" and group["requires-origin-event"] is True
+            and group["capability"] == {"name": "owner_room_direct", "direction": "send"}
+            and group["window-seconds"] == EVENT_WINDOW_SECONDS
+            and group["proof"] == "^[0-9a-f]{64}$"
+            and proof["else"]["if"]["properties"]["channel"]["const"] == "owner_room"
+            and room["required"] == ["origin_event_id", "confirmation"]
+            and room["properties"]["confirmation"]["pattern"] == group["proof"],
+            "authenticated owner room requires both a native source and signed operation proof")
     dm_proof = dm["properties"]["confirmation"]["pattern"]
     require(proof["if"]["properties"]["channel"]["const"] == "owner_dm"
             and dm["required"] == ["origin_event_id"]
@@ -669,7 +710,7 @@ def check_room_mention(doc):
     require(rule == [{"required": ["delivery"], "properties": {
                 "target": {"properties": {"type": {"const": "room"}}},
                 "delivery": {"required": ["confirmation"], "properties": {
-                    "channel": {"enum": ["owner_dm", "webui", "cron"]},
+                    "channel": {"enum": ["owner_dm", "owner_room", "webui", "cron"]},
                 }},
                 "offline_policy": {"const": "reject"},
             }}], "native mention needs a signed, online-only admin room delivery")
@@ -768,7 +809,7 @@ def main():
     check_room_mention(doc)
     check_fixture(doc, read("fixtures/m1.json"))
     print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, "
-          "admin delivery, typing, direct owner DM, single/batch/Cron room mentions)")
+          "admin delivery, typing, owner DM/room, owner favorites, single/batch/Cron room mentions)")
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ def check_webapp():
         assert not ref.scheme and not ref.netloc and '..' not in Path(ref.path).parts, src
         assert installed_file(dist / ref.path.lstrip('/')), src
     # Check the management panel, routine recipient picker and sidebar group names.
-    required = {b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/mcp?profile=default', b'/api/plugins/wechat_native/delivery/targets?profile=default',
+    required = {b'/api/plugins/wechat_native/updates/', b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/mcp?profile=default', b'/api/plugins/wechat_native/delivery/targets?profile=default',
                 b'/api/plugins/wechat_native/session-room?profile=default', b'wechat_native'}
     for script in dist.rglob('*.js'):
         data = installed_file(script)

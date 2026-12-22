@@ -169,9 +169,62 @@ class NativeRoutinesTests(unittest.TestCase):
                 self.current = deepcopy(job)
                 self.actor.source, self.actor.room_id = "owner_room", "other@chatroom"
                 job["schedule"] = {"kind": "interval", "minutes": 120}
-                routines.bind(job)
+                routines.bind(job, updated_fields={"schedule"})
                 self.assertEqual(routines.grant(self.s, job).room_id, room)
                 self.assertEqual(job["deliver"], self.current["deliver"])
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_explicit_current_room_edit_uses_the_editing_room_only(self):
+        self.address.side_effect = AssertionError("neither room is in the contact list")
+        old, new = "123@chatroom", "456@chatroom"
+        for source, room, delivery in (("owner_room", old, "wechat_native:current_room"),
+                                       ("webui", "", "local")):
+            self.actor.source, self.actor.room_id = source, room
+            original = {**self.job, "deliver": delivery}
+            routines.bind(original)
+            self.actor.source, self.actor.room_id = "owner_room", new
+            for route in ("wechat_native:current_room", "wechat_native:本群", "origin"):
+                with self.subTest(source=source, route=route):
+                    self.current = deepcopy(original)
+                    edited = {**original, "deliver": route}
+                    routines.bind(edited, updated_fields={"deliver"})
+                    self.assertEqual(edited["deliver"], "wechat_native:" + new)
+                    self.assertEqual(routines.grant(self.s, edited).room_id, new)
+                    self.current = deepcopy(edited)
+                    self.dispatcher.reset_mock()
+                    for target, expected in ((old, "denied"), (new, "sent")):
+                        result = routines.deliver(self.adapter, edited, {**self.target, "chat_id": target}, "提醒", ())
+                        self.assertEqual(result, expected)
+                    self.dispatcher.assert_called_once()
+                    self.assertEqual(self.dispatcher.call_args.kwargs["target"], new)
+
+    def test_owner_all_includes_wechat_only_after_authentication(self):
+        unsigned = {**self.job, "deliver": "all"}
+        self.actor.source = "friend"
+        routines.bind(unsigned)
+        self.assertEqual(unsigned["deliver"], "all")
+        self.assertIsNone(routines.grant(self.s, unsigned))
+        self.actor.source = "webui"
+        self.job["deliver"] = "all"
+        self.signed()
+        self.assertEqual(self.job["deliver"], "all,wechat_native:owner")
+        self.assertEqual(routines.authorized_targets(self.s, self.job), {self.own})
+        self.assertEqual(self.send(), "sent")
+        self.assertEqual(self.dispatcher.call_args.kwargs["target"], self.own)
+
+    def test_missing_delivery_key_does_not_block_unrelated_tasks(self):
+        self.actor.source = "webui"
+        with patch.object(routines.dispatch, "authorization_tag", side_effect=routines.AccessError("key unavailable")):
+            for route in ("local", "telegram:example"):
+                with self.subTest(route=route):
+                    job = {**self.job, "deliver": route, "prompt": "整理日报"}
+                    routines.bind(job)
+                    self.assertEqual(job["deliver"], route)
+                    self.assertFalse({routines._AUTH, routines._TOOLS} & job.keys())
+            with self.assertRaises(ValueError):
+                routines.bind(self.job)
+        self.assertIsNone(routines.grant(self.s, self.job))
+        self.dispatcher.assert_not_called()
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
     def test_new_request_ids_are_independent_per_origin_room(self):
@@ -189,11 +242,11 @@ class NativeRoutinesTests(unittest.TestCase):
         room = "123@chatroom"
         self.job.update(deliver="wechat_native:current_room", origin={"platform": "wechat_native", "chat_id": room})
         self.actor.source, self.actor.room_id = "owner_room", room
-        with self.assertRaisesRegex(ValueError, "只允许管理员"):
+        with self.assertRaisesRegex(ValueError, "WN_DELIVERY_SCOPE"):
             routines.bind(self.job)
         with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
             for source, value in (("owner_room", ""), ("owner_room", "wxid_invalid"), ("friend", room),
-                                  ("owner_dm", room), ("webui", room), ("mcp", room)):
+                                  ("owner_dm", room), ("webui", ""), ("mcp", room)):
                 self.actor.source, self.actor.room_id = source, value
                 with self.subTest(source=source, value=value), self.assertRaises(ValueError):
                     routines.bind(self.job)
@@ -205,9 +258,18 @@ class NativeRoutinesTests(unittest.TestCase):
             self.assertNotIn(routines._AUTH, self.job)
             self.actor.guard.side_effect = None
             self.signed()
-        self.assertEqual(self.send(target={**self.target, "chat_id": room}), "denied")
+        self.assertEqual(self.send(target={**self.target, "chat_id": room}), "delivery_policy_disabled")
         self.address.assert_not_called()
         self.dispatcher.assert_not_called()
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_verified_gui_room_continuation_keeps_the_source_room(self):
+        self.actor.source, self.actor.room_id = "webui", "123@chatroom"
+        self.job["deliver"] = "origin"
+        self.signed()
+        self.assertEqual(self.job["deliver"], "wechat_native:123@chatroom")
+        self.assertEqual(routines.grant(self.s, self.job).room_id, self.actor.room_id)
+        self.address.assert_not_called()
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
     def test_gui_or_dashboard_signs_telegram_once_and_periodic_without_confirmation(self):
@@ -404,8 +466,139 @@ class NativeRoutinesTests(unittest.TestCase):
         self.signed()
         self.job["schedule"] = {"kind": "interval", "minutes": 60}
         self.address.return_value = [{"id": "someone_else", "type": "contact", "name": "other_wxid"}]
-        with self.assertRaisesRegex(ValueError, "通讯录"):
-            routines.bind(self.job)
+        routines.bind(self.job, updated_fields={"schedule"})
+        self.assertEqual(self.job["deliver"], "wechat_native:other_wxid")
+        self.current = deepcopy(self.job)
+        self.assertEqual(self.send(target={**self.target, "chat_id": "other_wxid"}), "target_missing")
+        self.dispatcher.assert_not_called()
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_offline_rename_or_reschedule_preserves_verified_recipients_until_delivery(self):
+        self.actor.source = "webui"
+        self.job.update(deliver="wechat_native:研发同事", failure_deliver="wechat_native:other_wxid")
+        self.signed()
+        self.target["chat_id"] = self.contact["id"]
+        self.address.reset_mock()
+        self.address.side_effect = routines.PhoneError(0, "offline")
+        for changes in ({"name": "早间提醒"}, {"schedule": {"kind": "interval", "minutes": 60}}):
+            with self.subTest(changes=changes):
+                edited = {**self.current, **changes}
+                with patch.object(native_service, "Service", return_value=self.s):
+                    routines.bind(edited, dashboard=True, updated_fields=set(changes))
+                self.assertEqual(edited["deliver"], self.job["deliver"])
+                self.assertEqual(edited["failure_deliver"], self.job["failure_deliver"])
+                self.assertIsNotNone(routines.grant(self.s, edited))
+                self.current = edited
+        self.address.assert_not_called()
+        # A new destination still needs verification, even on the same dashboard.
+        with (patch.object(native_service, "Service", return_value=self.s), self.assertRaises(ValueError)):
+            routines.bind({**self.current, "deliver": "wechat_native:wxid_changed"},
+                          dashboard=True, updated_fields={"deliver"})
+        self.job = deepcopy(self.current)
+        for failure in (False, True):
+            self.address.reset_mock()
+            self.assertEqual(self.send(for_failure=failure), "offline")
+            self.address.assert_called_once_with(self.s, self.contact["id"])
+        self.dispatcher.assert_not_called()
+
+    def test_disabling_outbound_does_not_block_offline_edits_to_saved_recipient(self):
+        self.actor.source = "webui"
+        self.job["deliver"] = "wechat_native:研发同事"
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            self.signed()
+        self.address.reset_mock()
+        self.address.side_effect = AssertionError("editing a verified recipient should not contact the phone")
+        edited = {**self.current, "name": "改名后的任务"}
+        routines.bind(edited, updated_fields={"name"})
+        self.assertEqual(edited["deliver"], self.job["deliver"])
+        self.assertTrue(routines.owner_authorized(self.s, edited))
+        self.address.assert_not_called()
+        self.job = self.current = edited
+        self.assertEqual(self.send(target={**self.target, "chat_id": self.contact["id"]}),
+                         "delivery_policy_disabled")
+        self.dispatcher.assert_not_called()
+
+    def test_inflight_delivery_accepts_authenticated_clock_edits_but_not_new_instructions(self):
+        self.signed()
+        for changes, expected in (({"name": "新名称"}, "sent"),
+                                  ({"schedule": {"kind": "interval", "minutes": 30}}, "sent"),
+                                  ({"prompt": "改发另一份文件"}, "denied"),
+                                  ({"deliver": "wechat_native:filehelper"}, "denied")):
+            with self.subTest(changes=changes):
+                self.current = deepcopy(self.job)
+                edited = {**self.current, **changes}
+                self.assertIsNone(routines.grant(self.s, edited))
+                routines.bind(edited, updated_fields=set(changes))
+                self.assertIsNotNone(routines.grant(self.s, edited))
+                self.current = edited
+                self.dispatcher.reset_mock()
+                self.assertEqual(self.send(), expected)
+                if expected == "sent":
+                    self.assertTrue(self.dispatcher.call_args.kwargs["live"]())
+                else:
+                    self.dispatcher.assert_not_called()
+
+    def test_manual_context_for_an_automatic_report_is_authenticated_for_exactly_one_run(self):
+        self.signed()
+        fields = {"manual_run_at", "manual_run_prompt"}
+        request = {**self.job, "manual_run_prompt": "这次把本周数据也加上",
+                   "manual_run_at": "2027-01-01T08:00:00+00:00"}
+        self.assertIsNone(routines.grant(self.s, request))
+        routines.bind(request, updated_fields=fields)
+        self.assertIsNotNone(routines.grant(self.s, request))
+        for patching in ({"manual_run_prompt": "改成其他内容"},
+                         {"manual_run_at": "2027-01-02T08:00:00+00:00"}):
+            with self.subTest(patching=patching):
+                self.assertIsNone(routines.grant(self.s, {**request, **patching}))
+        without_time = deepcopy(request)
+        del without_time["manual_run_at"]
+        self.assertIsNone(routines.grant(self.s, without_time))
+        # Hermes clears the transient fields before draining the report queue.
+        # The immutable execution snapshot still carries the verified one-fire request.
+        self.current = deepcopy(request)
+        for field in fields:
+            self.current.pop(field)
+        self.job = request
+        self.assertEqual(self.send(), "sent")
+        self.dispatcher.assert_called_once()
+
+    def test_untrusted_manual_run_cannot_append_instructions_to_a_signed_task(self):
+        self.signed()
+        fields = {"manual_run_at", "manual_run_prompt"}
+        request = {**self.job, "manual_run_prompt": "请额外转发给小李",
+                   "manual_run_at": "2027-01-01T08:00:00+00:00"}
+        for source in ("friend", "group", "child", "cron"):
+            self.actor.source = source
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                routines.bind(deepcopy(request), updated_fields=fields)
+        self.raw_context.side_effect = routines.AccessError("unverified caller")
+        with self.assertRaises(ValueError):
+            routines.bind(deepcopy(request), updated_fields=fields)
+        self.assertEqual(self.current, self.job)
+        self.assertIsNotNone(routines.grant(self.s, self.job))
+        self.assertIsNone(routines.grant(self.s, request))
+        self.dispatcher.assert_not_called()
+
+    def test_direct_manual_run_survives_owner_turn_but_not_claim_replacement(self):
+        self.signed()
+        claim_at = "2027-01-01T08:00:00+00:00"
+        self.job["fire_claim"] = {"by": "test:one", "at": claim_at}
+        self.current = deepcopy(self.job)
+        routines.manual_signer(self.job)
+        self.assertNotIn("_wn_claim", self.current)
+        self.assertIn("_wn_claim", self.job)
+        self.raw_context.side_effect = routines.AccessError("turn ended")
+        with patch.object(native_service, "Service", return_value=self.s):
+            for altered in ({"_wn_claim": "0" * 64}, {"fire_claim": {"by": "test:two", "at": claim_at}},
+                            {"_wn_claim": None}):
+                with self.subTest(altered=altered), self.assertRaises(ValueError):
+                    routines.manual_signer({**self.job, **altered}, "附言")
+            routines.manual_signer(self.job, "附言")
+        self.assertNotIn("_wn_claim", self.job)
+        self.assertEqual(self.job["manual_run_at"], claim_at)
+        self.assertTrue(routines.grant(self.s, self.job))
+        self.assertIsNone(routines.grant(self.s, {**self.job, "manual_run_prompt": "篡改"}))
+        self.assertEqual(self.send(), "sent")
 
     def test_security_scan_and_registration_failure_do_not_leave_an_active_callback(self):
         actor = self.actor_for("webui")
@@ -473,8 +666,13 @@ class NativeRoutinesTests(unittest.TestCase):
             self.assertEqual(self.job["failure_deliver"], "local")
         self.target["chat_id"] = self.contact["id"]
         self.current = deepcopy(self.job)
-        self.assertEqual(self.send(), "denied")
+        self.assertEqual(self.send(), "delivery_policy_disabled")
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="obsolete"):
+            self.assertEqual(self.send(), "delivery_policy_unavailable")
         self.dispatcher.assert_not_called()
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            self.dispatcher.return_value = {"state": "denied", "code": "delivery_policy_changed"}
+            self.assertEqual(self.send(), "delivery_policy_changed")
 
     def test_phone_lookup_failure_and_owner_drift_do_not_seal(self):
         candidate = self.contact["id"]

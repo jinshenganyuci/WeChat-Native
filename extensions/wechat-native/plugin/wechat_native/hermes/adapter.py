@@ -1,5 +1,6 @@
 """Native Hermes messaging adapter. The paired phone is the sole send authority."""
 import asyncio
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -9,11 +10,10 @@ import threading
 from types import SimpleNamespace
 
 from ..compat.native import Platform
-from ..compat.native import (BasePlatformAdapter, MessageEvent, SendResult,
-                                    _ExtractedResponse)
+from ..compat.native import BasePlatformAdapter, MessageEvent, SendResult
 from ..compat.native import ProfileRoute
 
-from . import activation, favorites, owner_room, proactive, progress_signals, projects, routines
+from . import activation, favorites, owner_room, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from ..core.progress import ProgressTurn
@@ -30,7 +30,6 @@ class Delivery:
     profile: str
     owner: bool
     thread: str
-    favorite_read: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
     progress: ProgressTurn | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -53,6 +52,8 @@ class NativeAdapter(BasePlatformAdapter):
     SUPPORTS_NATIVE_STREAMING = False
     supports_async_delivery = False
     file_new_session = staticmethod(projects.file_new_session)
+    manual_native_routine = staticmethod(routines.manual_signer)
+    isolate_native_routine = staticmethod(routines.isolate_execution)
 
     def __init__(self, config):
         super().__init__(config=config, platform=Platform("wechat_native"))
@@ -63,8 +64,8 @@ class NativeAdapter(BasePlatformAdapter):
         self._conversations = {}
 
     @staticmethod
-    def bind_native_routine(job, *, dashboard=False):
-        return routines.bind(job, dashboard=dashboard)
+    def bind_native_routine(job, *, dashboard=False, updated_fields=None):
+        return routines.bind(job, dashboard=dashboard, updated_fields=updated_fields)
 
     def deliver_native_routine(self, job, target, text, media_files, *, for_failure=False,
                                force_document=False):
@@ -187,7 +188,7 @@ class NativeAdapter(BasePlatformAdapter):
                 return not stop.is_set() and self.service is service and service.route(event) == token
 
             if favorites.is_command(event):
-                if favorites.owner_ticket(ticket):
+                if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
                     async with self._fetches:
                         reply = await asyncio.to_thread(favorites.command, service, event, token, live=allowed)
                     if reply and service.pump and await asyncio.to_thread(allowed):
@@ -205,8 +206,10 @@ class NativeAdapter(BasePlatformAdapter):
                     kind = event["data"]["kind"]
                     if kind not in ("text", "quote"):
                         progress.set_stage("voice" if kind == "voice" else "receiving")
-                    fields = await asyncio.to_thread(prepare_inbound, service.phone, event,
-                                                     service.profiles.path(profile), allowed=allowed)
+                    fields = await asyncio.to_thread(
+                        prepare_inbound, service.phone, event, service.profiles.path(profile), allowed=allowed,
+                        resolve_quote=lambda: service.pump.quoted_media(event, token, owner=ticket.owner)
+                        if service.pump else None)
             except InboundError as exc:
                 if service.pump and await asyncio.to_thread(allowed):
                     progress.sending()
@@ -242,6 +245,7 @@ class NativeAdapter(BasePlatformAdapter):
                 if marker is not None:
                     favorites.end_turn(marker)
                 self._tickets.pop(key, None)
+                proactive.clear_card(ticket)
         except Exception as exc:
             log.warning("gateway dispatch failed (%s)", type(exc).__name__)
             raise
@@ -263,37 +267,66 @@ class NativeAdapter(BasePlatformAdapter):
         return bool(ticket and ticket.matches(source) and not self.halt.is_set()
                     and await asyncio.to_thread(self.service.route, ticket.event) == ticket.token)
 
+    def claim_admission_turn(self, event, _raw):
+        if self.halt is None or self.halt.is_set() or self.service is None:
+            return nullcontext()
+        return webctx.claim_history(self.service, event)
+
+    def _owner_toolsets(self):
+        from ..compat.native import (
+            _load_gateway_config, _get_platform_tools, enabled_mcp_server_names, resolve_toolset,
+        )
+
+        cfg = _load_gateway_config(self.service.profiles.path("default") / "config.yaml")
+        # Hermes resolves its interactive desktop/web profile through "cli".
+        # Retain WeChat-specific tools too. Resolve both via Hermes so disabled
+        # servers and global tool policies remain effective.
+        configured = (cfg.get("platform_toolsets") or {}).get("wechat_native")
+        if configured == []:
+            return []
+        servers = enabled_mcp_server_names(cfg)
+        native = _get_platform_tools(cfg, "wechat_native")
+        primary = _get_platform_tools(cfg, "cli")
+        if isinstance(configured, list) and "no_mcp" in configured:
+            primary = primary - servers
+        excluded = {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL}
+        selected = {name for name in native | primary
+                    if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL)
+                    and not excluded.intersection(resolve_toolset(name))}
+        selected.add(proactive.TOOL)
+        if not selected & servers:
+            # Gateway resolves this list again. An empty MCP selection must not
+            # silently expand to every configured server.
+            selected.add("no_mcp")
+        return sorted(selected)
+
     def toolsets_for_source(self, source):
         # Gateway treats an exception as "use defaults". A revoked or
         # unverifiable grant must take the explicit empty-list branch.
         try:
+            if self.halt is None or self.halt.is_set() or self.service is None:
+                return []
             ticket = self._tickets.get(source.message_id)
-            if ticket and ticket.matches(source) and not self.halt.is_set():
+            if ticket and ticket.matches(source):
                 if self.service.route(ticket.event) == ticket.token:
-                    if ticket.owner:
-                        from ..compat.native import (
-                            _load_gateway_config, _get_platform_tools, enabled_mcp_server_names,
-                            resolve_toolset,
-                        )
-
-                        cfg = _load_gateway_config(self.service.profiles.path(ticket.profile) / "config.yaml")
-                        tools = _get_platform_tools(cfg, "wechat_native")
-                        selected = {name for name in tools if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL)
-                                    and not {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL}.intersection(
-                                        resolve_toolset(name))}
-                        if favorites.owner_ticket(ticket):
-                            selected.update((favorites.TOOL, proactive.TOOL))
-                        elif owner_room.eligible(ticket):
-                            selected.add(proactive.TOOL)
-                        if selected and not selected & enabled_mcp_server_names(cfg):
-                            # Gateway resolves this list again. Preserve an empty native MCP
-                            # selection rather than letting the resolver add its defaults.
-                            selected.add("no_mcp")
-                        return sorted(selected)
-                    return self.service.profiles.friend_toolsets(ticket.profile)
+                    if not ticket.owner:
+                        return self.service.profiles.friend_toolsets(ticket.profile)
+                    if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
+                        return self._owner_toolsets_or_fallback()
+            elif source.platform.value == "wechat_native":
+                evidence = webctx.current(self.service, for_source=source)
+                if evidence is not None and len(evidence) == 3:
+                    return self._owner_toolsets_or_fallback()
         except Exception as exc:
             log.warning("toolset validation failed (%s)", type(exc).__name__)
         return []
+
+    def _owner_toolsets_or_fallback(self):
+        try:
+            return self._owner_toolsets()
+        except Exception as exc:
+            log.warning("owner tool discovery failed (%s)", type(exc).__name__)
+            return [proactive.TOOL, "no_mcp"]
 
     def reply_is_private(self, event):
         # No restart replay by the gateway: only this specific phone event
@@ -362,17 +395,18 @@ class NativeAdapter(BasePlatformAdapter):
         return SendResult(success=True, message_id=reply_to, raw_response={"queued": True})
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, **kwargs):
-        ticket = self._tickets.get(event.message_id)
-        if ticket and ticket.matches(event.source) and (favorites.owner_ticket(ticket) or owner_room.eligible(ticket)):
-            card = proactive.card(ticket)
-            if card is not None or ticket.favorite_read.is_set():
-                # Delivery receipts and private favorites must not trigger another upload.
-                response = card if card is not None else response
-                event._wn_attachments = None
-                return _ExtractedResponse(text_content=response.strip(), images=[], media_files=[],
-                                          local_files=[], force_document_attachments=False, pre_extract=response)
         result = await super()._extract_response_content(
             response, event, session_key, is_ephemeral_response=is_ephemeral_response, **kwargs)
+        ticket = self._tickets.get(event.message_id)
+        event._wn_delivered_files = frozenset()
+        if ticket and ticket.matches(event.source) and (favorites.owner_ticket(ticket) or owner_room.eligible(ticket)):
+            card = proactive.card(ticket)
+            if card is not None:
+                # Parse the model reply only. A receipt can contain a contact
+                # name or a file name and must never become a MEDIA directive.
+                event._wn_delivered_files = card.files
+                if card.text and card.text not in result.text_content:
+                    result.text_content = "\n".join(filter(None, (result.text_content, card.text)))
         # The base adapter delivers text before attachments. Keep the native
         # extraction and text ledger, but commit both in one phone batch.
         event._wn_attachments = result if has_media(result) else None

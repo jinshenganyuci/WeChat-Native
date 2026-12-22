@@ -322,7 +322,7 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 			if isHelper(p.task.Request.Target) {
 				return nil, model.ErrConflict
 			}
-			a, err := s.Cancel(p.task.Client, p.b, m.ID)
+			a, err := s.Decline(p.task.Client, p.b, m.ID, m.Reason)
 			if err != nil {
 				return nil, err
 			}

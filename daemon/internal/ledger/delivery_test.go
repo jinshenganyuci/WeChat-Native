@@ -91,7 +91,7 @@ func TestDeliverySandboxAndNoUnsignedProactive(t *testing.T) {
 	denied(t, s, native, signDelivery("denied", deliveryRequest(b, "webui", "friend")))
 }
 
-func TestProactiveOptInNeverGrantsOrdinaryReplies(t *testing.T) {
+func TestProactiveOptInAlsoCoversOnlyVerifiedOwnerRoomReplies(t *testing.T) {
 	s, b, _ := setup(t)
 	events := favoriteEvents(t, s, b)
 	p := testDeliveryPolicy(s, b)
@@ -102,6 +102,28 @@ func TestProactiveOptInNeverGrantsOrdinaryReplies(t *testing.T) {
 	a := submitReply(t, s, "authorized-gui", signDelivery("authorized-gui", r))
 	r.Delivery = nil
 	r.ReplyToEventID = events[2].EventID
+	reply := submitReply(t, s, "owner-reply", r)
+	r.Target.ID = "unrelated@chatroom"
+	denied(t, s, native, r)
+	r.Target.ID = "123@chatroom"
+	_, _, gen, err := s.Inbox(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := roomQuestion("105")
+	other.SenderID, other.LocalID = "second", 5
+	if err := s.AcceptInbox(b, 4, gen, 5, []model.Inbound{other}); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := s.Range(native, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Events(native, b, stream.Latest-1, 1)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Type != "message" {
+		t.Fatal("missing non-owner group message", err)
+	}
+	r.ReplyToEventID = page.Items[0].EventID
 	denied(t, s, native, r)
 	r.Target = model.Target{Type: "contact", ID: "second"}
 	r.ReplyToEventID = events[1].EventID
@@ -112,6 +134,12 @@ func TestProactiveOptInNeverGrantsOrdinaryReplies(t *testing.T) {
 	p.AllowProactiveExternal = false
 	if w, err := s.Permit(b, a.ActionID); !errors.Is(err, model.ErrForbidden) || w.Permit != "" {
 		t.Fatal("revocation was not checked at permit", err)
+	}
+	if _, err := s.Prepare(b); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("unpermitted room reply survived proactive revocation", err)
+	}
+	if got, err := s.Get(native, b, reply.ActionID); err != nil || got.State != "cancelled" || got.ReasonCode != "target_denied" {
+		t.Fatal("revoked permission left an actionable room reply", err)
 	}
 }
 
@@ -271,10 +299,11 @@ func TestDeliveryMediaRecoveryAndRevocation(t *testing.T) {
 func TestOwnerDMDirectStillRequiresLivePrivateOwnerEvent(t *testing.T) {
 	s, b, _ := setup(t)
 	events := favoriteEvents(t, s, b)
+	s.now = func() time.Time { return events[3].OccurredAt.Add(replyWindow - time.Minute) }
 	policy := testDeliveryPolicy(s, b)
 	r := deliveryRequest(b, "owner_dm", "123@chatroom")
 	r.Delivery.OriginEventID = events[3].EventID
-	r.Deadline = time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	r.Deadline = s.now().Add(5 * time.Minute).Truncate(time.Second)
 	r.Delivery.Confirmation = strings.Repeat("d", 64)
 	denied(t, s, native, signDelivery("denied", r))
 	policy.AllowProactiveExternal = true

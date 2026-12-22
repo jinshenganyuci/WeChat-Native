@@ -7,7 +7,6 @@ from .access import _person
 _AUTH = "_wn_delivery"
 _TOOLS = "_wn_tools"
 _DENIED = "无法核实微信定时任务的创建人或任务授权。"
-_SCOPE = "当前设置只允许管理员本人或文件传输助手作为例行任务收件人。"
 _ROOM = re.compile(r"[A-Za-z0-9_-]{1,128}@chatroom")
 
 

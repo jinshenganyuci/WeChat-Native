@@ -123,7 +123,13 @@ func TestMediaRevocationAndExpiry(t *testing.T) {
 	if _, err := s.InboundMedia(native, b, kept); err != nil {
 		t.Fatal("unrelated revocation blocked access", err)
 	}
-	now = now.Add(replyWindow)
+	// The original file is accessible beyond the old one-hour limit but
+	// never beyond the seven-day event retention boundary.
+	now = now.Add(7*24*time.Hour - time.Second)
+	if m, err := s.InboundMedia(native, b, kept); err != nil || !m.MediaUntil.Equal(now.Add(time.Second)) {
+		t.Fatal("authorized attachment did not survive until event expiry", err)
+	}
+	now = now.Add(time.Second)
 	cannotRead(t, s, native, b, kept, model.ErrNotFound)
 	now = now.Add(8 * 24 * time.Hour)
 	if err := s.Prune(); err != nil {

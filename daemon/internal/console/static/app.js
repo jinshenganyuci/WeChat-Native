@@ -6,7 +6,7 @@ const all = selector => document.querySelectorAll(selector)
 const compact = matchMedia('(max-width: 760px)')
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const pages = { overview: '总览', contacts: '通讯录', tasks: '任务', settings: '设置' }
-const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员', mention: '群内提及', room_mention: '群内提及', room_mention_batch: '群内多人提及', room_mention_cron: '定时群内提及', owner_dm_direct: '管理员私聊直发' }
+const media = { text: '文字', image: '图片', native_gif: 'GIF 动图', file: '文件', voice: '语音', video: '视频', quote: '引用', contacts: '通讯录', room_members: '群成员', mention: '群内提及', room_mention: '群内提及', room_mention_batch: '群内多人提及', room_mention_cron: '定时群内提及', owner_dm_direct: '管理员私聊直发', owner_room_direct: '管理员群聊直发', favorites_owner: '管理员微信收藏' }
 const groups = {
   pending: ['待发送', 'info', 'pending'], unknown: ['待确认', 'warn', 'question'],
   sent: ['已确认', 'good', 'ok'], failed: ['失败', 'bad', 'error']
@@ -22,6 +22,8 @@ const reasons = {
   receipt_timeout: '等待回执超时，仍有可能发送成功。', daemon_restart: '服务重启，需核对原始回执。',
   binding_changed: '微信账号发生变化，原任务已停止。', deadline: '超出发送时限。',
   dependency_failed: '前置任务未完成。', target_denied: '目标已不在授权范围内。',
+  not_a_friend: '收件人已不在微信好友中。', room_member_changed: '群成员或显示名已变化，请重新核对。',
+  directory_unavailable: '手机暂时无法核实好友或群成员。',
   cancelled_by_client: '客户端已取消此任务。', other: '请导出诊断报告进一步排查。'
 }
 const errors = {

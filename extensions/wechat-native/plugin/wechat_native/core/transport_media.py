@@ -108,8 +108,11 @@ def _transient(exc):
 def _transfer(phone, source, size, upload_id, checkpoint, cancelled, declaration):
     """Resume only at a server-confirmed durable offset, including after lost PATCH replies."""
     if upload_id is None:
+        # Older daemons ignore this header and start at offset zero. A complete
+        # cache hit still requires the same digest-checked /complete receipt.
+        reuse = {"X-Media-Reuse": "1"}
         try:
-            created = phone._json("POST", "uploads", expected=201, body=declaration)
+            created = phone._json("POST", "uploads", expected=201, body=declaration, headers=reuse)
         except PhoneError as exc:
             # The server explicitly rejected the declaration before allocating
             # a handle. Never apply this branch to a chunk, completion or send.
@@ -117,13 +120,13 @@ def _transfer(phone, source, size, upload_id, checkpoint, cancelled, declaration
                 raise
             _check_cancel(cancelled)
             declaration = dict(declaration, kind="file", mime_type="application/octet-stream")
-            created = phone._json("POST", "uploads", expected=201, body=declaration)
-        _require(type(created.get("offset")) is int and created["offset"] == 0)
+            created = phone._json("POST", "uploads", expected=201, body=declaration, headers=reuse)
+        offset = created.get("offset")
+        _require(type(offset) is int and offset in (0, size))
         upload_id = created.get("upload_id")
         _require(isinstance(upload_id, str) and re.fullmatch("u_[0-9a-f]{32}", upload_id))
         if checkpoint:
             checkpoint(upload_id)
-        offset = 0
     else:
         _require(isinstance(upload_id, str) and re.fullmatch("u_[0-9a-f]{32}", upload_id), "invalid_upload")
         offset = None

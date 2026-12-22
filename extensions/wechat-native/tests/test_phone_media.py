@@ -106,6 +106,25 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(calls[3].kwargs["headers"]["Upload-Offset"], str(_CHUNK))
         self.assertEqual(calls[3].kwargs["body"], b"tail")
 
+    def test_cache_hit_skips_only_patch_and_still_validates_the_media_receipt(self):
+        data = b"same attachment for two groups"
+        self.source.write_bytes(data)
+        cached = {**CREATE, "offset": len(data)}
+        ids = []
+        calls = self.wire(Reply(cached, 201), Reply(reference(data)))
+        ref = self.phone.upload_media(self.source, "file", DOC, checkpoint=ids.append)
+        self.assertEqual(ids, [UPLOAD])
+        self.assertEqual(calls[0].kwargs["headers"]["X-Media-Reuse"], "1")
+        self.assertEqual([c.args for c in calls], [("POST", "/v1/uploads"),
+                                                   ("POST", "/v1/uploads/" + UPLOAD + "/complete")])
+        self.assertEqual(ref, {"type": "file", "media_id": MEDIA, "sha256": digest(data)})
+        self.wire(Reply(cached, 201), Reply(reference(b"different bytes")))
+        with self.assertRaises(PhoneError):
+            self.phone.upload_media(self.source, "file", DOC)
+        self.wire(Reply({**cached, "offset": 1}, 201))
+        with self.assertRaises(PhoneError):
+            self.phone.upload_media(self.source, "file", DOC)
+
     def test_resume_after_restart_and_lost_complete(self):
         data = b"document"
         self.source.write_bytes(data)

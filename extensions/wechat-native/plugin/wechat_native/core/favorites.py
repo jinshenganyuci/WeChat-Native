@@ -1,7 +1,6 @@
 """Owner-only access to favorites in the paired WeChat account."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -9,8 +8,9 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
-from .access import AccessError
-from .phone import PhoneError
+from .access import AccessError, command_text
+from .phone import PhoneError, signed_favorite
+from .pump import _inbound
 
 TOOL = "wechat_favorites"
 KINDS = ("text", "note", "link", "image", "file", "chat", "video", "voice", "other")
@@ -18,16 +18,7 @@ _LABELS = dict(zip(KINDS, ("文字", "笔记", "链接", "图片", "文件", "�
 _TYPES = {**{key: key for key in KINDS}, **{val: key for key, val in _LABELS.items()},
           "文章": "link", "聊天消息": "chat"}
 _ACTIONS = ("list", "search", "detail", "add_text", "add_note", "add_link", "add_message")
-_INTENT = re.compile(r"收藏|\bfavou?rites?\b", re.IGNORECASE)
-_READ = re.compile(r"查|找|搜|看|读|列|浏览|有没有|有哪些|什么|多少|search|list|show|read|look", re.IGNORECASE)
-_WRITE = re.compile(r"^(?:请|麻烦|劳驾|能否|可以|帮我|替我|给我|把|将|这|上一|我|\s|[\"“‘]){0,12}"
-                    r"(?:(?:把|将).{0,64}?(?:收藏|加入|保存到微信收藏)|"
-                    r"(?:收藏|保存|加入(?:微信)?收藏|添加到(?:微信)?收藏))",
-                    re.IGNORECASE | re.DOTALL)
-_NEGATIVE = re.compile(r"不要|不用|别(?:收藏|保存|加入|添加)|取消|不必|如何|怎么|能不能自动|能否自动|"
-                       r"what |how |don['’]t ", re.IGNORECASE)
-_WINDOW = 60 * 60
-_DENIED = "微信收藏仅供管理员在分身微信的当前私聊中使用。"
+_DENIED = "微信收藏仅供管理员本人和本人创建的定时任务使用。"
 _HELP = ("微信收藏用法\n/收藏 列表 [类型]\n/收藏 搜索 关键词\n/收藏 查看 ID\n"
          "/收藏 文字 内容\n/收藏 笔记 内容\n/收藏 链接 https://…\n"
          "/收藏 上一条\n或原生引用一条你发来的消息，再回复 /收藏。")
@@ -37,18 +28,13 @@ class FavoriteError(ValueError):
     """Fixed wording suitable for an owner response."""
 
 
-def _verified_owner(service, event, token):
+def _verified_owner(service, event, token, *, allow_room=False):
+    """Keep the direct-message check for the private sender. Rooms need a real mention."""
     try:
-        if not token or event["type"] != "message" or event["binding"] != service.phone.binding:
-            return False
-        data = event["data"]
-        if (data["direction"] != "incoming"
-                or data["conversation"] != {"type": "contact", "id": data["sender_id"]}):
-            return False
-        age = (datetime.now(timezone.utc)
-               - datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))).total_seconds()
-        return (-60 <= age <= _WINDOW and service.route(event) == token
-                and service.access.destination(event, token) == ("default", True))
+        return bool(token and event["binding"] == service.phone.binding and _inbound(event)
+                    and (allow_room or event["data"]["conversation"]["type"] == "contact")
+                    and service.route(event) == token
+                    and service.access.destination(event, token) == ("default", True))
     except (AccessError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return False
 
@@ -57,24 +43,6 @@ def owner_ticket(ticket):
     data = ticket.event["data"]
     return (ticket.owner and ticket.profile == "default" and data["direction"] == "incoming"
             and data["conversation"] == {"type": "contact", "id": data["sender_id"]})
-
-
-def intent(text):
-    if not isinstance(text, str) or not _INTENT.search(text):
-        return False
-    head = text[:512]
-    return bool(_WRITE.match(head) or _READ.search(head)
-                or re.fullmatch(r"\s*(?:我的|微信|我的微信)?收藏\s*[？?。！!]?\s*", head))
-
-
-
-def owner_words(event, prepared_text):
-    data = event["data"]
-    if data["kind"] in ("text", "quote"):
-        return data.get("text", "")
-    if data["kind"] == "voice" and isinstance(prepared_text, str):
-        return prepared_text.removeprefix("【微信语音转写】")
-    return ""
 
 
 def _text(args, key, cap, *, required=False, multiline=False):
@@ -93,65 +61,56 @@ def _id(val):
     return isinstance(val, str) and bool(re.fullmatch(r"[1-9][0-9]{0,18}", val)) and int(val) < 2**63
 
 
-def _source(service, origin, token, mode):
+def _source(service, origin, token, mode, guard):
+    if not origin:
+        raise FavoriteError("此操作需要微信聊天中的上一条或引用消息，也可提供已知的微信来源事件 ID。")
     data = origin["data"]
     seq = origin.get("seq")
-    if type(seq) is not int or seq < 2 or mode not in ("previous", "quoted"):
-        raise FavoriteError("无法确认要收藏的消息。请引用你发来的一条消息，或明确说“上一条”。")
+    if type(seq) is not int or seq < 2:
+        raise FavoriteError("当前微信会话还没有可核实的上一条消息。")
     quote_id = None
     if mode == "quoted":
         quote = data.get("quoted")
         if not isinstance(quote, dict) or not _id(quote.get("message_id")):
             raise FavoriteError("这条引用没有可识别的原消息。")
         quote_id = quote["message_id"]
-    start = max(0, seq - 101)
-    items = service.phone.page(start, seq - 1 - start)["items"]
-    for candidate in reversed(items):
-        if type(candidate.get("seq")) is not int or candidate["seq"] >= seq:
-            continue
-        other = candidate.get("data", {})
-        if (other.get("conversation") != data["conversation"] or other.get("sender_id") != data["sender_id"]
-                or (quote_id and other.get("message_id") != quote_id)):
-            continue
-        candidate_token = service.route(candidate)
-        if (candidate_token and candidate_token.partition(".")[0] == token.partition(".")[0]
-                and _verified_owner(service, candidate, candidate_token)):
-            return candidate["event_id"]
-        # A recognizable candidate that fails verification cannot be replaced by an earlier message.
-        if candidate.get("type") == "message" and other.get("direction") == "incoming":
-            break
-    raise FavoriteError("没有找到可核实的原消息。只支持最近一小时内分身收到的管理员私聊消息。")
-
-
-def _allowed_request(action, args, event, words):
-    if not intent(words):
-        raise FavoriteError("请在当前微信私聊中明确提出收藏请求。")
-    if action in ("list", "search", "detail"):
-        if not _READ.search(words) and not re.fullmatch(r"\s*(?:我的|微信|我的微信)?收藏\s*[？?。！!]?\s*", words):
-            raise FavoriteError("请明确说要查看还是搜索收藏。")
-        return
-    request = _WRITE.match(words[:512])
-    if not request or _NEGATIVE.search(request.group()):
-        raise FavoriteError("请明确说要将哪段内容或哪条消息添加到微信收藏。")
-    if action in ("add_text", "add_note", "add_link"):
-        key = "url" if action == "add_link" else "text"
-        content = args.get(key)
-        tail = words[request.end():]
-        # Both “收藏：测试” and “把『测试』收藏到微信” provide
-        # literal content. Do not fabricate a title or use old model history.
-        subject = re.search(r"(?:把|将)(.+?)(?:收藏|保存到微信收藏|加入微信收藏)$", request.group(), re.DOTALL)
-        if (not isinstance(content, str) or not content.strip()
-                or (content.strip() not in tail
-                    and not (subject and content.strip() in subject.group(1)))
-                or (args.get("title") and (not isinstance(args["title"], str)
-                                           or args["title"].strip() not in tail))):
-            raise FavoriteError("只能收藏你在这条私聊里明确提供的文字或链接。")
-    else:
-        mode = args.get("source") or ("quoted" if event["data"].get("quoted") else "previous")
-        if ((mode == "previous" and not re.search(r"上[一1]条|前[一1]条", words))
-                or (mode == "quoted" and (not event["data"].get("quoted")
-                                           or not re.search(r"这条|这段|这个|引用|原消息|上面", words)))):
-            raise FavoriteError("请原生引用要收藏的消息，或明确说“收藏上一条”。")
+    # Walk the actual phone stream backwards. Other chats and action receipts
+    # can occupy many pages between two messages from the same administrator.
+    before = seq - 1
+    while before > 0:
+        guard()
+        size = min(before, 200)
+        while True:
+            # A retained message may share the requested page with a purged prefix.
+            # Narrow the page on the read-only cursor error, preserving its right edge.
+            start = before - size
+            try:
+                items = service.phone.page(start, size)["items"]
+                break
+            except PhoneError as exc:
+                if exc.status != 410:
+                    raise
+                if size <= 1:
+                    raise FavoriteError("手机上已找不到可供收藏的微信原消息。") from None
+                guard()
+                size //= 2
+        guard()
+        for candidate in reversed(items):
+            other = candidate.get("data", {})
+            if (candidate.get("type") != "message" or other.get("direction") != "incoming"
+                    or type(candidate.get("seq")) is not int or not start < candidate["seq"] <= before
+                    or other.get("conversation") != data["conversation"]
+                    or other.get("sender_id") != data["sender_id"]
+                    or (quote_id and other.get("message_id") != quote_id)):
+                continue
+            candidate_token = service.route(candidate)
+            if (candidate_token and candidate_token.partition(".")[0] == token.partition(".")[0]
+                    and _verified_owner(service, candidate, candidate_token, allow_room=True)):
+                return candidate["event_id"]
+            # Never silently substitute an older message if the actual one is stale.
+            raise FavoriteError("没有找到仍然有效的微信原消息，可能已过期或授权已变更。")
+        before = start
+    raise FavoriteError("没有找到可核实的原消息。只能引用本聊天中机器人实际收到的管理员消息。")
 
 
 def _arguments(action, args):
@@ -162,7 +121,7 @@ def _arguments(action, args):
         "add_text": {"text"},
         "add_note": {"text"},
         "add_link": {"url", "title"},
-        "add_message": {"source"},
+        "add_message": {"source", "source_event_id"},
     }
     if not isinstance(action, str) or action not in allowed or set(args) - allowed[action]:
         raise FavoriteError("不支持的收藏操作或参数。")
@@ -192,6 +151,14 @@ def _arguments(action, args):
         if not _id(item_id):
             raise FavoriteError("收藏 ID 必须是正整数。")
         body["id"] = item_id
+    elif action == "add_message":
+        if "source_event_id" in args:
+            source = _text(args, "source_event_id", 48, required=True)
+            if "source" in args or not re.fullmatch(r"[a-f0-9]{48}", source):
+                raise FavoriteError("请指定单一有效的微信来源事件 ID。")
+            body = {"kind": "message", "source_event_id": source}
+        elif "source" in args and args["source"] not in ("previous", "quoted"):
+            raise FavoriteError("微信消息来源应为 previous 或 quoted。")
     elif action in ("add_text", "add_note"):
         body = {"kind": action.removeprefix("add_"), "text": _text(args, "text", 4000, required=True, multiline=True)}
     elif action == "add_link":
@@ -243,14 +210,13 @@ def _result(result, *, write):
     return {"items": safe, **({"next_cursor": cursor} if cursor else {})}
 
 
-def _query_pages(phone, body, guard):
+def _query_pages(phone, body, guard, sign):
     # A filtered native scan can produce zero matches and a next cursor.
     # Continue bounded empty scans; do not let one chat crawl the full store.
     seen = {body.get("cursor", "")}
     deadline = time.monotonic() + 8
     for n in range(4):
-        guard()
-        page = _result(phone.favorites_query(body), write=False)
+        page = _result(phone.favorites_query(sign(body)), write=False)
         guard()
         cursor = page.get("next_cursor")
         if cursor in seen:
@@ -261,33 +227,55 @@ def _query_pages(phone, body, guard):
         body = {**body, "cursor": cursor}
 
 
-def _execute(service, origin, token, action, args, *, live):
-    write = isinstance(action, str) and action.startswith("add_")
-    body = _arguments(action, args)
-
-    def guard():
-        if not live() or not _verified_owner(service, origin, token):
-            raise FavoriteError(_DENIED)
-
+def _execute(service, action, args, *, owner, scope, turn, guard, secret, origin=None, token=None,
+             request_id=None):
+    """Execute structured input only. Caller identity comes from the live host, never tool arguments."""
     guard()
+    body = _arguments(action, args)
+    write = action.startswith("add_")
+    phone = service.phone
+    binding = phone.binding.copy()
+    attempted = False
     try:
-        if action == "add_message":
-            mode = args.get("source") or ("quoted" if origin["data"].get("quoted") else "previous")
-            body = {"kind": "message", "source_event_id": _source(service, origin, token, mode)}
+        try:
+            phone.require_capability("favorites_owner", "send" if write else "read")
+        except PhoneError as exc:
+            if exc.code != "unsupported_capability":
+                raise
+            # Older phones can authenticate a real DM on their own. Never
+            # fall back on a rejected signature, a transport error or a group.
+            if not origin or not _verified_owner(service, origin, token):
+                raise FavoriteError("当前手机仅支持管理员私聊收藏，请更新手机端以使用其他入口。") from None
+            signing_key = None
+        else:
+            signing_key = secret()
+
+        def sign(payload, key=""):
             guard()
-        body["origin_event_id"] = origin["event_id"]
+            if phone.binding != binding:
+                raise FavoriteError("手机配对已变化，已停止收藏操作。")
+            return signed_favorite(payload, binding, owner, signing_key, key=key) if signing_key else payload
+
+        if action == "add_message" and "source_event_id" not in body:
+            mode = args.get("source") or ("quoted" if origin and origin["data"].get("quoted") else "previous")
+            body = {"kind": "message", "source_event_id": _source(service, origin, token, mode, guard)}
+        if origin:
+            body["origin_event_id"] = origin["event_id"]
         if not write:
-            return _query_pages(service.phone, body, guard)
-        key = hashlib.sha256(json.dumps(["favorite.v1", origin["binding"], origin["event_id"]],
+            return _query_pages(phone, body, guard, sign)
+        # Bind the default retry key to the individual operation, not just
+        # the incoming message. A second note or link needs a separate receipt.
+        operation = ["request", request_id] if request_id else ["content", body]
+        key = hashlib.sha256(json.dumps(["favorite.v2", binding, owner, scope, turn, operation],
                                         sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        result = _result(service.phone.favorites_add(body, key), write=True)
+        payload = sign(body, key)
+        attempted = True
+        result = _result(phone.favorites_add(payload, key), write=True)
         guard()
-        # An actual bound receipt proves the daemon has claimed the key.
-        # Only then can the very same key + payload trigger a status-only
-        # native lookup. HTTP/transport uncertainty never triggers a retry.
         if result["state"] in ("local", "unknown"):
+            # Only a bound receipt permits a status lookup with the same key.
             try:
-                check = _result(service.phone.favorites_add(body, key), write=True)
+                check = _result(phone.favorites_add(payload, key), write=True)
                 if check["state"] == "synced" or (check["state"] == "local" and result["state"] == "unknown"):
                     if result.get("id", check["id"]) == check["id"]:
                         result = check
@@ -296,30 +284,45 @@ def _execute(service, origin, token, action, args, *, live):
             guard()
         return result
     except PhoneError as exc:
-        if not live() or not _verified_owner(service, origin, token) or exc.status in (401, 403):
-            raise FavoriteError(_DENIED) from None
-        if write and exc.status in (0, 500, 502, 503, 504):
+        guard()
+        if exc.code in ("binding_mismatch", "ledger_mismatch"):
+            raise FavoriteError("手机配对已变化，已停止收藏操作。") from None
+        if exc.status in (401, 403):
+            raise FavoriteError("手机拒绝了收藏请求，请核对当前配对、管理员和手机授权。") from None
+        if attempted and exc.status in (0, 500, 502, 503, 504):
             return {"state": "unknown", "note": "没有拿到收藏确认。请先在微信收藏中核实，避免重复添加。"}
-        if write and exc.status == 409:
-            raise FavoriteError("此消息的收藏请求已被使用，请先检查收藏结果。") from None
+        if attempted and exc.status == 409:
+            raise FavoriteError("此收藏请求编号已用于另一项操作，请核对原回执。") from None
         if exc.status == 410:
             raise FavoriteError("收藏分页已失效，请从第一页重新读取。") from None
-        raise FavoriteError("微信收藏暂不可用，请稍后再试。") from None
+        if exc.code in ("transport", "tls", "not_ready") or exc.status in (502, 503, 504):
+            raise FavoriteError("无法连接手机或微信尚未就绪，暂时无法访问收藏。") from None
+        if exc.code == "invalid_favorite_response":
+            raise FavoriteError("手机返回的收藏数据无效，暂不可用。") from None
+        raise FavoriteError(f"微信收藏暂不可用（HTTP {exc.status}）。") from None
 
 
 def is_command(event):
     data = event["data"]
     return (data["kind"] in ("text", "quote")
-            and bool(re.match(r"^/收藏(?=\s|$)", data["text"].lstrip())))
+            and bool(re.match(r"^/收藏(?=\s|$)", command_text(data).lstrip())))
 
 
-def command(service, event, token, *, live):
+def command(service, event, token, *, live, secret):
     if not is_command(event):
         return None
-    if not live() or not _verified_owner(service, event, token):
+
+    def verified():
+        return live() and _verified_owner(service, event, token, allow_room=True)
+
+    def guard():
+        if not verified():
+            raise FavoriteError(_DENIED)
+
+    if not verified():
         return ""
     data = event["data"]
-    words = data["text"].strip().split(maxsplit=1)
+    words = command_text(data).strip().split(maxsplit=1)
     if len(words) == 1:
         if data["kind"] != "quote":
             return _HELP
@@ -345,9 +348,10 @@ def command(service, event, token, *, live):
         else:
             return _HELP
     try:
-        result = _execute(service, event, token, action, args, live=live)
-    except FavoriteError as exc:
-        return str(exc) if live() and _verified_owner(service, event, token) else ""
+        result = _execute(service, action, args, owner=data["sender_id"], scope=data["conversation"],
+                          turn=event["event_id"], origin=event, token=token, guard=guard, secret=secret)
+    except (FavoriteError, AccessError) as exc:
+        return str(exc) if verified() else ""
     if action.startswith("add_"):
         message = {"synced": "已添加到微信收藏，已确认同步。", "local": "已添加到手机微信收藏，云端同步尚未确认。",
                    "unknown": "暂未确认是否收藏成功。请先到微信收藏核实，避免重复添加。",

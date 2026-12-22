@@ -48,6 +48,7 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
         return False
     home = service.profiles.path(ticket.profile)
     display = dict(zip(event.media_urls or [], event.media_filenames or []))
+    delivered = getattr(event, "_wn_delivered_files", ()) if ticket.owner else ()
     # The Gateway may label an explicit user-facing audio attachment as
     # voice. Keep it as an ordinary document on this platform.
     document = extracted.force_document_attachments
@@ -71,6 +72,12 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
                 item = await _snapshot(service.spool, Path(ref), home, ticket.owner,
                                        filename=display.get(ref), image=remote,
                                        document=as_document)
+                # The tool may have sent one of several attachments to this
+                # very chat. Match immutable bytes as well as the displayed
+                # filename. A changed file at the same path is a new result.
+                if (item["filename"], item["sha256"]) in delivered:
+                    service.spool.discard(Path(item["path"]))
+                    continue
                 parts.append(item)
                 staged.append(Path(item["path"]))
             except Exception as exc:

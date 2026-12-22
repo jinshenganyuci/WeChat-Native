@@ -83,9 +83,21 @@ def upload(self, path, kind, filename, *, sha256, checkpoint, **kwargs):
     checkpoint('u_' + upload_id)
     return dict(type=kind, media_id='m_' + upload_id, sha256=sha256)
 
+def favorite(self, body, key=''):
+    from wechat_native.core.phone import signed_favorite
+    assert 'origin_event_id' not in body
+    assert body == signed_favorite(body, self.binding, 'wxid_test', bytes.fromhex((device / 'delivery.key').read_text()),
+                                   key=key, timestamp=body['timestamp'])
+    if key:
+        assert body['kind'] == 'note' and body['text'] == '摘要'
+        return dict(binding=self.binding, state='synced', id='26')
+    assert body['limit'] == 3 and body['q'] == '进度'
+    return dict(binding=self.binding, items=[dict(id='25', kind='note', text='进度', synced=True)])
+
 Phone.contacts = lambda self, q='', **kw: query([entry('120@chatroom', '星河'), entry('wxid_l', '小李')], q)
 Phone.members = lambda self, room, q='', **kw: query([entry('wxid_a', '小王'), entry('wxid_b', '小吴')], q)
 Phone.require_capability = lambda *a, **kw: True
+Phone.favorites_query = Phone.favorites_add = favorite
 Phone.submit = submit
 Phone.upload_media = upload
 runpy.run_module('wechat_native.hermes.mcp_server', run_name='__main__')
@@ -129,13 +141,14 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
     async def test_entry_point_requires_a_client_capability_even_with_the_old_flag(self):
         async with self.client("-m", _MODULE, enabled=True) as client:
             tools = {item.name: item.input_schema for item in (await client.list_tools()).tools}
-            self.assertEqual(set(tools), {"send", "search", "members", "schedule",
+            self.assertEqual(set(tools), {"send", "search", "members", "schedule", "favorites",
                                           "wechat_prepare_send", "wechat_prepare_schedule"})
             self.assertEqual(set(tools["send"]["properties"]), {
                 "target", "targets", "text", "media", "member", "members", "request_id"})
             self.assertEqual(set(tools["schedule"]["required"]), {"schedule", "prompt"})
             self.assertTrue(all(schema["additionalProperties"] is False for schema in tools.values()))
             for action, args in (("send", {"target": "fixture", "text": "private fixture"}),
+                                 ("favorites", {"action": "list"}),
                                  ("search", {}), ("members", {"target": "fixture"}),
                                  ("schedule", {"schedule": "1h", "prompt": "private fixture"}),
                                  ("wechat_prepare_send", {"target": "fixture", "text": "private fixture"})):
@@ -167,6 +180,12 @@ class MCPStdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await client.call_tool("schedule", {"target": "星河", "schedule": "1h"})).is_error)
             self.assertEqual(len((await ok("search"))["items"]), 2)
             self.assertEqual(len((await ok("members", target="星河"))["items"]), 2)
+            found = self.data(await client.call_tool("favorites", {"action": "search", "q": "进度", "limit": 3}))
+            self.assertEqual(found["items"][0]["text"], "进度")
+            added = self.data(await client.call_tool("favorites", {"action": "add_note", "text": "摘要"}))
+            self.assertEqual(added, {"state": "synced", "id": "26"})
+            for forged in ({"owner_id": "spoof"}, {"origin_event_id": "a" * 48}, {"limit": True}, {"limit": 21}):
+                self.assertTrue((await client.call_tool("favorites", {"action": "list", **forged})).is_error)
             bad_file = await client.call_tool('send', {'target': '星河', 'media': [str(self.home / 'gone.sh')]})
             self.assertTrue(bad_file.is_error)
             self.assertEqual(self.data(bad_file)['state'], 'failed')
@@ -206,12 +225,13 @@ class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hermes_schema_and_roundtrip_use_real_mcp_discovery_and_tools_call(self):
         from mcp import Client
-        from wechat_native.hermes import proactive
+        from wechat_native.hermes import favorites, proactive
 
         cases = {
             "send": dict(target="日报群", text="有更新", media=["/workspace/fixture.txt"]),
             "search": dict(target="日报"),
             "members": dict(target="日报群", member="测试成员"),
+            "favorites": dict(action="search", q="日报", limit=2),
             "schedule": dict(target="测试好友", schedule="0 9 * * *", prompt="检查更新", name="日报"),
         }
         self.assertEqual(set(self.tools), {"mcp__wechat_native__" + name for name in cases})
@@ -224,12 +244,15 @@ class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
             calls.append((schemas, name, result.is_error))
             return result
 
-        with patch.object(Client, "call_tool", observe), patch.object(proactive, "_tool") as native:
+        with (patch.object(Client, "call_tool", observe), patch.object(proactive, "_tool") as native,
+              patch.object(favorites, "_tool") as favorite):
             native.side_effect = lambda args: json.dumps({"state": "fixture", "payload": args})
+            favorite.side_effect = native.side_effect
             for action, args in cases.items():
                 with self.subTest(action=action):
                     result = self.call(action, args)
-                    self.assertEqual(result, {"state": "fixture", "payload": dict(args, action=action)})
+                    expected = args if action == "favorites" else dict(args, action=action)
+                    self.assertEqual(result, {"state": "fixture", "payload": expected})
                     schemas, called, error = calls.pop()
                     self.assertEqual(called, action)
                     self.assertFalse(error)
@@ -240,8 +263,9 @@ class MCPHermesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(entry["default_platforms"]), {"desktop"})
                     self.assertEqual(schemas[action], entry["schema"]["parameters"])
                     self.assertFalse(schemas[action]["additionalProperties"])
-                    self.assertNotIn("action", schemas[action]["properties"])
-            self.assertEqual(native.call_count, len(cases))
+                    self.assertEqual("action" in schemas[action]["properties"], action == "favorites")
+            self.assertEqual(native.call_count, len(cases) - 1)
+            favorite.assert_called_once_with(cases["favorites"])
 
     async def test_wire_accepts_dynamic_jobs_multi_targets_mentions_and_full_payloads(self):
         from wechat_native.hermes import proactive

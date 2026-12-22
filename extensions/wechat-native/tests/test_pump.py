@@ -39,9 +39,9 @@ class Device:
         self.events.append(event)
         return event
 
-    def page(self, after):
+    def page(self, after, limit=200):
         self.pages.append(after)
-        items = self.events[after:after+self.limit]
+        items = self.events[after:after+min(self.limit, limit)]
         return dict(items=items, next_after=after+len(items), has_more=after+len(items) < len(self.events),
                     binding=self.binding)
 
@@ -182,6 +182,81 @@ class PumpTests(unittest.TestCase):
         self.assertEqual("".join(req["content"]["text"] for _, req in self.phone.posts), self.reply.return_value)
         self.assertEqual(self.phone.lookups, [key, key])
 
+    def test_quoted_media_rechecks_original_after_ack_and_restart(self):
+        source = self.phone.add(message_kind="image", message_id="100")
+        self.pump.step()
+        self.pump.close()
+        self.open()
+        self.assertEqual(self.pump.db.execute("SELECT raw,grant FROM wn_inbox").fetchone()[:], (None, None))
+        ref = dict(available=True, kind="image", message_id="100", event_id="forged")
+        turn = Future()
+        self.reply.return_value = turn
+        event = self.phone.add(message_kind="quote", message_id="101", quoted=ref)
+        self.pump.step()
+        quoted = self.pump.quoted_media(event, "grant-1")
+        self.assertEqual(quoted.event, source)
+        self.assertTrue(quoted.allowed())
+        self.assertEqual(self.phone.acks, [1, 2])
+        self.assertEqual(self.phone.pages[-1], 0)
+        self.assertEqual(self.reply.call_count, 2)
+        self.assertIsNone(self.pump.quoted_media(event, "different"))
+        self.route.side_effect = lambda m: "old" if m["seq"] == 1 else "grant-1"
+        self.assertIsNone(self.pump.quoted_media(event, "grant-1"))
+        self.assertFalse(quoted.allowed())
+        self.route.side_effect = None
+        self.phone.events[0] = dict(source, event_id="other")
+        self.assertIsNone(self.pump.quoted_media(event, "grant-1"))
+        self.phone.events[0] = source
+        turn.set_result(None)
+        self.assertIsNone(self.pump.quoted_media(event, "grant-1"))
+
+    def test_group_quote_cannot_read_another_sender_room_kind_or_unadmitted_message(self):
+        room = dict(conversation=dict(type="room", id="123@chatroom"), native_mentions=["self"],
+                    mentions_self=True, mentions_verified=True)
+        original = self.phone.add(message_kind="file", message_id="200", **room)
+        self.pump.step()
+        for i, changes in enumerate(({"sender_id": "other"}, {"conversation": dict(type="room", id="234@chatroom")},
+                                     {"kind": "image"}, {"message_id": "9999"}, {"available": False}, {})):
+            with self.subTest(changes=changes):
+                ref = dict(kind="file", message_id="200", available=True)
+                ref.update({k: v for k, v in changes.items() if k in ref})
+                turn = Future()
+                self.reply.return_value = turn
+                event = self.phone.add(message_kind="quote", message_id=str(201 + i), quoted=ref,
+                                       **{**room, **{k: v for k, v in changes.items() if k not in ref}})
+                self.pump.step()
+                quoted = self.pump.quoted_media(event, "grant-1")
+                self.assertEqual(quoted.event if quoted else None, None if changes else original)
+                turn.set_result(None)
+
+    def test_verified_owner_recovers_another_authors_retained_original_only_in_same_room(self):
+        room = dict(conversation=dict(type="room", id="123@chatroom"), native_mentions=["self"],
+                    mentions_self=True, mentions_verified=True)
+        self.route.side_effect = lambda e: e["data"]["sender_id"] + ".grant"
+        original = self.phone.add(message_kind="file", message_id="350", sender_id="friend", **room)
+        self.pump.step()
+        task = Future()
+        self.reply.return_value = task
+        ref = dict(kind="file", message_id="350", available=True)
+        quote = self.phone.add(message_kind="quote", message_id="351", quoted=ref, sender_id="owner", **room)
+        self.pump.step()
+        self.assertIsNone(self.pump.quoted_media(quote, "owner.grant"))
+        self.assertIsNone(self.pump.quoted_media(quote, "friend.grant", owner=True))
+        resolved = self.pump.quoted_media(quote, "owner.grant", owner=True)
+        self.assertEqual(resolved.event, original)
+        self.assertTrue(resolved.allowed())
+        self.route.side_effect = lambda e: None if e["seq"] == 1 else "owner.grant"
+        self.assertFalse(resolved.allowed())
+        self.assertIsNone(self.pump.quoted_media(quote, "owner.grant", owner=True))
+        task.set_result(None)
+        self.route.side_effect = lambda e: e["data"]["sender_id"] + ".grant"
+        self.reply.return_value = Future()
+        other_room = {**room, "conversation": dict(type="room", id="321@chatroom")}
+        elsewhere = self.phone.add(message_kind="quote", message_id="352", quoted=ref,
+                                   sender_id="owner", **other_room)
+        self.pump.step()
+        self.assertIsNone(self.pump.quoted_media(elsewhere, "owner.grant", owner=True))
+
     def test_explicit_quote_persists_and_cannot_supply_an_external_target(self):
         event = self.phone.add()
         turn = Future()
@@ -210,17 +285,47 @@ class PumpTests(unittest.TestCase):
                          (None, "cancelled"))
         self.assertEqual(self.pump.db.execute("SELECT raw,grant FROM wn_inbox").fetchone()[:], (None, None))
 
-    def test_unavailable_quote_never_becomes_unknown_or_plain_text(self):
+    def test_unavailable_quote_keeps_plain_text_and_attachment_on_original_anchor(self):
         self.phone.require_capability = Mock(side_effect=[
             PhoneError(503, "not_ready"), PhoneError(422, "unsupported_capability")])
-        self.stage_batch(dict(type="quote", text="private"), dict(type="text", text="next"))
+        self.phone.upload_media = Mock(side_effect=self.uploaded)
+        event = self.stage_batch(dict(type="quote", text="private"), dict(type="text", text="next"),
+                                 self.attachment())
         with self.assertRaises(PhoneError):
             self.pump.step()
         self.phone.require_capability.assert_called_once_with("quote", "send")
+        self.assertFalse(self.phone.posts or self.phone.lookups)
+        self.pump.step()
+        self.pump.step()
+        self.pump.step()
+        self.upload_done()
         self.pump.step()
         self.assertEqual([row[:] for row in self.pump.db.execute("SELECT state,body FROM wn_outbox ORDER BY part")],
-                         [("rejected", None), ("cancelled", None)])
-        self.assertFalse(self.phone.posts or self.phone.lookups)
+                         [("sent", None)] * 3)
+        self.assertEqual([r["content"]["type"] for _, r in self.phone.posts], ["text", "text", "file"])
+        self.assertEqual([r["content"].get("text") for _, r in self.phone.posts], ["private", "next", None])
+        self.assertEqual({r["reply_to_event_id"] for _, r in self.phone.posts}, {event["event_id"]})
+        self.assertFalse(self.phone.lookups)
+
+    def test_revocation_during_quote_preflight_also_blocks_fallback(self):
+        def revoke(*args):
+            self.route.return_value = None
+            raise PhoneError(422, "unsupported_capability")
+        self.phone.require_capability = revoke
+        self.stage_batch(dict(type="quote", text="private"))
+        self.pump.step()
+        self.assertFalse(self.phone.posts)
+
+    def test_long_running_reply_outlives_one_hour_without_enlarging_send_deadline(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        self.phone.add()["occurred_at"] = (now - dt.timedelta(days=8)).isoformat()
+        active = self.phone.add()
+        active["occurred_at"] = (now - dt.timedelta(hours=2)).isoformat()
+        self.pump.step()
+        self.reply.assert_called_once_with(active, "grant-1")
+        self.assertEqual(len(self.phone.posts), 1)
+        self.assertLessEqual(dt.datetime.fromisoformat(self.phone.posts[0][1]["deadline"]),
+                             dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10))
 
     def test_quoted_caption_before_file_and_video(self):
         self.phone.upload_media = Mock(side_effect=self.uploaded)
@@ -845,6 +950,69 @@ class PumpTests(unittest.TestCase):
         self.pump.step()
         self.assertEqual(self.phone.lookups, [self.phone.posts[0][0]])
         self.assertEqual(len(self.phone.posts), 1)
+
+    def test_confirmed_queue_rejection_resumes_original_reply_after_restart(self):
+        self.phone.add()
+        self.phone.outcome = PhoneError(429, "queue_full")
+        self.pump.step()
+        self.pump.close()
+        self.open()
+        self.phone.outcome = "sent"
+        self.pump.step()
+        self.assertEqual(len(self.phone.posts), 1)
+        self.due()
+        self.pump.step()
+        self.assertEqual(len(self.phone.posts), 2)
+        first, second = self.phone.posts
+        self.assertEqual(first[0], second[0])
+        for field in ("binding", "reply_to_event_id", "target", "content"):
+            self.assertEqual(first[1][field], second[1][field])
+        self.assertFalse(self.phone.lookups)
+        self.reply.assert_called_once()
+
+    def test_revoked_event_grant_cancels_confirmed_queue_retries(self):
+        self.phone.add()
+        self.phone.outcome = PhoneError(429, "queue_full")
+        self.pump.step()
+        self.route.return_value = "new-grant"
+        self.phone.outcome = "sent"
+        self.due()
+        self.pump.step()
+        self.assertEqual(len(self.phone.posts), 1)
+        self.assertFalse(self.phone.lookups)
+        self.assertEqual(self.pump.db.execute("SELECT state FROM wn_inbox").fetchone()[0], "stale")
+        self.reply.assert_called_once()
+
+    def test_unsubmitted_attachment_restages_an_expired_phone_handle(self):
+        attempts = []
+
+        def transfer(*args, **kw):
+            attempts.append(kw["upload_id"])
+            if len(attempts) == 1:
+                self.uploaded(*args, **kw)
+                raise PhoneError(0, "transport")
+            if len(attempts) == 2:
+                raise PhoneError(410, "not_found")
+            return self.uploaded(*args, **kw)
+
+        self.phone.upload_media = transfer
+        self.stage_batch(self.attachment())
+        self.pump.step()
+        self.upload_done()
+        self.pump.step()
+        with self.pump.db:
+            self.pump.db.execute("UPDATE wn_media SET retry_at=0")
+        self.pump.step()
+        self.upload_done()
+        self.pump.step()
+        self.assertFalse(self.phone.posts)
+        self.pump.step()
+        self.upload_done()
+        self.pump.step()
+        self.assertEqual(attempts, [None, "u_" + "a" * 32, None])
+        self.assertEqual(len(self.phone.posts), 1)
+        self.assertEqual(self.phone.posts[0][1]["content"]["type"], "file")
+        self.reply.assert_called_once()
 
     def test_crash_in_agent_command_does_not_reinvoke(self):
         self.phone.add()

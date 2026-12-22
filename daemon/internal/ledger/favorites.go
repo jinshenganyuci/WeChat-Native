@@ -68,11 +68,96 @@ func authorizeFavorite(tx *sql.Tx, now time.Time, client string, b model.Binding
 	return auth, nil
 }
 
-// Check authorization at enqueue, at native dispatch, and before publication
-// or receipt commit. No SQLite transaction is held while the native peer works.
+// Legacy unsigned calls must still come from a native administrator DM.
 func (s *Store) AuthorizeFavorite(client string, b model.Binding, pin, origin, source string) (FavoriteAuthority, error) {
 	return transact(s, &b, func(tx *sql.Tx, now time.Time) (FavoriteAuthority, error) {
 		return authorizeFavorite(tx, now, client, b, pin, origin, source)
+	})
+}
+
+// The paired service signs the verified owner's action. No UI or agent
+// identifiers are accepted from the model. All fields except the memo are
+// single-line and validated before use. Missing text hashes the empty string.
+func favoriteMAC(secret []byte, b model.Binding, key string, q model.FavoriteQuery, a model.FavoriteAdd) string {
+	proof, origin, kind, op := q.FavoriteProof, q.OriginEventID, q.Kind, "query"
+	if key != "" {
+		proof, origin, kind, op = a.FavoriteProof, a.OriginEventID, a.Kind, "add"
+	}
+	body := sha256.Sum256([]byte(a.Text))
+	fields := []string{
+		"wn-favorites-v2", b.LedgerID, b.InstallationID, b.AccountID, strconv.FormatInt(b.Epoch, 10),
+		proof.OwnerID, strconv.FormatInt(proof.Timestamp, 10), op, key, origin, a.SourceEventID, kind,
+		q.Q, strconv.Itoa(q.Limit), q.Cursor, q.ID, hex.EncodeToString(body[:]), a.URL, a.Title,
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(strings.Join(fields, "\n")))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (p *DeliveryPolicy) favoriteAuthority(tx *sql.Tx, now time.Time, client string, b model.Binding, pin, key string,
+	q model.FavoriteQuery, a model.FavoriteAdd) (FavoriteAuthority, error) {
+	proof, origin := q.FavoriteProof, q.OriginEventID
+	if key != "" {
+		proof, origin = a.FavoriteProof, a.OriginEventID
+	}
+	if proof == (model.FavoriteProof{}) {
+		return authorizeFavorite(tx, now, client, b, pin, origin, a.SourceEventID)
+	}
+	if client != model.NativeClient || !digestPattern.MatchString(p.KeyHex) || pin != p.OwnerPin ||
+		!p.isOwner(b, proof.OwnerID) || proof.Timestamp < now.Unix()-300 || proof.Timestamp > now.Unix()+300 {
+		return FavoriteAuthority{}, model.ErrForbidden
+	}
+	secret, err := hex.DecodeString(p.KeyHex)
+	if err != nil || !hmac.Equal([]byte(proof.Signature), []byte(favoriteMAC(secret, b, key, q, a))) {
+		return FavoriteAuthority{}, model.ErrForbidden
+	}
+	ok, err := allowed(tx, client, b.Epoch, proof.OwnerID)
+	if err != nil {
+		return FavoriteAuthority{}, err
+	}
+	if !ok {
+		return FavoriteAuthority{}, model.ErrForbidden
+	}
+	// A group member's event must not acquire the owner's authority. Resolve
+	// both message IDs from the phone ledger, never from a quoted preview.
+	auth := FavoriteAuthority{Admin: proof.OwnerID}
+	var chat model.Target
+	for index, event := range []string{origin, a.SourceEventID} {
+		if event == "" {
+			continue
+		}
+		m, err := nativeEvent(tx, now, client, b, event)
+		if errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
+			return FavoriteAuthority{}, model.ErrForbidden
+		}
+		if err != nil {
+			return FavoriteAuthority{}, err
+		}
+		if m.SenderID != proof.OwnerID || (chat.ID != "" && m.Conversation != chat) {
+			return FavoriteAuthority{}, model.ErrForbidden
+		}
+		chat = m.Conversation
+		if index == 1 {
+			auth.Source = m
+		}
+	}
+	return auth, nil
+}
+
+// Recheck the full signed operation at each boundary, including after native
+// execution. Read deployment state before taking the SQLite transaction.
+func (s *Store) AuthorizeFavoriteRequest(client string, b model.Binding, pin, key string,
+	q model.FavoriteQuery, a model.FavoriteAdd) (FavoriteAuthority, error) {
+	if key == "" {
+		if !q.Valid() || a != (model.FavoriteAdd{}) {
+			return FavoriteAuthority{}, model.ErrInvalid
+		}
+	} else if !model.FavoriteKey(key) || !a.Valid() || q != (model.FavoriteQuery{}) {
+		return FavoriteAuthority{}, model.ErrInvalid
+	}
+	policy := s.delivery()
+	return transact(s, &b, func(tx *sql.Tx, now time.Time) (FavoriteAuthority, error) {
+		return policy.favoriteAuthority(tx, now, client, b, pin, key, q, a)
 	})
 }
 
@@ -83,7 +168,15 @@ type FavoriteClaim struct {
 	Add       bool
 }
 
-func favoriteDigest(input model.FavoriteAdd) [32]byte {
+func favoriteDigest(key string, input model.FavoriteAdd) [32]byte {
+	if input.OwnerID != "" {
+		// Re-signing after a timeout must recover the same claim. Different
+		// signed keys represent intentional, independent owner operations.
+		input.Timestamp, input.Signature = 0, ""
+		data, _ := json.Marshal([]any{"wn-favorites-v2", key, input})
+		return sha256.Sum256(data)
+	}
+	// Preserve the exact digest of old private-event claims across upgrades.
 	data, _ := json.Marshal(input)
 	return sha256.Sum256(data)
 }
@@ -123,9 +216,10 @@ func (s *Store) ClaimFavorite(client string, b model.Binding, pin, key string, i
 	if !input.Valid() || !model.FavoriteKey(key) {
 		return FavoriteClaim{}, model.ErrInvalid
 	}
-	digest := favoriteDigest(input)
+	digest := favoriteDigest(key, input)
+	policy := s.delivery()
 	return transact(s, &b, func(tx *sql.Tx, now time.Time) (FavoriteClaim, error) {
-		auth, err := authorizeFavorite(tx, now, client, b, pin, input.OriginEventID, input.SourceEventID)
+		auth, err := policy.favoriteAuthority(tx, now, client, b, pin, key, model.FavoriteQuery{}, input)
 		if err != nil {
 			return FavoriteClaim{}, err
 		}
@@ -138,8 +232,8 @@ func (s *Store) ClaimFavorite(client string, b model.Binding, pin, key string, i
 			}
 			claim.ID = existing.ID
 		case errors.Is(err, sql.ErrNoRows):
-			// The digest includes the origin and full canonical request. Changing
-			// the HTTP key cannot grant a second permit for the same operation.
+			// Older clients have no signature to attest to a separate operation,
+			// so their digest still coalesces equal writes across different keys.
 			result, err := tx.Exec(`INSERT INTO favorite_claims(client,installation,account,idem,epoch,digest)
 				SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS (
 					SELECT 1 FROM favorite_claims WHERE client=?1 AND installation=?2
@@ -169,9 +263,10 @@ func (s *Store) RecordFavorite(client string, b model.Binding, pin, key string, 
 	if !input.Valid() || !model.FavoriteKey(key) || !receipt.Valid() || receipt.Binding != b {
 		return model.FavoriteReceipt{}, model.ErrInvalid
 	}
-	digest := favoriteDigest(input)
+	digest := favoriteDigest(key, input)
+	policy := s.delivery()
 	return transact(s, &b, func(tx *sql.Tx, now time.Time) (model.FavoriteReceipt, error) {
-		if _, err := authorizeFavorite(tx, now, client, b, pin, input.OriginEventID, input.SourceEventID); err != nil {
+		if _, err := policy.favoriteAuthority(tx, now, client, b, pin, key, model.FavoriteQuery{}, input); err != nil {
 			return model.FavoriteReceipt{}, err
 		}
 		existing, err := lookupFavorite(tx, client, b, key)

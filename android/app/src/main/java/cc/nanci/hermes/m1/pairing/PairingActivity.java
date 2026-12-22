@@ -375,7 +375,8 @@ public final class PairingActivity extends Activity {
         String shownMarker = response.marker;
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("开启主动外发授权？")
-                .setMessage("你在 Hermes 的默认智能体可以直接给微信好友和群发送消息、文件和群内提醒。"
+                .setMessage("你可以在 Hermes 默认智能体、管理员微信私聊或群聊中，直接让助手给好友和群发送消息、文件和群内提醒。"
+                        + "助手也能在原群回复你。"
                         + "你创建的定时任务也能根据执行结果选择收件人并自动发送。"
                         + "可以在此关闭外发授权，已经开始发送的消息可能仍会送达。")
                 .setNegativeButton("取消", null)

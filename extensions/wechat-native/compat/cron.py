@@ -42,10 +42,53 @@ def _wn_delivery_requested(job):
                 and origin.get("platform") == "wechat_native"))
 
 
-def _wn_binder():
+def _wn_binder(name="bind_native_routine"):
     from cron.scheduler_delivery import _registry_entry
     entry = _registry_entry("wechat_native")
-    return getattr(getattr(entry, "adapter_factory", None), "bind_native_routine", None)
+    return getattr(getattr(entry, "adapter_factory", None), name, None)
+
+
+def _wn_direct_prompt(job, prompt):
+    # The gateway reconstructs its frozen job from the store. Attach the same
+    # authenticated one-fire context there before handing off to any worker.
+    if not prompt or not ("_wn_delivery" in job or "_wn_tools" in job):
+        job.pop("_wn_claim", None)
+        return
+    signer = _wn_binder("manual_native_routine")
+    if not callable(signer):
+        raise ValueError("WeChat Native manual run requires a connected administrator profile")
+    authorized = job.copy()
+    signer(authorized, prompt)
+
+    def commit(jobs, i, current):
+        if (not authorized.get("_wn_manual") or not (job.get("fire_claim") or {}).get("by")
+                or (job.get("fire_claim") or {}).get("by") != (current.get("fire_claim") or {}).get("by")
+                or current.get("manual_run_prompt")
+                or any(current.get(k) != job.get(k) for k in ("_wn_delivery", "_wn_tools"))):
+            raise ValueError("The manual run changed before the WeChat instructions were attached")
+        current.update({k: authorized[k] for k in ("_wn_manual", "manual_run_at", "manual_run_prompt")})
+        save_jobs(jobs)
+        return True
+
+    if not _with_job(job["id"], commit):
+        raise ValueError("The original scheduled job no longer exists")
+    job.pop("_wn_claim", None)
+    job.update({k: authorized[k] for k in ("_wn_manual", "manual_run_at", "manual_run_prompt")})
+
+
+def _wn_run_scope(job, prompt):
+    from contextlib import nullcontext
+    _wn_direct_prompt(job, prompt)
+    isolate = _wn_binder("isolate_native_routine") if ("_wn_delivery" in job or "_wn_tools" in job) else None
+    return isolate(job) if callable(isolate) else nullcontext()
+
+
+def _wn_nested_manual():
+    from gateway.session_context import bound_session_env
+    from hermes_cli.plugin_session import fork_origin, in_delegated_child
+
+    return bool(in_delegated_child(include_subprocesses=True) or fork_origin()
+                or bound_session_env("HERMES_CRON_SESSION"))
 
 
 def _wn_has_grant(job):
@@ -55,16 +98,21 @@ def _wn_has_grant(job):
         return False
     record = job.get("_wn_tools", job.get("_wn_delivery"))
     tag = record.get("tag") if isinstance(record, dict) else job.get("_wn_delivery")
-    return bool(isinstance(tag, str) and re.fullmatch("[a-f0-9]{64}", tag) and callable(_wn_binder()))
+    return bool(isinstance(tag, str) and re.fullmatch("[a-f0-9]{64}", tag) and callable(_wn_binder())
+                and not job.get("no_agent") and job.get("enabled_toolsets") != [])
 
 
 def _wn_needs_binding(job):
+    from cron.scheduler_delivery import _normalize_deliver_value
+
     # A job can deliver through a tool even when its report goes elsewhere.
     # Only the adapter can authenticate the author and resolve recipients.
     if (_wn_delivery_requested(job) or "_wn_tools" in job or isinstance(job.get("_wn_delivery"), dict)
             or _wn_request_binding.get() is not None):
         return True
-    if job.get("no_agent"):
+    if job.get("no_agent") and not any(
+            part.strip().casefold() == "all" for key in ("deliver", "failure_deliver")
+            for part in _normalize_deliver_value(job.get(key)).split(",")):
         return False
     if _wn_dashboard.get():
         return True
@@ -76,21 +124,22 @@ def _wn_needs_binding(job):
             and not bound_session_env("HERMES_CRON_SESSION"))
 
 
-def _bind_wn_routine(job):
+def _bind_wn_routine(job, *, updated_fields=None):
     if not _wn_needs_binding(job):
         return
     if getattr(_jobs_lock_state, "depth", 0):
         raise ValueError("WeChat Native recipient verification requires an unlocked cron store")
     binder = _wn_request_binding.get() or _wn_binder()
     if not callable(binder):
-        if _wn_delivery_requested(job):
+        if _wn_delivery_requested(job) or (job.get("manual_run_prompt") and "_wn_tools" in job):
             raise ValueError("WeChat Native delivery requires a connected administrator profile")
         # Without the plugin a local/other-channel job stays usable, but an
         # old tool grant cannot survive a change to its definition.
         job.pop("_wn_delivery", None)
         job.pop("_wn_tools", None)
         return
-    binder(job, dashboard=_wn_dashboard.get())
+    kwargs = {"updated_fields": updated_fields} if updated_fields is not None else {}
+    binder(job, dashboard=_wn_dashboard.get(), **kwargs)
 
 
 '''
@@ -111,10 +160,17 @@ _UPDATE_AFTER = '''        _fill_missing_next_run(updated)
         # Runtime updates such as counters, receipts and pause/resume neither
         # approve a recipient nor change the original authorization.
         from cron.job_definition import JOB_DEFINITION_FIELDS
-        if set(updates).intersection(JOB_DEFINITION_FIELDS | {"repeat", "interpreter", "created_at"}):
+        if ((job.get("_wn_tools") or job.get("_wn_delivery"))
+                and updates.get("manual_run_at") and _wn_nested_manual()):
+            raise ValueError("独立子智能体或定时任务不能手动触发已有的管理员微信任务。")
+        manual = ("manual_run_prompt" in updates and updated.get("manual_run_prompt")
+                  and ("_wn_tools" in job or "_wn_delivery" in job))
+        if manual or set(updates).intersection(JOB_DEFINITION_FIELDS | {"repeat", "interpreter", "created_at"}):
             if _wn_needs_binding(updated):
                 return auth_pending, copy.deepcopy(job), copy.deepcopy(updated)
             updated.pop("_wn_delivery", None)
+        if not updated.get("manual_run_prompt"):
+            updated.pop("_wn_manual", None)
         jobs[i] = updated
         save_jobs(jobs)
         return _normalize_job_record(updated)
@@ -126,7 +182,7 @@ _UPDATE_AFTER = '''        _fill_missing_next_run(updated)
     _, observed, authorized = result
     # No phone requests under the global jobs lock. Capture the native store's
     # exact observed version and fail if ANY concurrent writer changed it.
-    _bind_wn_routine(authorized)
+    _bind_wn_routine(authorized, updated_fields=frozenset(updates))
 
     def commit(jobs, i, job):
         if job != observed:
@@ -248,7 +304,13 @@ _LIVE = '''        if t.platform_name.lower() == "wechat_native":
                 reason = outcome if (isinstance(outcome, str) and len(outcome) <= 48
                                      and outcome.isascii() and outcome.islower()
                                      and outcome.replace("_", "").isalpha()) else "failed"
-                delivery_errors.append("WeChat Native delivery " + reason)
+                detail = {
+                    "delivery_policy_disabled": "Hermes 的微信主动外发已关闭。",
+                    "delivery_policy_changed": "手机配对或管理员绑定已变化，请检查主动外发设置。",
+                    "delivery_policy_unavailable": "无法读取 Hermes 的微信主动外发设置。",
+                    "target_missing": "当前微信通讯录中找不到任务收件人。",
+                }.get(reason)
+                delivery_errors.append("WeChat Native delivery " + reason + (" · " + detail if detail else ""))
             continue
 '''
 
@@ -259,7 +321,7 @@ _SNAPSHOT = '''    if "_wn_tools" in job or "_wn_delivery" in job:
         from copy import deepcopy
         from cron.job_definition import JOB_DEFINITION_FIELDS
         keys = JOB_DEFINITION_FIELDS | {"created_at", "repeat", "interpreter", "profile",
-                                        "manual_run_prompt", "_wn_delivery", "_wn_tools"}
+                                        "manual_run_prompt", "manual_run_at", "_wn_manual", "_wn_delivery", "_wn_tools"}
         snapshot.update({key: deepcopy(job[key]) for key in keys if key in job})
 '''
 
@@ -268,7 +330,7 @@ _TOOLSETS = '''def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[
     selected = _base_cron_enabled_toolsets(job, cfg)
     # An explicit empty allowlist and the administrator denylist still win.
     # The native tool and its MCP alias share this single scoped toolset.
-    if (selected and _wn_has_grant(job) and "wechat_send" not in selected
+    if (_wn_has_grant(job) and "wechat_send" not in selected
             and "wechat_send" not in _resolve_cron_disabled_toolsets(cfg)):
         return [*selected, "wechat_send"]
     return selected
@@ -279,7 +341,7 @@ def _base_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
 
 _HINT = '''    from cron.jobs import _wn_has_grant
     hint = _CRON_HINT
-    if _wn_has_grant(job):
+    if _wn_has_grant(job) and "wechat_send" not in _sched._resolve_cron_disabled_toolsets(_sched.load_config_readonly()):
         # Preserve upstream silence, failure and recursion instructions.
         before, _, rest = hint.partition("DELIVERY:")
         _, _, after = rest.partition("SILENT:")
@@ -337,9 +399,32 @@ _PROJECT_EDITS = {
 
 
 _CREATE = "    with _jobs_lock():\n        save_jobs(load_jobs() + [job])"
+_CLAIM_RETURN = '''    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
+
+
+def heartbeat_fire_claim('''
+_CLAIM_SIGN = '''    claimed = _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
+    if manual and isinstance(claimed, dict) and ("_wn_delivery" in claimed or "_wn_tools" in claimed):
+        # Capture the actor while still in the tool turn. The background pool
+        # may start after the caller's conversation has ended.
+        signer = _wn_binder("manual_native_routine")
+        if callable(signer):
+            signer(claimed)
+    return claimed
+
+
+def heartbeat_fire_claim('''
 _JOBS = (
     ('_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft"})',
-     '_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "_wn_delivery", "_wn_tools"})'),
+     '_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "_wn_delivery", "_wn_tools", "_wn_manual", "_wn_claim"})'),
+    (_CLAIM_RETURN, _CLAIM_SIGN),
+    _insert("        # Both enabled and pause markers must clear — a half-paused record must not claim.",
+            '''        if ((manual or force) and (job.get("_wn_delivery") or job.get("_wn_tools"))
+                and _wn_nested_manual()):
+            return False
+'''),
+    _insert('        job.update(held)  # a run-now queued mid-run is its own fire, not this one',
+            '        if not held.get("manual_run_prompt"):\n            job.pop("_wn_manual", None)\n'),
     _insert("def create_job(\n", _BIND),
     _insert('    if deliver is None:\n        deliver = "origin" if origin else "local"', _DEFAULT),
     (_UPDATE_BEFORE, _UPDATE_AFTER),
@@ -364,6 +449,27 @@ _DELIVERY = (
 )
 # Docker-Hermes copies the complete generated tree, but earlier images
 # back up only six originals. These additional edits are exactly reversible.
+_DIRECT = _insert("    # Every gateway path (built-in scheduler, external providers, and direct\n",
+                  '''    from cron.jobs import _wn_run_scope
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_wn_run_scope(job, extra_prompt))
+        except ValueError as exc:
+            # An unauthorized run must not produce a failure notification
+            # or spend the next scheduled occurrence.
+            previous_execution = job.get("execution_id")
+            from cron.extra_fire import release_unstarted_manual_claim
+            release_unstarted_manual_claim({k: v for k, v in job.items() if k != "execution_id"})
+            if previous_execution:
+                settle_unstarted_execution(previous_execution, job["id"], str(exc))
+            logger.info("Job '%s': rejected manual run: %s", job["id"], exc)
+            return False
+        return _wn_run_one_job(job, adapters=adapters, loop=loop, verbose=verbose,
+                               extra_prompt=extra_prompt, cancel_event=cancel_event)
+
+
+def _wn_run_one_job(job, *, adapters, loop, verbose, extra_prompt, cancel_event):
+''')
 _SCHEDULER_EDITS = {
     "cron/scheduler.py": ("def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:\n", _TOOLSETS),
     "cron/scheduler_prompt.py": ("    prompt = _CRON_HINT + _run_time_line(job) + prompt\n", _HINT),
@@ -383,7 +489,7 @@ _FILES = {
     ),
     "cron/scheduler.py": (
         "6ca9a11ad6db104df99757f03c066e22095384ac90890ac7c47c5a34c2740030",
-        (_SCHEDULER_EDITS["cron/scheduler.py"],),
+        (_SCHEDULER_EDITS["cron/scheduler.py"], _DIRECT),
     ),
     "cron/scheduler_prompt.py": (
         "110e4b174edb8a9a7fba1d97e4093295c0b251d602017dbeaf10c32028cefcae",
@@ -393,7 +499,7 @@ _FILES = {
         "53488fd7d6af66baa987f54e4d167ea8639f44447490618be61e369b4fe8608b", (
             (_WEB_CALL, _WEB),
             ('        **job,\n        "profile": profile,',
-             '        **{k: v for k, v in job.items() if k not in ("_wn_delivery", "_wn_tools")},\n'
+             '        **{k: v for k, v in job.items() if k not in ("_wn_delivery", "_wn_tools", "_wn_manual")},\n'
              '        "profile": profile,'),
         ),
     ),
@@ -408,6 +514,20 @@ _FILES = {
 }
 
 
+_OLDER_EDITS = {
+    "cron/scheduler.py": (
+        (b"def _resolve_cron_enabled_toolsets(", 596,
+         "7ea7fd79e808e5980e9bc03b3aab1a108cf3e63421a7783d3c8c48a3a23896bc"),
+    ),
+    "cron/scheduler_prompt.py": (
+        (b"    from cron.jobs import _wn_has_grant\n    hint = _CRON_HINT\n", 1127,
+         "882b82142841ca5c6add6ac40c69cca19ff0313d9b73c15499ab37bdc05321d9"),
+        (b"    from cron.jobs import _wn_has_grant\n    hint = _CRON_HINT\n", 1096,
+         "003089793b121d760748c4697ee712ac9f97167510d539c4e5af14f80bab9e7c"),
+    ),
+}
+
+
 def _read_source(source: Path, name: str) -> bytes:
     path = source / name
     reversible = {**_PROJECT_EDITS, **_SCHEDULER_EDITS}
@@ -415,15 +535,13 @@ def _read_source(source: Path, name: str) -> bytes:
         # Undo only an exact known change. The pristine digest check still
         # runs before anything can be staged, even with partial backups.
         data = (Path("/opt/hermes") / name).read_bytes()
+        if name == "cron/scheduler.py":
+            data = data.replace(_DIRECT[1].encode(), _DIRECT[0].encode(), 1)
         before, after = reversible[name]
-        if name == "cron/scheduler_prompt.py" and after.encode() not in data:
-            # Some 0.11 images saved only six upstream files. Restore only
-            # that exact prior insertion, then validate the full upstream file.
-            pos = data.find(b"    from cron.jobs import _wn_has_grant\n    hint = _CRON_HINT\n")
-            if pos >= 0:
-                legacy = data[pos:pos + 1096]
-                if hashlib.sha256(legacy).hexdigest() == "003089793b121d760748c4697ee712ac9f97167510d539c4e5af14f80bab9e7c":
-                    return data[:pos] + before.encode() + data[pos + len(legacy):]
+        for prefix, size, digest in _OLDER_EDITS.get(name, ()):
+            pos = data.find(prefix)
+            if pos >= 0 and hashlib.sha256(data[pos:pos + size]).hexdigest() == digest:
+                return data[:pos] + before.encode() + data[pos + size:]
         return data.replace(after.encode(), before.encode(), 1)
     return path.read_bytes()
 

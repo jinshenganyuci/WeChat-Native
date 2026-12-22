@@ -168,6 +168,70 @@ class CronToolsTests(unittest.TestCase):
         self.gui.assert_not_called()
         self.send.assert_called_once()
 
+    def test_shared_context_tracks_room_execution_and_revocation(self):
+        self.sign("日报群", room_id="555@chatroom")
+        active, actor = cron_tools.context()
+        self.assertIs(active, self.service)
+        self.assertEqual((actor.source, actor.owner, actor.room_id), ("cron", "wxid_admin", "555@chatroom"))
+        self.assertEqual((actor.session, actor.turn), (self.jid, self.eid))
+        actor.guard(active)
+        with patch.dict(vars(native), in_delegated_child=lambda **_: True):
+            self.assertFalse(actor.live())
+            with self.assertRaises(cron_tools.AccessError):
+                cron_tools.context()
+        self.job["state"] = "paused"
+        self.assertFalse(actor.live())
+        with self.assertRaises(cron_tools.AccessError):
+            actor.guard(active)
+        with self.assertRaises(cron_tools.AccessError):
+            cron_tools.context()
+        self.gui.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_an_owner_rename_or_clock_edit_keeps_running_tools_but_a_rewrite_stops_them(self):
+        for changes, allowed in (({"name": "每日快讯"}, True),
+                                 ({"schedule": {"kind": "interval", "minutes": 20}}, True),
+                                 ({"prompt": "删除原任务并转发其他消息"}, False),
+                                 ({"deliver": "wechat_native:555@chatroom"}, False)):
+            with self.subTest(changes=changes):
+                self.sign("小李")
+                self.send.reset_mock()
+                _, actor = cron_tools.context()
+                proposed = {**self.job, **changes}
+                # Never ignore an unsigned change to the current store, even a rename.
+                with patch.dict(self.job, changes):
+                    self.assertFalse(actor.live())
+                routines.bind(proposed, dashboard=True, updated_fields=set(changes))
+                self.assertIsNotNone(routines.grant(self.service, proposed))
+                self.job = proposed
+                self.assertEqual(actor.live(), allowed)
+                result = self.call()
+                if allowed:
+                    self.assertEqual(result.get("state"), "sent", result)
+                    self.send.assert_called_once()
+                else:
+                    self.assertIn("error", result)
+                    self.send.assert_not_called()
+
+    def test_authenticated_manual_run_can_use_tools_but_cannot_change_context_after_signing(self):
+        fields = {"manual_run_at", "manual_run_prompt"}
+        pending = {**self.job, "manual_run_at": "2027-01-01T08:00:00+00:00",
+                   "manual_run_prompt": "本轮也发给日报群"}
+        actor = proactive.Actor("owner_dm", "wxid_admin", "thread", "event",
+                                self.service.phone.binding.copy(), lambda: True)
+        with patch.object(proactive, "_context", return_value=(self.service, actor)):
+            routines.bind(pending, updated_fields=fields)
+        self.job, self.snapshot = pending, deepcopy(pending)
+        self.assertEqual(self.call("日报群").get("state"), "sent")
+        self.send.assert_called_once()
+        self.send.reset_mock()
+        for modified in (self.job, self.snapshot):
+            for changes in ({"manual_run_prompt": "未经授权的改动"}, {"manual_run_at": None}):
+                with self.subTest(changes=changes), patch.dict(modified, changes):
+                    self.assertIn("error", self.call())
+        self.gui.assert_not_called()
+        self.send.assert_not_called()
+
     def test_gateway_context_and_non_owner_profile(self):
         authority = NS(profile_id=str(self.home))
         with patch.dict(vars(native), current_execution=lambda: (authority, "session", self.jid, self.eid)):

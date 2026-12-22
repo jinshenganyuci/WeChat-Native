@@ -37,17 +37,18 @@ public final class NativeFavoriteMessageTest {
 
     private static boolean matches(Data data, int kind) throws Exception {
         return NativeFavoriteMessage.matchesPayload(Data.class, data, Record.class, Source.class, Media.class,
-                kind, TEXT, ADMIN, SELF, SERVER);
+                kind, TEXT, ADMIN, ADMIN, SELF, SERVER);
     }
 
-    @Test public void onlyPrivateSourceAndSupportedNativeKindsAreAdmitted() {
-        assertTrue(NativeFavoriteMessage.privateSource(SELF, ADMIN, ADMIN));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, ADMIN, "wxid_other"));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, SELF, SELF));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, "456@chatroom", ADMIN));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, "456@chatroom", "456@chatroom"));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, "filehelper", "filehelper"));
-        assertFalse(NativeFavoriteMessage.privateSource(SELF, ADMIN, null));
+    @Test public void onlyOwnerSourceAndSupportedNativeKindsAreAdmitted() {
+        assertTrue(NativeFavoriteMessage.validSource(SELF, ADMIN, ADMIN));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, ADMIN, "wxid_other"));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, SELF, SELF));
+        assertTrue(NativeFavoriteMessage.validSource(SELF, "456@chatroom", ADMIN));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, "456@chatroom", "456@chatroom"));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, "456@chatroom", SELF));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, "filehelper", "filehelper"));
+        assertFalse(NativeFavoriteMessage.validSource(SELF, ADMIN, null));
         assertEquals(1, NativeFavoriteMessage.favoriteType(1, "text"));
         assertEquals(2, NativeFavoriteMessage.favoriteType(3, "image"));
         assertEquals(3, NativeFavoriteMessage.favoriteType(34, "voice"));
@@ -60,6 +61,28 @@ public final class NativeFavoriteMessageTest {
         assertEquals(0, NativeFavoriteMessage.favoriteType(47, "native_gif"));
         assertEquals(0, NativeFavoriteMessage.favoriteType(0x31000031, "quote"));
         assertEquals(0, NativeFavoriteMessage.favoriteType(10000, "text"));
+    }
+
+    private static boolean room(Data data) throws Exception {
+        return NativeFavoriteMessage.matchesPayload(Data.class, data, Record.class, Source.class, Media.class,
+                1, TEXT, "456@chatroom", ADMIN, SELF, SERVER);
+    }
+
+    @Test public void roomPayloadMustMatchOwnerAndOriginalMessage() throws Exception {
+        Data data = new Data();
+        data.a.d.d = 2;
+        data.a.d.h = "456@chatroom";
+        assertTrue(room(data));
+        data.a.d.f = "wxid_other";
+        assertFalse(room(data));
+        data.a.d.f = ADMIN;
+        data.a.d.h = "other@chatroom";
+        assertFalse(room(data));
+        data.a.d.h = SELF;
+        data.a.d.f = "456@chatroom";
+        assertTrue(room(data));
+        data.a.d.m = Long.toString(SERVER - 1);
+        assertFalse(room(data));
     }
 
     @Test public void textAndNativeSourcesMustMatchTheVerifiedRow() throws Exception {

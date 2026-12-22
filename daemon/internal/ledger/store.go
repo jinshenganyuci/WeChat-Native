@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -25,6 +26,7 @@ type Store struct {
 	db             *sql.DB
 	lock           *os.File
 	now            func() time.Time
+	deliveryMu     sync.RWMutex
 	deliveryPolicy func() DeliveryPolicy
 }
 

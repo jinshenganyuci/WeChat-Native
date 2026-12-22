@@ -12,6 +12,7 @@ from fastapi import FastAPI
 
 from wechat_native.dashboard import plugin_api
 from _wn_dashboard.hermes import dispatch
+from _wn_dashboard.core.access import AccessError
 
 
 class DeliveryPolicyTests(unittest.IsolatedAsyncioTestCase):
@@ -92,6 +93,21 @@ class DeliveryPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.allowed(), allowed)
                 self.assertEqual((await self.post(original, True)).json()["detail"], "delivery_policy_fixed")
         self.assertTrue(self.allowed())
+
+    async def test_distinguish_disabled_policy_configuration_errors_and_replaced_binding(self):
+        await self.post(await self.get(), False)
+        with self.assertRaisesRegex(AccessError, "主动外发已关闭"):
+            dispatch.require_target(self.owner, "test@chatroom", service=self.service)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="typo"):
+            with self.assertRaisesRegex(AccessError, "配置无效"):
+                dispatch.require_target(self.owner, "test@chatroom", service=self.service)
+        self.session = "another-binding"
+        with self.assertRaisesRegex(AccessError, "之前的配对"):
+            dispatch.require_target(self.owner, "test@chatroom", service=self.service)
+        self.policy_path.write_text("{")
+        with self.assertRaisesRegex(AccessError, "设置文件"):
+            dispatch.require_target(self.owner, "test@chatroom", service=self.service)
+        dispatch.require_target(self.owner, "filehelper", service=self.service)
 
     async def test_old_tab_and_active_check_for_full_binding_and_current_owner_grant(self):
         result = await self.post(await self.get(), True)

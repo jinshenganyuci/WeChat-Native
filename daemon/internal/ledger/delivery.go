@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,23 +18,29 @@ import (
 // Only the local phone can opt into external delivery.
 type DeliveryPolicy struct {
 	OwnerPin               string
+	ActivePair             string // Local lease, never included in a hook request.
 	KeyHex                 string
 	AllowExternal          bool
 	AllowOwnerRoomReplies  bool
 	AllowProactiveExternal bool
 }
 
-// ConfigureDelivery is installed once before the daemon starts serving.
+// ConfigureDelivery installs the callback used to read the local policy.
 // Re-read it *outside* each SQLite transaction, including Prepare and Permit.
 func (s *Store) ConfigureDelivery(load func() DeliveryPolicy) {
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
 	s.deliveryPolicy = load
 }
 
 func (s *Store) delivery() *DeliveryPolicy {
-	if s.deliveryPolicy == nil {
+	s.deliveryMu.RLock()
+	load := s.deliveryPolicy
+	s.deliveryMu.RUnlock()
+	if load == nil {
 		return &DeliveryPolicy{}
 	}
-	p := s.deliveryPolicy()
+	p := load()
 	return &p
 }
 
@@ -77,8 +84,25 @@ func deliveryMAC(secret []byte, key string, r model.ActionRequest) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// ownerRoomEvent binds the sender to a locally verified incoming room event.
+// A room ID, an imported message without a locator, or a quoted sender is not
+// proof of the administrator's identity.
+func (p *DeliveryPolicy) ownerRoomEvent(tx *sql.Tx, now time.Time, client string, b model.Binding, eventID string) (model.Inbound, error) {
+	m, err := nativeEvent(tx, now, client, b, eventID)
+	if errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
+		return model.Inbound{}, model.ErrForbidden
+	}
+	if err != nil {
+		return model.Inbound{}, err
+	}
+	if m.Conversation.Type != "room" || !p.isOwner(b, m.SenderID) {
+		return model.Inbound{}, model.ErrForbidden
+	}
+	return m, nil
+}
+
 // The channel signer attests to the authenticated WebUI action or an owner-created
-// cron occurrence. A DM also needs independent proof from the phone inbox.
+// cron occurrence. WeChat commands also need independent proof from the phone inbox.
 func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, key string, r model.ActionRequest) error {
 	d, target := r.Delivery, r.Target
 	if client != model.NativeClient || r.Action != "send" || r.ReplyToEventID != "" ||
@@ -108,6 +132,20 @@ func (p *DeliveryPolicy) authorizeDelivery(tx *sql.Tx, now time.Time, client, ke
 	switch d.Channel {
 	case "webui", "cron":
 		if d.OriginEventID != "" || !(d.Channel == "webui" && self && d.Confirmation == "" || digestPattern.MatchString(d.Confirmation)) {
+			return model.ErrForbidden
+		}
+		return nil
+	case "owner_room":
+		if !deliveryEvent.MatchString(d.OriginEventID) || !digestPattern.MatchString(d.Confirmation) {
+			return model.ErrForbidden
+		}
+		// The signed target may differ from the originating room. Only the
+		// verified sender authorizes this action, never the rest of that room.
+		origin, err := p.ownerRoomEvent(tx, now, client, r.Binding, d.OriginEventID)
+		if err != nil {
+			return err
+		}
+		if origin.SenderID != d.OwnerID {
 			return model.ErrForbidden
 		}
 		return nil

@@ -13,9 +13,12 @@ _TOOLS = mcp_server._TOOLS
 def _invoke(tool, args):
     # Authorize inside the request, using exactly the same live GUI / job checks as
     # the native tool. No identity, approval, or action comes from MCP arguments.
-    from . import proactive
+    from . import favorites, proactive
     try:
-        result = json.loads(proactive._tool(dict(args, action=tool["action"])))
+        if tool["action"] == "favorites":
+            result = json.loads(favorites._tool(args))
+        else:
+            result = json.loads(proactive._tool(dict(args, action=tool["action"])))
         if isinstance(result, dict):
             return result
     except Exception:

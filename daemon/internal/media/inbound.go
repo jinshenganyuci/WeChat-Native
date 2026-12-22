@@ -113,7 +113,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 				return nil
 			}
 		}
-		_, err := s.available(rows, b)
+		_, err := s.available(rows)
 		return err
 	})
 	if err != nil {
@@ -166,7 +166,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 			dst.f = f
 			rows[id] = record{declaration: d, Client: client, EventID: event,
 				Expires: s.now().UTC().Add(2 * time.Minute), Staging: true}
-			return s.save(rows)
+			return s.saveIndex(rows, true)
 		})
 	}
 	keep := false

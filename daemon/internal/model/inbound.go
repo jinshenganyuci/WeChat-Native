@@ -53,6 +53,8 @@ type Inbound struct {
 	MentionsVerified bool     `json:"mentions_verified"`
 	MentionsAll      bool     `json:"mentions_all"`
 	MentionsSelf     bool     `json:"mentions_self"`
+	OwnerFollowup    string   `json:"owner_followup,omitempty"`
+	CreatedMS        int64    `json:"created_ms,omitempty"` // Hook only, never published.
 
 	// Populated only by the phone ledger on an authorized media lookup.
 	MediaUntil time.Time `json:"-"`

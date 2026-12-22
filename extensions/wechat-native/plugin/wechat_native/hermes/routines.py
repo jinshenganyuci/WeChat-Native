@@ -1,7 +1,7 @@
 """Sign the owner's task definition. Its automatic routes and its tool actions are independent."""
 from __future__ import annotations
 
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -11,11 +11,12 @@ import re
 import sqlite3
 
 from . import dispatch
+from .delivery_policy import TARGET_POLICY_CODES, TargetPolicyError
 from .phone import PhoneError
 from ..core.access import AccessError
 from ..core.pump import _private
 from ..core.reminders import (
-    _AUTH, _DENIED, _SCOPE, _ROOM, _TOOLS, _json, requested_targets, targets, valid_target,
+    _AUTH, _DENIED, _ROOM, _TOOLS, _json, requested_targets, targets, valid_target,
 )
 from ..core.spool import Unsendable
 
@@ -24,6 +25,8 @@ _JOB_ID = re.compile(r"[a-f0-9]{12}")
 _TAG = re.compile(r"[a-f0-9]{64}")
 _OWNER_SCOPE = "owner-v2"
 _SOURCES = ("webui", "owner_dm", "owner_room", "mcp")
+_MANUAL = "_wn_manual"
+_CLOCK = {"name", "schedule", "schedule_display", "timezone", "catch_up", "jitter_seconds", "grace_minutes"}
 
 
 def _store_is_primary(service):
@@ -79,12 +82,12 @@ def _owner_record(key, tag, room_id):
     return record
 
 
-def _verify(service, job, owner):
+def _definition_grant(service, job, owner):
     """Return only authenticated authority. No prompt or user text selects its scope."""
     from ..compat.native import _normalize_deliver_value
 
     if (not _store_is_primary(service) or job.get("profile") not in (None, "", "default")
-            or (_AUTH in job) == (_TOOLS in job) or job.get("manual_run_prompt")):
+            or (_AUTH in job) == (_TOOLS in job)):
         return None
     routes = targets(_normalize_deliver_value(job.get("deliver")))
     failures = targets(_normalize_deliver_value(job.get("failure_deliver")))
@@ -117,6 +120,111 @@ def _verify(service, job, owner):
     return None
 
 
+def _action_definition(job):
+    """Fields that affect what an already claimed occurrence may do."""
+    from ..compat.native import JOB_DEFINITION_FIELDS, _normalize_job_record
+    normalized = _normalize_job_record(job)
+    fields = (JOB_DEFINITION_FIELDS - _CLOCK) | {"id", "created_at", "interpreter"}
+    return {key: normalized.get(key) for key in fields}
+
+
+def _manual_tag(service, owner, verified, job):
+    stamp, prompt = job.get("manual_run_at"), job.get("manual_run_prompt")
+    if not (isinstance(stamp, str) and stamp and isinstance(prompt, str) and prompt):
+        raise ValueError("缺少本次运行的时间或临时要求。")
+    material = ["routine-manual-v1", service.phone.binding, owner, verified.room_id,
+                _action_definition(job), stamp, prompt]
+    return dispatch.authorization_tag(service, _json(material))
+
+
+def manual_signer(job, prompt=None):
+    """Carry an authenticated manual claim across Hermes' asynchronous tool dispatch.
+
+    Only the private claimed copy receives the transition proof. It is consumed before
+    starting a worker. Neither the saved job nor the model receives it.
+    """
+    from ..compat.native import bound_session_env, fork_origin, get_job, in_delegated_child
+    from . import proactive
+    from .service import Service
+
+    proof = job.pop("_wn_claim", None)
+    try:
+        if prompt and proof:
+            if in_delegated_child(include_subprocesses=True) or fork_origin() or bound_session_env("HERMES_CRON_SESSION"):
+                raise AccessError(_DENIED)
+            service = Service()
+        else:
+            service, actor = proactive._context()
+            if actor.source not in _SOURCES:
+                raise AccessError(_DENIED)
+            actor.guard(service)
+        owner = dispatch.owner_id(service)
+        verified = grant(service, job)
+        fire_claim = job.get("fire_claim") or {}
+        claim, stamp = fire_claim.get("by"), fire_claim.get("at")
+        if not verified or not claim or not stamp:
+            raise AccessError(_DENIED)
+        tag = dispatch.authorization_tag(service, _json(["manual-claim-v1", verified.tag, claim]))
+        if not prompt:
+            job["_wn_claim"] = tag
+            return
+        current = get_job(job["id"])
+        if (not current or claim != (current.get("fire_claim") or {}).get("by")
+                or not still_authorized(service, job, verified, current)
+                or (proof and not hmac.compare_digest(proof, tag))):
+            raise AccessError(_DENIED)
+        job.update(manual_run_at=stamp, manual_run_prompt=prompt)
+        job[_MANUAL] = _manual_tag(service, owner, verified, job)
+    except (AccessError, proactive.Invalid, PhoneError, OSError, TypeError, ValueError):
+        if prompt:
+            raise ValueError("未核实此次临时要求的发起人或手动执行记录。") from None
+
+
+@contextmanager
+def isolate_execution(job):
+    """A scheduled occurrence has its own identity even when called from a live turn."""
+    from ..compat.native import bound_session_env, fork_origin, in_delegated_child
+    from ..compat.native import mask_session_context
+    from . import favorites, owner_room
+
+    if "_unstarted_undo" in job and (
+            in_delegated_child(include_subprocesses=True) or fork_origin()
+            or bound_session_env("HERMES_CRON_SESSION")):
+        raise ValueError("独立子智能体或定时任务不能手动触发已有的管理员微信任务。")
+    # The native async Cron tool copies the complete parent context. Clear
+    # inherited chat tickets for both direct delivery and the Cron tool path.
+    with mask_session_context():
+        room = owner_room.current.set(None)
+        dm = favorites._SCOPE.set(None)
+        try:
+            yield
+        finally:
+            favorites._SCOPE.reset(dm)
+            owner_room.current.reset(room)
+
+
+def _verify(service, job, owner):
+    verified = _definition_grant(service, job, owner)
+    if verified and job.get("manual_run_prompt"):
+        proof = job.get(_MANUAL)
+        if not (isinstance(proof, str) and _TAG.fullmatch(proof)
+                and hmac.compare_digest(proof, _manual_tag(service, owner, verified, job))):
+            return None
+    return verified
+
+
+def still_authorized(service, snapshot, verified, current):
+    """Validate both complete signatures before comparing the work, including the original room.
+
+    The scheduler removes single-run instructions after the run. The signed snapshot still
+    authenticates those exact instructions while its queued report is being delivered.
+    """
+    present = grant(service, current)
+    return bool(present and present.room_id == verified.room_id and (
+        present == verified or _action_definition(snapshot) == _action_definition(current))
+        and grant(service, snapshot) == verified)
+
+
 def grant(service, job):
     try:
         return _verify(service, job, dispatch.owner_id(service))
@@ -137,7 +245,7 @@ def authorized_targets(service, job):
     return frozenset(owner if ref == "owner" else ref for ref in verified.routes)
 
 
-def _canonical(service, owner, delivery, slots, known_ids, room_id):
+def _canonical(service, owner, delivery, slots, known_ids, room_id, verified_ids):
     """Resolve only explicit scheduler routes. Preserve other platforms and ordering."""
     from . import proactive
     lanes = delivery.split(",")
@@ -153,14 +261,14 @@ def _canonical(service, owner, delivery, slots, known_ids, room_id):
             # A previous save or create_direct already selected an ID. Never
             # redirect a stale ID to a different person's matching nickname.
             actual = ref
-            if not _address_is_current(service, actual, owner):
+            if ref not in verified_ids and not _address_is_current(service, actual, owner):
                 raise ValueError("已选的微信收件人不在当前通讯录中。")
         else:
             actual = proactive.resolve(service, owner, ref)["id"]
         if not valid_target(actual):
             raise ValueError("微信收件人 ID 无效。")
-        if not dispatch.sandbox_allows(owner, actual, service=service):
-            raise ValueError(_SCOPE)
+        if actual not in verified_ids:
+            dispatch.require_target(owner, actual, service=service)
         if actual in seen:
             lanes[index] = ""
         else:
@@ -170,7 +278,23 @@ def _canonical(service, owner, delivery, slots, known_ids, room_id):
     return ",".join(lane for lane in lanes if lane.strip()), seen
 
 
-def bind(job, *, dashboard=False, request=None):
+def _expand_all(delivery):
+    if any(target.strip().casefold() == "all" for target in delivery.split(",")):
+        return delivery + ",wechat_native:owner"
+    return delivery
+
+
+def _explicit_room(job, updated_fields):
+    from ..compat.native import _normalize_deliver_value
+    for key in {"deliver", "failure_deliver"}.intersection(updated_fields or ()):
+        value = _normalize_deliver_value(job.get(key))
+        if (any(slot.strip() == "origin" for slot in value.split(","))
+                or any(ref in ("current_room", "本群") for _, ref in requested_targets(value))):
+            return True
+    return False
+
+
+def bind(job, *, dashboard=False, request=None, updated_fields=None):
     """Authenticate the creator before granting tools. Called outside the store lock."""
     from ..compat.native import _normalize_deliver_value
     from . import proactive
@@ -196,7 +320,7 @@ def bind(job, *, dashboard=False, request=None):
             if actor.source not in _SOURCES:
                 raise AccessError(_DENIED)
             actor.guard(service)
-            if actor.source == "owner_room":
+            if actor.source == "owner_room" or (actor.source == "webui" and getattr(actor, "room_id", "")):
                 room_id = getattr(actor, "room_id", "")
                 if not isinstance(room_id, str) or not _ROOM.fullmatch(room_id):
                     raise AccessError(_DENIED)
@@ -205,15 +329,22 @@ def bind(job, *, dashboard=False, request=None):
         owner = dispatch.owner_id(service)
         if not _store_is_primary(service) or job.get("profile") not in (None, "", "default"):
             raise AccessError(_DENIED)
-    except (AccessError, proactive.Invalid, OSError, PhoneError):
+    except (AccessError, proactive.Invalid, OSError, PhoneError) as exc:
         if required:
+            if isinstance(exc, AccessError) and str(exc):
+                raise ValueError(str(exc)) from None
             raise ValueError(_DENIED) from None
         # Local jobs from unrelated profiles and unauthenticated turns can continue
         # without ever inheriting the primary user's WeChat credentials.
         return
 
+    # Stage changes so an unavailable optional integration cannot leave a
+    # partially-added recipient on a local or other-channel job.
+    saved, job = job, job.copy()
     try:
         known_ids = set()
+        verified_routes, verified_failures = set(), set()
+        verified = None
         if request is None and (_AUTH in job or _TOOLS in job):
             # Changing the clock from another chat must not silently retarget
             # current_room. Only a verified prior job proves its original room.
@@ -221,7 +352,21 @@ def bind(job, *, dashboard=False, request=None):
             previous = get_job(job["id"])
             if previous and (verified := grant(service, previous)):
                 known_ids.update(verified.routes + verified.failures)
-                room_id = verified.room_id
+                verified_routes.update(verified.routes)
+                verified_failures.update(verified.failures)
+                if not (room_id and _explicit_room(job, updated_fields)):
+                    room_id = verified.room_id
+        if job.get("manual_run_prompt") and "manual_run_prompt" in (updated_fields or ()):
+            # A transient instruction never grants an unsigned task access, nor
+            # does it change the signed definition used by future occurrences.
+            if (not verified or "manual_run_at" not in updated_fields
+                    or _definition_grant(service, job, owner) != verified):
+                raise ValueError("无法核实手动运行的原任务或附加要求。")
+            saved[_MANUAL] = _manual_tag(service, owner, verified, job)
+            return
+        # An explicit all is distinct from an implicit fallback for a missing
+        # origin. Persist the owner's route only after verifying the creator.
+        delivery, other = _expand_all(delivery), _expand_all(other)
         if room_id:
             # Native creates normally arrive with the default already expanded.
             # Updates and mixed route lists may still include literal origin.
@@ -231,22 +376,22 @@ def bind(job, *, dashboard=False, request=None):
 
             delivery = from_room(delivery if job.get("deliver") is not None else "origin")
             other = from_room(other)
-            slots, fail_slots = requested_targets(delivery), requested_targets(other)
         elif native_origin:
             raise ValueError("微信原会话不能作为未经核实的定时投递目标。")
+        slots, fail_slots = requested_targets(delivery), requested_targets(other)
         if request is not None or dashboard:
             # Dashboard selections and pre-resolved tool calls carry IDs.
             # A chat-authored route can still be a directory search by name.
             known_ids.update(ref for _, ref in slots + fail_slots)
         if slots:
-            job["deliver"], recipients = _canonical(service, owner, delivery, slots, known_ids, room_id)
+            job["deliver"], recipients = _canonical(service, owner, delivery, slots, known_ids, room_id, verified_routes)
             # A failure notification can contain internal details. Use the
             # scheduler's explicit override when supplied, never leak it to a
             # newly selected external chat by default.
             if not other and recipients != {owner}:
                 job["failure_deliver"] = "local"
         if fail_slots:
-            job["failure_deliver"], _ = _canonical(service, owner, other, fail_slots, known_ids, room_id)
+            job["failure_deliver"], _ = _canonical(service, owner, other, fail_slots, known_ids, room_id, verified_failures)
         if actor is not None:
             actor.guard(service)
         if dispatch.owner_id(service) != owner or not _store_is_primary(service):
@@ -257,12 +402,18 @@ def bind(job, *, dashboard=False, request=None):
         if key == _AUTH or not job.get("no_agent"):
             tag = _owner_tag(service, owner, key, room_id, job)
             job[key] = _owner_record(key, tag, room_id)
+            if job.get("manual_run_prompt") and not grant(service, job):
+                raise ValueError("本次手动运行的临时要求与已保存的任务不一致。")
+        saved.pop(_AUTH, None)
+        saved.pop(_TOOLS, None)
+        saved.update(job)
     except PhoneError:
         raise ValueError("无法核实微信收件人，请确认手机通道在线后重试。") from None
     except proactive.Invalid as exc:
         raise ValueError(str(exc)) from None
-    except AccessError:
-        raise ValueError(_DENIED) from None
+    except AccessError as exc:
+        if required:
+            raise ValueError(str(exc) or _DENIED) from None
 
 
 def _registration_pending(job_id):
@@ -378,8 +529,7 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
         if candidate not in lane:
             return "denied"
         actual = owner if candidate == "owner" else candidate
-        if not dispatch.sandbox_allows(owner, actual, service=service):
-            return "denied"
+        dispatch.require_target(owner, actual, service=service)
 
         def live():
             if (adapter.service is not service or adapter.halt is None or adapter.halt.is_set()
@@ -396,7 +546,7 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
                 row = get_status(execution_id)
                 if not row or row.get("status") != "delivering":
                     return False
-            return grant(service, current) == verified
+            return still_authorized(service, job, verified, current)
 
         if not live():
             return "denied"
@@ -420,13 +570,17 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
                      else f"routine-result-v2:{ident}:{execution_id}:{kind}:{actual}")
         result = dispatch.deliver(service, source="cron", target=actual, operation=operation,
                                   text=text, media=paths, confirmation=proof, live=live, timeout=160)
-        if result["state"] == "failed" and result.get("code") in dispatch._REASONS:
-            return result["code"]
+        code = result.get("code")
+        if ((result["state"] == "failed" and code in dispatch._REASONS)
+                or (result["state"] == "denied" and code in TARGET_POLICY_CODES)):
+            return code
         return result["state"]
-    except PhoneError:
-        return "offline"
+    except PhoneError as exc:
+        return exc.code if exc.code in dispatch._REASONS else "offline"
     except (Unsendable, FileNotFoundError, PermissionError):
         return "invalid_media"
+    except TargetPolicyError as exc:
+        return exc.code
     except AccessError:
         return "denied"
     except (OSError, KeyError, TypeError, AttributeError, ValueError, sqlite3.Error):

@@ -59,6 +59,12 @@ func TestMentionActionHTTPVocabulary(t *testing.T) {
 		base.lastRequest.Delivery.Channel != "cron" {
 		t.Fatal("cron mention lost ordered members")
 	}
+	roomEvent := strings.Repeat("c", 48)
+	fromRoom := strings.Replace(batch, `"channel":"cron"`, `"channel":"owner_room","origin_event_id":"`+roomEvent+`"`, 1)
+	check(t, h, request("POST", path, fromRoom), 202, "task")
+	if d := base.lastRequest.Delivery; d == nil || d.Channel != "owner_room" || d.OriginEventID != roomEvent || len(base.lastRequest.Content.MemberIDs) != 2 {
+		t.Fatal("owner room mention lost evidence or members")
+	}
 	for _, malformed := range []string{
 		`"member_ids":[]`,
 		`"member_ids":["wxid_member"]`,

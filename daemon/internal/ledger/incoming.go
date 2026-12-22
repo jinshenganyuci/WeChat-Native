@@ -15,6 +15,12 @@ func eligible(m model.Inbound) bool {
 	if m.Direction != "incoming" || !model.ValidPerson(m.SenderID) {
 		return false
 	}
+	if m.OwnerFollowup != "" {
+		// Shape only. A continuation needs a live native anchor in AcceptInbox.
+		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
+			nativeMessageID(m.MessageID) && nativeMessageID(m.OwnerFollowup) && m.MessageID != m.OwnerFollowup &&
+			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll && len(m.NativeMentions) == 0
+	}
 	switch m.Conversation.Type {
 	case "contact":
 		return m.Conversation.ID == m.SenderID && len(m.NativeMentions) == 0 && !m.MentionsSelf && !m.MentionsAll
@@ -71,7 +77,8 @@ func validQuote(q *model.Quoted) bool {
 func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m model.Inbound) (bool, error) {
 	localID := m.LocalID
 	m.LocalID = 0 // DB offsets are private to the phone.
-	if !eligible(m) {
+	m.CreatedMS = 0
+	if !eligible(m) || (m.OwnerFollowup != "" && localID <= 0) {
 		return false, nil
 	}
 	ok, err := allowed(tx, client, b.Epoch, m.SenderID)

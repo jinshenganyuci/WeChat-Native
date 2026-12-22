@@ -24,14 +24,47 @@ _ERRORS = {
     "media_too_large": "这个附件超过了接收大小限制，请压缩或拆分后再发。",
     "invalid_media": "这个附件未通过内容校验，无法读取。请重新发送原件。",
     "media_storage": "无法安全保存这个附件，请检查智能体的缓存目录和剩余空间。",
+    "media_cache_full": "手机的微信附件缓存名额已满，请在缓存释放后重试。",
+    "insufficient_storage": "手机可用存储空间不足，无法保存微信附件。",
+    "media_policy_unavailable": "Hermes 的附件大小策略未加载，无法安全下载附件。",
+    "cancelled": "本次附件读取已停止。",
+    "disabled": "当前设备连接已停用，无法读取微信附件。",
+    "unauthenticated": "手机连接认证失败，无法读取微信附件。",
+    "scope_denied": "当前配对未授权读取微信附件。",
+    "target_denied": "这条微信消息目前不允许读取附件。",
     "binding_mismatch": "手机账号绑定已变化，已停止读取附件。",
+    "ledger_mismatch": "手机事件记录已变化，无法读取这条消息的附件。",
     "unsupported_capability": "当前手机端尚未启用这种微信消息的处理能力。",
     "not_ready": "分身微信暂未就绪，请稍后再试。",
+    "wechat_not_ready": "手机微信未就绪，无法读取微信附件。",
+    "service_not_ready": "手机服务未就绪，无法读取微信附件。",
+    "transport": "与手机的连接中断，未能取回微信附件。",
+    "tls": "手机连接的证书验证失败，未能取回微信附件。",
 }
 _TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".tsv", ".log", ".json", ".jsonl",
                     ".yaml", ".yml", ".xml", ".toml", ".ini", ".cfg", ".rst"}
 _MAX_INLINE_BYTES = 100 * 1024
-_VOICE_UNAVAILABLE = "微信暂时无法转写这条语音，请改发文字。"
+_VOICE_ERRORS = {
+    "transcript_timeout": "微信语音转写超时，请改发文字或稍后重试。",
+    "transcript_unavailable": "微信未能识别这条语音，请改发文字。",
+    "transcript_source_unavailable": "这条语音已过期、不可访问或不存在，请重新发送语音。",
+    "invalid_transcript": "微信返回的语音转写内容无效，请改发文字。",
+    "invalid_response": "手机返回的语音转写结果无法校验。",
+    "cancelled": "当前会话或授权已变化，语音转写已停止。",
+    "disabled": "当前设备连接已停用，无法转写语音。",
+    "unauthenticated": "手机连接认证失败，无法转写语音。",
+    "scope_denied": "当前配对未授权微信语音转写。",
+    "target_denied": "这条微信语音目前不允许转写。",
+    "transport": "与手机的连接中断，未能取回语音转写结果。",
+    "binding_mismatch": "手机账号绑定已变化，语音转写已停止。",
+    "ledger_mismatch": "手机事件记录已变化，无法转写这条语音。",
+    "unsupported_capability": "手机端尚未启用微信语音转文字。",
+    "not_ready": "分身微信暂未就绪，无法转写语音。",
+    "wechat_not_ready": "手机微信离线，无法转写语音。",
+    "service_not_ready": "手机服务未就绪，无法转写语音。",
+    "queue_full": "手机任务队列已满，暂时无法转写语音。",
+    "tls": "手机连接的证书验证失败，未能取回语音转写结果。",
+}
 log = logging.getLogger("wechat_native")
 _CACHE = {"image": ("images", "image_cache"), "native_gif": ("images", "image_cache"),
           "file": ("documents", "document_cache"),
@@ -66,7 +99,7 @@ def _cache(home: Path, kind: str) -> Path:
     return directory
 
 
-def _fetch(phone, event, directory):
+def _fetch(phone, event, directory, allowed):
     # Only poll the same inbound object while WeChat is downloading it. No
     # outbound action or message submission is involved in this retry loop.
     # The first request can start one native download. Larger documents
@@ -75,6 +108,8 @@ def _fetch(phone, event, directory):
     delays = (1, 2, 4, 8, 8, 8, None) if large else (1, 2, 4, 8, None)
     started = time.monotonic()
     for delay in delays:
+        if allowed is not None and not allowed():
+            raise PhoneError(0, "cancelled")
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         try:
@@ -143,7 +178,7 @@ def _private_file(path, stage):
     return info.st_size
 
 
-def _attachment(phone, event, home, kind):
+def _attachment(phone, event, home, kind, allowed):
     from ..compat.native import MessageType, clean_attachment_filename
 
     cache = _cache(home, kind)
@@ -151,7 +186,7 @@ def _attachment(phone, event, home, kind):
     prefix = "wn_" + hashlib.sha256(scope).hexdigest()[:24] + "_"
     with TemporaryDirectory(prefix=prefix, dir=cache) as tmp:
         stage = Path(tmp)
-        media = _fetch(phone, event, stage)
+        media = _fetch(phone, event, stage, allowed)
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         if media.get("quality") in ("thumb", "thumbnail"):
@@ -185,6 +220,8 @@ def _attachment(phone, event, home, kind):
         # Publish flat in the routed cache so Hermes can expire it normally.
         # Linking cannot overwrite an existing event. The staging link goes
         # away on context exit. Keep the original name only as display data.
+        if allowed is not None and not allowed():
+            raise PhoneError(0, "cancelled")
         target = cache / (stage.name + path.suffix)
         os.link(path, target, follow_symlinks=False)
         return dict(text=text, message_type=message_type, media_urls=[str(target)],
@@ -219,6 +256,46 @@ def _quote(data):
     return dict(fields, reply_to_text=note)
 
 
+def _quoted_attachment(phone, event, home, allowed, resolve_quote):
+    """A preview is never a download grant. Ask the live pump for an authorized source."""
+    data = event["data"]
+    fields = _quote(data)
+    ref = data.get("quoted")
+    if (resolve_quote is None or allowed is None or not fields.get("reply_to_message_id")
+            or ref.get("available") is not True or not isinstance(ref.get("kind"), str)
+            or ref["kind"] not in _CACHE):
+        return fields
+    if not allowed():
+        raise PhoneError(0, "cancelled")
+    try:
+        original = resolve_quote()
+        if original is None:
+            fields["reply_to_text"] += " 没有找到同一会话中仍可访问的原件。"
+            return fields
+        attachment = _attachment(phone, original.event, home, ref["kind"], lambda: allowed() and original.allowed())
+    except PhoneError as exc:
+        if exc.code in ("binding_mismatch", "ledger_mismatch", "disabled") or (
+                exc.code == "cancelled" and not allowed()):
+            raise
+        fields["reply_to_text"] += " " + _ERRORS.get(exc.code, "暂时无法取回引用原件。")
+        return fields
+    except InboundError as exc:
+        fields["reply_to_text"] += " " + str(exc)
+        return fields
+    except (OSError, RuntimeError):
+        fields["reply_to_text"] += " " + _ERRORS["media_storage"]
+        return fields
+    except (KeyError, TypeError, ValueError, AttributeError):
+        fields["reply_to_text"] += " " + _ERRORS["invalid_media"]
+        return fields
+    # Keep the actual question instead of replacing it with an automatic
+    # image-description request. Quoted text files stay inert just like previews.
+    if attachment["media_text_inlined"][0]:
+        fields["text"] += "\n\n" + attachment["text"].replace("MEDIA:", "MEDIA：")
+    attachment.pop("text")
+    return {**fields, **attachment}
+
+
 def _voice_text(phone, event, allowed):
     from ..compat.native import inert_references, MessageType
 
@@ -226,9 +303,10 @@ def _voice_text(phone, event, allowed):
     try:
         text = phone.transcript(event, allowed=allowed)
     except PhoneError as exc:
+        code = exc.code if exc.code in _VOICE_ERRORS else "unknown"
         log.info("native_voice_transcript result=unavailable code=%s elapsed_ms=%d",
-                 exc.code, int((time.monotonic() - started) * 1000))
-        raise InboundError(_VOICE_UNAVAILABLE) from None
+                 code, int((time.monotonic() - started) * 1000))
+        raise InboundError(_VOICE_ERRORS.get(code, "手机未能提供这条语音的转写结果，请改发文字。")) from None
     log.info("native_voice_transcript result=ready elapsed_ms=%d", int((time.monotonic() - started) * 1000))
     # Preserve the user's words as chat input, while suppressing gateway
     # references and keeping a spoken slash command from resembling one.
@@ -236,7 +314,7 @@ def _voice_text(phone, event, allowed):
                 message_type=MessageType.TEXT)
 
 
-def prepare_inbound(phone, event: dict, home: Path, *, allowed=None) -> dict:
+def prepare_inbound(phone, event: dict, home: Path, *, allowed=None, resolve_quote=None) -> dict:
     """MessageEvent fields for an already authorized event. Run on a worker thread."""
     from ..compat.native import MessageType
 
@@ -249,11 +327,18 @@ def prepare_inbound(phone, event: dict, home: Path, *, allowed=None) -> dict:
         if data["kind"] == "quote":
             if event["binding"] != phone.binding:
                 raise PhoneError(409, "binding_mismatch")
-            phone.require_capability("quote", "receive")
-            return _quote(data)
+            try:
+                phone.require_capability("quote", "receive")
+            except PhoneError as exc:
+                if exc.code in ("binding_mismatch", "ledger_mismatch", "cancelled", "disabled"):
+                    raise
+                # The authenticated outer message remains valid. A missing
+                # preview must not suppress the sender's own question.
+                return _quote({**data, "quoted": None})
+            return _quoted_attachment(phone, event, home, allowed, resolve_quote)
         if data["kind"] not in _CACHE:
             raise InboundError("暂不支持这种微信附件。")
-        return _attachment(phone, event, home, data["kind"])
+        return _attachment(phone, event, home, data["kind"], allowed)
     except PhoneError as exc:
         if exc.code == "thumbnail_only" and data["kind"] == "video":
             raise InboundError("微信目前只有视频封面，无法读取视频内容。请重新发送原视频。") from None

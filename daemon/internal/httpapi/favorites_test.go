@@ -153,3 +153,34 @@ func TestFavoriteAddIdempotencyAndReceipt(t *testing.T) {
 	f.err = context.DeadlineExceeded
 	check(t, h, add(favText), 504, "wechat_timeout")
 }
+
+func TestFavoriteSignedOwnerEnvelope(t *testing.T) {
+	f := &favoriteBackend{page: model.FavoritePage{Binding: binding},
+		receipt: model.FavoriteReceipt{Binding: binding, ID: "1", State: "synced"}}
+	h := nativeHandler(t, f, "events.read", "favorites.read", "favorites.write")
+	sig := strings.Repeat("a", 64)
+	proof := `"owner_id":"admin","timestamp":1800000000,"signature":"` + sig + `"`
+	for _, path := range []string{favQueryPath, favAddPath} {
+		payload := `"limit":3`
+		if path == favAddPath {
+			payload = `"kind":"note","text":"上周更新\n下周计划"`
+		}
+		for _, invalid := range []string{
+			`{"owner_id":"admin"`, `{"timestamp":0`, `{"signature":"` + sig + `"`,
+			favOrigin + `,"owner_id":"admin"`, favOrigin + `,"timestamp":0`, favOrigin + `,"signature":""`,
+			`{` + proof + `,"origin_event_id":""`, `{` + strings.Replace(proof, sig, sig[:63], 1),
+		} {
+			check(t, h, request("POST", path, invalid+","+payload+"}"), 400, "invalid_request")
+		}
+		for _, prefix := range []string{"{", favOrigin + ","} {
+			check(t, h, request("POST", path, prefix+proof+","+payload+"}"), 200, "")
+			expect := model.FavoriteProof{OwnerID: "admin", Timestamp: 1800000000, Signature: sig}
+			if path == favQueryPath && f.query.FavoriteProof != expect || path == favAddPath && f.add.FavoriteProof != expect {
+				t.Fatal("signed identity was not handed to the backend")
+			}
+		}
+	}
+	if len(f.calls) != 4 {
+		t.Fatal("invalid or partial proofs reached the service")
+	}
+}

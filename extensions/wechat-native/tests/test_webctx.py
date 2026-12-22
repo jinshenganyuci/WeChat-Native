@@ -62,6 +62,8 @@ class WebTurnTests(unittest.TestCase):
                 bound_session_env=lambda key: self.env.get(key, ""), bound_session_key=lambda: self.live.route,
                 bound_turn_origin=self.origin),
             "gateway.session_cron": module("gateway.session_cron", current_execution=self.cron),
+            "gateway.session_identity": module("gateway.session_identity", replace_source=lambda source, **fields:
+                                               SimpleNamespace(**{**vars(source), **fields})),
             "gateway.session_display": module("gateway.session_display",
                                               admission_submission=lambda event: {"submission_id": self.submission_id}),
             "gateway.session_ingress": module("gateway.session_ingress", admission_author=self.author,
@@ -132,25 +134,119 @@ class WebTurnTests(unittest.TestCase):
         self.authority.pending_stops["local-test"] = 2
         self.assertIsNone(webctx.current())
 
-    def test_reply_format_is_optional_and_never_a_credential(self):
-        client = self.row.payload["surface_v1"]["client"]
-        for fields in ({"surface": "desktop"}, {"surface": "desktop", "client": {}},
-                       {"surface": "desktop", "client": dict(client, name="other")},
-                       *({"surface": value, "client": client} for value in
-                         ("voice-live", "hud", "cli", "webapp", "", None, False, [])),
-                       *({"surface": "desktop", "client": client, key: True} for key in
-                         ("voice_context", "voice_turn", "voice_aside", "interrupted", "override"))):
-            with self.subTest(fields=fields):
-                self.row.payload["surface_v1"] = fields
+    def test_authenticated_viewer_is_independent_of_presentation_and_client_metadata(self):
+        for extra in ({}, {"surface_v1": {"surface": "desktop"}},
+                      {"surface_v1": {"surface": "hud"}},
+                      {"surface_v1": {"client": {"name": "other", "kind": "webapp"}}},
+                      {"surface_v1": {"surface": "voice-live", "voice_context": "刚才说到星河"}},
+                      {"surface_v1": {"interrupted": True}},
+                      {"surface_v1": {"voice_turn": True, "voice_aside": {"spoken": True}}},
+                      {"cli_turn_v1": {"api_text": "工具上下文", "clarify_batch": True}},
+                      {"cli_turn_v1": {"goal_resume": "resume-id"}, "display_v1": {"kind": "hidden"}},
+                      {"display_v1": {"reply_to": {"text": "上次的附件"}}},
+                      {"future_presentation_v2": {"format": "compact"}}):
+            with self.subTest(fields=extra):
+                self.row.payload = {"text": "继续发吧", **extra}
+                self.assertEqual(webctx.current(), ("local-test", "admission-test"))
+                self.row.principal_id = "uid:other"
                 self.assertIsNone(webctx.current())
+                self.row.principal_id = "uid:1000"
 
-    def test_desktop_browser_batch_capability_is_not_cli_authority(self):
-        self.row.payload["cli_turn_v1"] = {"clarify_batch": True}
-        self.assertEqual(webctx.current(), ("local-test", "admission-test"))
-        for invalid in ({"clarify_batch": 1}, {"clarify_batch": True, "turn_author": {}},
-                        {"clarify_batch": True, "allow_all": True}, None):
-            self.row.payload["cli_turn_v1"] = invalid
-            self.assertIsNone(webctx.current())
+    def test_interactive_terminal_requires_the_same_authenticated_gateway_turn(self):
+        for surface in ("cli", "tui"):
+            self.policy.source = self.policy.platform = surface
+            self.row.payload = {"text": "查通讯录", "surface_v1": {"surface": surface}}
+            self.assertEqual(webctx.current(), ("local-test", "admission-test"))
+            token = self.viewer.set(None)
+            try:
+                self.assertIsNone(webctx.current())
+            finally:
+                self.viewer.reset(token)
+
+    def wechat_history(self, *, group=True, detached=False):
+        self.policy = None
+        self.source.platform.value = "wechat_native"
+        self.source.chat_type = "group" if group else "dm"
+        self.source.user_id = "wxid_owner"
+        self.source.chat_id = "556677@chatroom" if group else self.source.user_id
+        self.source.thread_id = "granted-thread"
+        self.source.profile = "default"
+        self.source.role_authorized = False
+        self.live.route = "agent:main:detached:local-test" if detached else "agent:main:wechat_native:active"
+        if detached:
+            self.source.detached_route = self.live.route
+        self.env.update(HERMES_SESSION_PLATFORM="local" if detached else "wechat_native",
+                        HERMES_SESSION_ACTOR_ID=self.source.user_id,
+                        HERMES_SESSION_CHAT_TYPE="dm" if detached else self.source.chat_type,
+                        HERMES_SESSION_CHAT_ID="local-test" if detached else self.source.chat_id)
+        self.row.payload["local_operator_v1"] = {
+            "profile_id": str(self.home), "session_id": "local-test", "principal_id": "uid:1000"}
+        grants = Mock(return_value=(self.source.user_id, self.source.thread_id))
+        return SimpleNamespace(access=SimpleNamespace(room_session_identity=grants), phone=SimpleNamespace(
+            binding={"account_id": "test"}))
+
+    def test_owner_continues_native_group_history_from_the_authenticated_viewer(self):
+        from wechat_native import dispatch, proactive
+        from wechat_native.hermes import service
+
+        paired = self.wechat_history()
+        with patch.object(service, "Service", return_value=paired), patch.object(
+                dispatch, "owner_id", return_value=self.source.user_id):
+            current, actor = proactive._context()
+            self.assertIs(current, paired)
+            self.assertEqual((actor.source, actor.session, actor.turn, actor.room_id),
+                             ("webui", "local-test", "admission-test", self.source.chat_id))
+            self.assertEqual(proactive._source_room(actor, "本群")["id"], self.source.chat_id)
+            actor.guard(paired)
+            self.authority.pending_stops["local-test"] = 2
+            with self.assertRaises(proactive.AccessError):
+                actor.guard(paired)
+
+    def test_detached_and_private_owner_history_retain_their_origins(self):
+        paired = self.wechat_history(detached=True)
+        self.assertEqual(webctx.current(paired), ("local-test", "admission-test", self.source.chat_id))
+        del self.source.detached_route
+        paired = self.wechat_history(group=False)
+        self.assertEqual(webctx.current(paired), ("local-test", "admission-test", ""))
+
+    def test_wechat_viewer_cannot_borrow_someone_elses_conversation_or_operator_context(self):
+        paired = self.wechat_history()
+        self.assertIsNone(webctx.current(paired, for_source=SimpleNamespace(**vars(self.source))))
+        operator = self.row.payload.pop("local_operator_v1")
+        self.assertIsNone(webctx.current(paired))
+        self.row.payload["local_operator_v1"] = {**operator, "session_id": "wrong"}
+        self.assertIsNone(webctx.current(paired))
+        self.row.payload["local_operator_v1"] = operator
+        self.row.principal_id = "uid:2000"
+        self.assertIsNone(webctx.current(paired))
+        self.row.principal_id = "uid:1000"
+        self.source.profile = "friend"
+        self.assertIsNone(webctx.current(paired))
+        self.source.profile = "default"
+        self.source.user_id = self.env["HERMES_SESSION_ACTOR_ID"] = "wxid_friend"
+        self.assertIsNone(webctx.current(paired))
+        self.source.user_id = self.env["HERMES_SESSION_ACTOR_ID"] = "wxid_owner"
+        self.source.thread_id = "revoked-grant"
+        self.assertIsNone(webctx.current(paired))
+        self.source.thread_id = "granted-thread"
+        self.delegated.return_value = True
+        self.assertIsNone(webctx.current(paired))
+
+    def test_cold_owner_history_reauthorizes_only_the_authenticated_viewer_event(self):
+        paired = self.wechat_history()
+        with webctx.claim_history(paired, self.event):
+            current = self.event.source
+            self.assertIsNot(current, self.source)
+            self.assertTrue(current.role_authorized)
+            self.assertFalse(self.source.role_authorized)
+            self.assertEqual(webctx.current(paired, for_source=current),
+                             ("local-test", "admission-test", self.source.chat_id))
+            self.assertIsNone(webctx.current(paired, for_source=self.source))
+        self.assertIs(self.event.source, self.source)
+        self.assertFalse(self.source.role_authorized)
+        self.row.principal_id = "uid:2000"
+        with webctx.claim_history(paired, self.event):
+            self.assertFalse(self.event.source.role_authorized)
 
     def test_friend_profile_and_borrowed_actor_are_denied(self):
         self.runtime_home.return_value = self.home / "friend"
@@ -162,9 +258,9 @@ class WebTurnTests(unittest.TestCase):
         self.assertIsNone(webctx.current())
         self.read.assert_not_called()
 
-    def test_cli_delegated_automation_and_cron_ineligible(self):
-        self.policy.source = "cli"
-        self.assertIsNone(webctx.current())
+    def test_delegated_automation_and_cron_ineligible(self):
+        for self.policy.source in ("oneshot", "tool", "acp", "cron", "bot_room", "a2a"):
+            self.assertIsNone(webctx.current())
         self.policy.source = "gui"
         for marker, present, absent in ((self.delegated, True, False), (self.fork, "background_review", ""),
                                         (self.cron, ("cron",), None), (self.origin, "automation", None)):
@@ -183,7 +279,7 @@ class WebTurnTests(unittest.TestCase):
             self.viewer.reset(token)
         self.read.assert_not_called()
 
-    def test_other_submission_other_principal_and_untrusted_surface_ineligible(self):
+    def test_foreign_admission_and_background_producers_never_inherit_owner(self):
         self.row.request_id = "other-submission"
         self.assertIsNone(webctx.current())
         self.row.request_id = "submit-test"
@@ -192,14 +288,15 @@ class WebTurnTests(unittest.TestCase):
         self.row.principal_id = "uid:1000"
         payload = self.row.payload
         for extra in ({"display_v1": {"kind": "hidden"}}, {"finite": True}, {"local_operator_v1": {}},
-                      {"cli_turn_v1": {}}, {"kanban_card_v1": {}}, {"surface_v1": {}},
-                      {"surface_v1": {"client": {"name": "hermes-desktop", "kind": "webapp"}}},
-                      {"surface_v1": {"client": {"name": "hermes-webapp", "kind": "desktop"}}},
-                      {"surface_v1": {"client": {"name": "third-party", "kind": "desktop"}}},
-                      {"surface_v1": {"client": {"name": "hermes-desktop", "kind": "desktop"}, "author": {}}}):
+                      {"cli_turn_v1": {"turn_author": {}}}, {"kanban_card_v1": {}}, {"unattended": True},
+                      {"hermes_launched": True}, {"api_turn_v1": {}}, {"native_text_v1": {}},
+                      {"local_automation_v1": {"identity": "worker"}}):
             with self.subTest(extra=extra):
                 self.row.payload = {**payload, **extra}
                 self.assertIsNone(webctx.current())
+        self.row.payload = payload
+        self.submission_id = self.row.request_id = "hosted:automated"
+        self.assertIsNone(webctx.current())
 
     def test_stop_or_turn_change_fences_out_even_after_retrieval(self):
         self.authority.delivered_stops["local-test"] = 2
