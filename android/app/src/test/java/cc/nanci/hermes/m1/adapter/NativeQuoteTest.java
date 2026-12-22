@@ -138,7 +138,9 @@ public final class NativeQuoteTest {
         Row row = new Row();
         assertEquals("真实原文", find(row, true).text);
         row.direction = 1;
-        assertEquals("真实原文", find(row, false).text);
+        NativeQuote.Original sent = find(row, false);
+        assertEquals("真实原文", sent.text);
+        assertTrue(sent.outbound);
         assertNull(find(row, true));
         row.status = 5;
         assertNull(find(row, false));
@@ -228,6 +230,16 @@ public final class NativeQuoteTest {
         NativeInbox.Header nested = NativeQuote.previewHeader(self, reply, room, 24, 498, 49, 0);
         assertEquals(CHAT + ":\n", nested.prefix());
         assertNull(nested.recipients(self, null));
+    }
+
+    @Test public void ownerMayQuoteOwnSentRoomMessageWithoutMentionButOthersNeedMention() {
+        assertTrue(NativeQuote.roomQuoteAllowed(true, false, 1));
+        assertFalse(NativeQuote.roomQuoteAllowed(false, false, 1));
+        assertTrue(NativeQuote.roomQuoteAllowed(true, true, 1));
+        assertTrue(NativeQuote.roomQuoteAllowed(true, true, 0));
+        assertTrue(NativeQuote.roomQuoteAllowed(false, true, 0));
+        assertFalse(NativeQuote.roomQuoteAllowed(true, false, 0));
+        assertFalse(NativeQuote.roomQuoteAllowed(true, true, 2));
     }
 
     @Test public void quotedMediaHintIsLimitedToOlderIncomingMediaInTheVerifiedOwnersRoom() {

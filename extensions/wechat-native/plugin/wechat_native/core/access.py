@@ -109,6 +109,39 @@ def owner_followup(data):
                                           and int(v) < 2**63 for v in (anchor, current)))
 
 
+def owner_bot_quote(data):
+    """Validate the phone's proof that an owner quoted a bot message.
+
+    owner_bot_quote is an opaque-phone assertion whose value is deliberately
+    tied to the quoted message ID.  The plugin never infers this privilege from
+    the quote preview or from text.  The phone emits it only for the owner's
+    unmentioned quote of a message previously sent by this bot.  A quoted bot
+    message with a native @ follows the ordinary room-mention path instead.
+    """
+    chat = data.get("conversation")
+    ref = data.get("quoted")
+    marker = data.get("owner_bot_quote")
+    current = data.get("message_id")
+    if (data.get("kind") != "quote" or not isinstance(chat, dict)
+            or chat.get("type") != "room"
+            or not isinstance(chat.get("id"), str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", chat["id"])
+            or not isinstance(ref, dict) or ref.get("available") is not True
+            or ref.get("kind") not in {"text", "quote", "image", "native_gif", "file", "voice", "video"}
+            or not isinstance(marker, str)
+            or marker != ref.get("message_id")
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", marker)
+            or int(marker) >= 2**63
+            or not isinstance(current, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", current)
+            or int(current) >= 2**63 or marker == current
+            or data.get("mentions_all") is not False):
+        return False
+    return (data.get("mentions_self") is False
+            and data.get("mentions_verified") is False
+            and data.get("native_mentions") == [])
+
+
 def _sender(event, binding):
     if (event.get('type') != 'message' or _encode(event.get('binding')) != binding
             or not isinstance(event.get('event_id'), str) or not event['event_id']):
@@ -123,6 +156,8 @@ def _sender(event, binding):
     ids = data.get('native_mentions')
     if 'owner_followup' in data:
         return sender if owner_followup(data) else None
+    if 'owner_bot_quote' in data:
+        return sender if owner_bot_quote(data) else None
     if chat == {'type': 'contact', 'id': sender}:
         return sender if ids == [] and data.get('mentions_self') is False else None
     # Only the paired phone knows the actual login wxid. AccountID is opaque.
@@ -377,7 +412,7 @@ class Access:
                 if not row or not stamp.tzinfo or stamp.timestamp() < row['since']:
                     return None
                 if not row['owner']:
-                    if 'owner_followup' in event['data']:
+                    if 'owner_followup' in event['data'] or 'owner_bot_quote' in event['data']:
                         return None
                     if self.profiles.identity(row['profile'], create=False) != row['identity']:
                         return None

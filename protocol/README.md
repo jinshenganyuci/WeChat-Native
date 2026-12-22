@@ -79,6 +79,8 @@ M5 继承 M4 的客户端权限、绑定和事件类型。守护进程与分身 
 }
 ```
 
+管理员本人引用机器人在**当前微信群**发出的消息时，可以省略原生 `@`。手机仅在同群、同账号且引用原始出站记录通过校验时增加 `owner_bot_quote`，其值严格等于 `quoted.message_id`，并要求 `mentions_self=false`、`mentions_verified=false`、`native_mentions=[]`。普通群成员、其他授权好友以及管理员引用群内其他人的消息，仍需真实原生 `@`。管理员即使同时 `@` 机器人引用自己的消息，也按普通原生提及事件处理，不依赖该标记。
+
 - `quoted.message_id` 为十进制正数的字符串，范围至有符号 64 位整数上限。保留字符串避免精度损失。回复和按需取件都不能用它替代事件 ID。
 - 可核对的 `kind` 包括 `text`、`quote`、`image`、`native_gif`、`file`、`voice` 和 `video`。只有文字类可含 `quoted.text`，最多 8000 个 Unicode 码点。无法核对原件时返回 `available=false`、`kind=unknown` 并省略原文。
 - 被引用内容仅供理解上下文。授权、真实提及、命令解析和智能体路由均以当前发送者及当前消息为准，不得借用被引用者的身份或权限。

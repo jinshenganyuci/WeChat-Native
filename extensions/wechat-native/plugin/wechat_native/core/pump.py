@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Callable, NamedTuple
 
-from .access import owner_followup, supported_message
+from .access import owner_bot_quote, owner_followup, supported_message
 from .outbox import OUTBOUND_MEDIA_KINDS, Upload, prepare_parts, transient
 from .phone import Phone, PhoneError
 from .splitter import split_text
@@ -84,6 +84,9 @@ def _inbound(event: dict) -> float:
     mentions = data.get("native_mentions")
     if "owner_followup" in data:
         if not owner_followup(data):
+            return 0
+    elif "owner_bot_quote" in data:
+        if not owner_bot_quote(data):
             return 0
     elif target.get("type") == "contact":
         if (target["id"] != sender or data.get("mentions_self") is not False

@@ -18,6 +18,59 @@ func followup(source model.Inbound, local int64, id string) model.Inbound {
 	return m
 }
 
+func ownerBotQuote(source model.Inbound, local int64, id string) model.Inbound {
+	m := roomQuestion(id)
+	m.LocalID, m.CreatedMS = local, source.CreatedMS
+	m.Kind, m.Text = "quote", "继续"
+	m.NativeMentions, m.MentionsSelf, m.MentionsVerified = nil, false, false
+	m.Quoted = &model.Quoted{MessageID: source.MessageID, Kind: "text", Text: "bot reply", Available: true}
+	m.OwnerBotQuote = source.MessageID
+	return m
+}
+
+func TestOwnerBotQuoteRequiresThePinnedOwnerAndExactReference(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair = "pair-a"
+	grant(t, s, b, "friend", "second")
+	gen := beginMediaInbox(t, s, b, 0)
+	now := time.Now().UTC().Truncate(time.Second)
+	source := roomQuestion("501")
+	source.LocalID, source.CreatedMS = 1, now.UnixMilli()
+	quote := ownerBotQuote(source, 2, "502")
+	if err := s.AcceptInbox(b, 0, gen, 2, []model.Inbound{quote}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Events(native, b, 0, 10)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("owner quote was not accepted: %d, %v", len(page.Items), err)
+	}
+	var got model.Inbound
+	if err := json.Unmarshal(page.Items[0].Data, &got); err != nil || got.OwnerBotQuote != source.MessageID ||
+		got.Quoted == nil || got.Quoted.MessageID != source.MessageID || got.MentionsSelf || got.MentionsVerified ||
+		len(got.NativeMentions) != 0 {
+		t.Fatalf("owner quote evidence changed: %+v, %v", got, err)
+	}
+
+	bad := []model.Inbound{
+		ownerBotQuote(source, 3, "503"),
+		ownerBotQuote(source, 4, "504"),
+		ownerBotQuote(source, 5, "505"),
+		ownerBotQuote(source, 6, "506"),
+	}
+	bad[0].SenderID = "second"
+	bad[1].OwnerBotQuote = "504"
+	bad[1].Quoted.MessageID = "other"
+	bad[2].MentionsSelf, bad[2].MentionsVerified = true, true
+	bad[3].OwnerFollowup = source.MessageID
+	if err := s.AcceptInbox(b, 2, gen, 6, bad); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := s.Events(native, b, 1, 10); err != nil || len(page.Items) != 0 {
+		t.Fatalf("forged owner quote reached stream: %d, %v", len(page.Items), err)
+	}
+}
+
 func TestOwnerFollowupInFlightScanCannotTransferToAnotherPair(t *testing.T) {
 	s, b, _ := setup(t)
 	p := testDeliveryPolicy(s, b)

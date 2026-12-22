@@ -378,7 +378,11 @@ class NativeAdapter(BasePlatformAdapter):
         explicit = meta.get("reply_to")
         if explicit is not None and explicit != reply_to:
             return self._refuse()
-        quote = explicit is not None or meta.get("quote") is True
+        # A quote-triggered turn keeps the native reply bubble by default.
+        # Explicit metadata still controls ordinary messages, while this
+        # event-local choice cannot be supplied by quoted content or callers.
+        quote = (explicit is not None or meta.get("quote") is True
+                 or ticket.event["data"].get("kind") == "quote")
         extracted = getattr(event, "_wn_attachments", None)
         if media:
             extracted = SimpleNamespace(media_files=[media] + list(getattr(extracted, "media_files", [])),

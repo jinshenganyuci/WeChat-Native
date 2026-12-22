@@ -131,6 +131,43 @@ func TestIncomingRequiresActorEvidence(t *testing.T) {
 	}
 }
 
+func TestOwnerBotQuoteRequiresPinnedOwnerAndExactMarker(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair = "pair-a"
+	grant(t, s, b, "friend", "second")
+	gen := beginMediaInbox(t, s, b, 0)
+	base := model.Inbound{LocalID: 1, MessageID: "501", Direction: "incoming",
+		SenderID: "friend", Kind: "quote", Text: "继续",
+		Conversation:   model.Target{Type: "room", ID: "123@chatroom"},
+		NativeMentions: []string{}, MentionsVerified: false, MentionsSelf: false, MentionsAll: false,
+		Quoted:        &model.Quoted{MessageID: "500", Kind: "text", Text: "bot reply", Available: true},
+		OwnerBotQuote: "500"}
+	if err := s.AcceptInbox(b, 0, gen, 1, []model.Inbound{base}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Events(native, b, 0, 10)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("owner bot quote not accepted: %d %v", len(page.Items), err)
+	}
+	// A granted friend cannot mint the owner marker, and a regular owner
+	// quote without the phone proof remains ignored.
+	after := int64(1)
+	for _, m := range []model.Inbound{
+		func() model.Inbound { x := base; x.LocalID, x.MessageID, x.SenderID = 2, "502", "second"; return x }(),
+		func() model.Inbound { x := base; x.LocalID, x.MessageID, x.OwnerBotQuote = 3, "503", ""; return x }(),
+	} {
+		if err := s.AcceptInbox(b, after, gen, m.LocalID, []model.Inbound{m}); err != nil {
+			t.Fatal(err)
+		}
+		after = m.LocalID
+	}
+	page, err = s.Events(native, b, 0, 10)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("forged owner quote reached stream: %d %v", len(page.Items), err)
+	}
+}
+
 func TestIncomingRollbackRetryAndBinding(t *testing.T) {
 	s, b, path := setup(t)
 	grant(t, s, b, "friend")

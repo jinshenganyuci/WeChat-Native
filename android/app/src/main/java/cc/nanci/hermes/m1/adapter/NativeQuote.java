@@ -53,12 +53,18 @@ final class NativeQuote {
         final Object row;
         final long local;
         final String kind, text;
+        final boolean outbound;
 
         Original(Object row, long local, String kind, String text) {
+            this(row, local, kind, text, false);
+        }
+
+        Original(Object row, long local, String kind, String text, boolean outbound) {
             this.row = row;
             this.local = local;
             this.kind = kind;
             this.text = text;
+            this.outbound = outbound;
         }
     }
 
@@ -91,6 +97,11 @@ final class NativeQuote {
 
     private static Original original(ClassLoader loader, String chat, long server, boolean sending,
                                      String self, NativeInbox.Header reply) throws Exception {
+        return original(loader, chat, server, sending, self, reply, true);
+    }
+
+    private static Original original(ClassLoader loader, String chat, long server, boolean sending,
+                                     String self, NativeInbox.Header reply, boolean mentioned) throws Exception {
         if (server <= 0 || !(NativeTarget.person(chat) || NativeTarget.room(chat))) return null;
         boolean roomPreview = !sending && NativeTarget.room(chat);
         if (roomPreview && reply == null) return null;
@@ -108,18 +119,32 @@ final class NativeQuote {
         int type = (int) message.getMethod("getType").invoke(row);
         JSONObject admitted = null;
         if (roomPreview) {
-            NativeInbox.Header source = previewHeader(self, reply, chat, local, server, type, direction);
-            if (source == null) return null;
-            admitted = NativeInbox.read(loader, self, source, "candidate");
-            if (admitted == null && !reply.owner) return null;
+            if (!roomQuoteAllowed(reply.owner, mentioned, direction)) return null;
+            // Incoming quoted rows are authenticated by the current event's
+            // native @ and exact room/server lookup. Do not trust the display
+            // name embedded in the quote card, so an administrator may quote
+            // another member's message.
+            if (direction == 0) {
+                // Resolve the actual sender prefix from the referenced SQLite
+                // row. The current reply sender is the administrator, and may
+                // differ from the person whose message was quoted.
+                NativeInbox.Header source = NativeInbox.quotedSource(loader, self, chat, local, server, type);
+                if (source != null) {
+                    // Do not run the normal inbox reader here. That reader
+                    // intentionally requires the *source* message to @ the
+                    // bot, which is unrelated to an administrator quoting an
+                    // arbitrary same-room member message. The row, room,
+                    // server ID and sender prefix were already authenticated
+                    // by quotedSource.
+                    admitted = quotedContent(loader, source, row, type, direction);
+                }
+            }
         }
         String kind = new NativeInbox.Header(local, server, chat, type, null).kind();
         if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
         if (kind == null) return null;
-        if (roomPreview && admitted == null) {
-            return ownerMediaPreview(reply, chat, local, server, direction, kind)
-                    ? new Original(row, local, kind, null) : null;
-        }
+        if (roomPreview && admitted == null && direction != 1
+                && !roomQuoteAllowed(reply.owner, mentioned, direction)) return null;
         String text = null;
         if ("text".equals(kind) && admitted != null) {
             text = NativeInbox.checkedText(admitted.getString("text"));
@@ -135,7 +160,27 @@ final class NativeQuote {
             if (nested == null) return null;
             text = nested.text; // One level only. Never walk a reference chain.
         }
-        return new Original(row, local, kind, text);
+        return new Original(row, local, kind, text, direction == 1);
+    }
+
+    private static JSONObject quotedContent(ClassLoader loader, NativeInbox.Header source, Object row,
+                                            int type, int direction) throws Exception {
+        String kind = source.kind();
+        if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
+        if (kind == null) return null;
+        JSONObject value = new JSONObject().put("kind", kind);
+        if ("text".equals(kind)) {
+            String body = (String) loader.loadClass("i06.d1").getMethod("c",
+                    loader.loadClass(MESSAGE)).invoke(null, row);
+            String text = checkedOriginalText(source.chat, direction, body);
+            if (text == null) return null;
+            value.put("text", text);
+        } else if ("quote".equals(kind)) {
+            Reply nested = decode(loader, row);
+            if (nested == null) return null;
+            value.put("text", nested.text);
+        }
+        return value;
     }
 
     static String checkedOriginalText(String chat, int direction, String body) {
@@ -147,20 +192,43 @@ final class NativeQuote {
     }
 
     static JSONObject inbound(ClassLoader loader, String self, NativeInbox.Header h, Object row) throws Exception {
+        return inbound(loader, self, h, row, true);
+    }
+
+    /**
+     * A room quote of an incoming message still needs a real @ mention. The
+     * sole no-mention exception is the verified owner quoting a row sent by
+     * this bot in the same room.
+     */
+    static JSONObject inbound(ClassLoader loader, String self, NativeInbox.Header h, Object row,
+                              boolean mentioned) throws Exception {
         if (self == null || self.isEmpty() || !self.equals(NativeAccount.current(loader))) return null;
         Reply reply = decode(loader, row);
         if (reply == null || reply.server == h.server) return null;
         Original source;
         try {
-            source = original(loader, h.chat, reply.server, false, self, h);
+            source = original(loader, h.chat, reply.server, false, self, h, mentioned);
         } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             source = null;
         }
         if (!self.equals(NativeAccount.current(loader))) return null;
+        // In a room, an unmentioned quote is admitted only for the pinned
+        // owner and only when the exact referenced row is outbound from this
+        // account. This is independent of the short follow-up window.
+        if (h.room && !mentioned && (h.owner == false || source == null || !source.outbound
+                || source.local >= h.local)) return null;
+        // `outbound` is an in-process attestation used by NativeInbox to mint
+        // owner_bot_quote. NativeInbox removes it before the event crosses the
+        // phone boundary, so the public Quoted schema remains display-only.
         JSONObject quoted = new JSONObject().put("message_id", Long.toString(reply.server))
-                .put("available", source != null).put("kind", source == null ? "unknown" : source.kind);
+                .put("available", source != null).put("kind", source == null ? "unknown" : source.kind)
+                .put("outbound", source != null && source.outbound);
         if (source != null && source.text != null) quoted.put("text", source.text);
         return new JSONObject().put("text", reply.text).put("quoted", quoted);
+    }
+
+    static boolean roomQuoteAllowed(boolean owner, boolean mentioned, int direction) {
+        return direction == 0 ? mentioned : direction == 1 && owner;
     }
 
     // Input-bar quote builder K0 is independent of the view lifecycle on this

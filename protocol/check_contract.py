@@ -190,17 +190,24 @@ def check_m3(doc):
             and "local_id" not in msg["properties"] and not msg["additionalProperties"],
             "incoming messages only, no local row IDs")
     room_rule = next(rule for rule in msg["allOf"] if "conversation" in rule["if"]["properties"])
-    mention, followup = room_rule["then"]["oneOf"]
-    group, continuation = mention["properties"], followup["properties"]
+    mention, followup, bot_quote = room_rule["then"]["oneOf"]
+    group, continuation, quote_props = mention["properties"], followup["properties"], bot_quote["properties"]
+    mention_not = mention["not"]
     require(room_rule["if"]["properties"]["conversation"]["properties"]["type"]["const"] == "room"
             and group["mentions_verified"]["const"] is True and group["mentions_self"]["const"] is True
             and group["mentions_all"]["const"] is False and group["native_mentions"]["minItems"] == 1
             and room_rule["else"]["properties"]["native_mentions"]["maxItems"] == 0
-            and mention["not"]["required"] == room_rule["else"]["not"]["required"] == ["owner_followup"]
+            and mention_not["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
+            and room_rule["else"]["not"]["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
             and followup["required"] == ["owner_followup"]
             and msg["properties"]["owner_followup"]["pattern"] == "^[1-9][0-9]{0,18}$"
+            and bot_quote["required"] == ["owner_bot_quote"]
+            and quote_props["kind"]["const"] == "quote"
+            and msg["properties"]["owner_bot_quote"]["pattern"] == "^[1-9][0-9]{0,18}$"
             and continuation["native_mentions"]["maxItems"] == 0
-            and all(continuation[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all")),
+            and all(continuation[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
+            and all(quote_props[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
+            and quote_props["native_mentions"]["maxItems"] == 0,
             "rooms require a native mention or a distinct verified owner follow-up")
     for path, method in (("/events", "get"), ("/events/ack", "post")):
         expired = resolve(doc, paths[path][method]["responses"]["410"])

@@ -72,10 +72,13 @@ public final class NativeInboxTest {
         NativeInbox.Followup w = new NativeInbox.Followup(FRIEND, 120000, "", "", 0);
         NativeInbox.Header start = new NativeInbox.Header(1, 101, ROOM, 1, FRIEND, now, "", false);
         NativeInbox.Header next = new NativeInbox.Header(2, 102, ROOM, 1, FRIEND, now + 50, "", false);
-        assertNull(w.candidate(next, now).recipients(SELF, null));
+        NativeInbox.Header ownerWithoutWindow = w.candidate(next, now);
+        assertTrue(ownerWithoutWindow.owner);
+        assertNull(ownerWithoutWindow.recipients(SELF, null));
         w.advance(start, true, "查一下", now);
         NativeInbox.Header h = w.candidate(next, now + 50);
         assertEquals("101", h.followup);
+        assertTrue(h.owner);
         assertEquals(Set.of(), h.recipients(SELF, null));
         assertEquals(Set.of(), h.recipients(SELF, mention("")));
         assertEquals(Set.of(SELF), h.recipients(SELF, mention(SELF)));
@@ -87,8 +90,12 @@ public final class NativeInboxTest {
             NativeInbox.Header owner = new NativeInbox.Header(3, 103, ROOM, type, FRIEND, now + 500, "", false);
             NativeInbox.Header stranger = new NativeInbox.Header(4, 104, ROOM, type, "other", now + 500, "", false);
             NativeInbox.Header otherRoom = new NativeInbox.Header(5, 105, "7@chatroom", type, FRIEND, now + 500, "", false);
-            assertEquals(Set.of(), w.candidate(owner, now + 500).recipients(SELF, null));
-            assertNull(w.candidate(stranger, now + 500).recipients(SELF, null));
+            NativeInbox.Header ownerCandidate = w.candidate(owner, now + 500);
+            assertTrue(ownerCandidate.owner);
+            assertEquals(Set.of(), ownerCandidate.recipients(SELF, null));
+            NativeInbox.Header strangerCandidate = w.candidate(stranger, now + 500);
+            assertFalse(strangerCandidate.owner);
+            assertNull(strangerCandidate.recipients(SELF, null));
             assertNull(w.candidate(otherRoom, now + 500).recipients(SELF, null));
         }
         w.advance(h, false, "继续发吧", now + 50);

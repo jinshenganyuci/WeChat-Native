@@ -3993,11 +3993,16 @@
             "pattern": "^[1-9][0-9]{0,18}$",
             "description": "仅管理员同群续聊。值为在当前配对下发起本次对话的微信原生提及消息的 message_id。"
           },
+          "owner_bot_quote": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$",
+            "description": "仅管理员本人无 @ 引用机器人在本群发出的消息。值必须等于 quoted.message_id，由手机核验原消息为本账号出站记录。"
+          },
           "quoted": {
             "$ref": "#/components/schemas/QuotedMessage"
           }
         },
-        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊需要真实原生提及当前账号，管理员在该群的短时续聊则携带 owner_followup。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。",
+        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊需要真实原生提及当前账号，管理员在该群的短时续聊则携带 owner_followup。管理员无 @ 引用本群机器人出站消息时携带 owner_bot_quote，且值等于 quoted.message_id。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。引用媒体仅能从已入账且仍获授权的原始事件取件，quoted.message_id 不能单独作为取件凭据。",
         "allOf": [
           {
             "if": {
@@ -4029,8 +4034,9 @@
               "oneOf": [
                 {
                   "not": {
-                    "required": [
-                      "owner_followup"
+                    "anyOf": [
+                      {"required": ["owner_followup"]},
+                      {"required": ["owner_bot_quote"]}
                     ]
                   },
                   "properties": {
@@ -4069,13 +4075,39 @@
                       "maxItems": 0
                     }
                   }
+                },
+                {
+                  "required": [
+                    "owner_bot_quote"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "quote"
+                    },
+                    "message_id": {
+                      "pattern": "^[1-9][0-9]{0,18}$"
+                    },
+                    "mentions_all": {
+                      "const": false
+                    },
+                    "mentions_self": {
+                      "const": false
+                    },
+                    "mentions_verified": {
+                      "const": false
+                    },
+                    "native_mentions": {
+                      "maxItems": 0
+                    }
+                  }
                 }
               ]
             },
             "else": {
               "not": {
-                "required": [
-                  "owner_followup"
+                "anyOf": [
+                  {"required": ["owner_followup"]},
+                  {"required": ["owner_bot_quote"]}
                 ]
               },
               "properties": {

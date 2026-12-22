@@ -54,7 +54,12 @@ type Inbound struct {
 	MentionsAll      bool     `json:"mentions_all"`
 	MentionsSelf     bool     `json:"mentions_self"`
 	OwnerFollowup    string   `json:"owner_followup,omitempty"`
-	CreatedMS        int64    `json:"created_ms,omitempty"` // Hook only, never published.
+	// OwnerBotQuote is the native server ID of a message sent by this bot
+	// which the authenticated owner quoted without an @ mention. It is
+	// emitted only by the paired phone after checking the live outbound row.
+	// The ledger binds it to Quoted.MessageID and the owner pin.
+	OwnerBotQuote string `json:"owner_bot_quote,omitempty"`
+	CreatedMS     int64  `json:"created_ms,omitempty"` // Hook only, never published.
 
 	// Populated only by the phone ledger on an authorized media lookup.
 	MediaUntil time.Time `json:"-"`

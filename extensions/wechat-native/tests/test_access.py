@@ -100,6 +100,37 @@ class TestAccess(unittest.TestCase):
             self.assertEqual(_inbound(forged), 0)
             self.assertIsNone(self.access.route(forged))
 
+    def test_owner_bot_quote_attestation_is_only_for_owner_without_mention(self):
+        from wechat_native.core.pump import _inbound
+
+        self.access.owner("admin", "default")
+        quoted = dict(message_id="900", kind="text", text="bot reply", available=True)
+        base = dict(kind="quote", message_id="901", text="继续", quoted=quoted, owner_bot_quote="900",
+                    mentions_self=False, mentions_verified=False, native_mentions=[])
+        msg = event("admin", group=True, **base)
+        self.assertGreater(_inbound(msg), 0)
+        grant = self.access.route(msg)
+        self.assertTrue(grant)
+        self.assertEqual(self.access.destination(msg, grant), ("default", True))
+        mentioned = event("admin", group=True, **{**base, "mentions_self": True,
+                            "mentions_verified": True, "native_mentions": ["self"]})
+        self.assertEqual(_inbound(mentioned), 0)
+        self.assertIsNone(self.access.route(mentioned))
+
+        self.access.bind("friend", "alice")
+        friend = event("friend", group=True, **base)
+        self.assertGreater(_inbound(friend), 0)
+        self.assertIsNone(self.access.route(friend))
+
+        for changes in ({"owner_bot_quote": "901"},
+                        {"owner_bot_quote": True},
+                        {"quoted": {**quoted, "message_id": "901"}},
+                        {"mentions_self": True, "mentions_verified": False},
+                        {"native_mentions": ["self"], "mentions_self": False}):
+            forged = event("admin", group=True, **{**base, **changes})
+            self.assertEqual(_inbound(forged), 0)
+            self.assertIsNone(self.access.route(forged))
+
     def test_disabled_service_does_not_read_private_pairing_or_ledger(self):
         with (patch('wechat_native.service.enabled', return_value=False),
               patch('wechat_native.service.pairing') as phone,

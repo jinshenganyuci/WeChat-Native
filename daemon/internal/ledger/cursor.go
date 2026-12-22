@@ -53,7 +53,7 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 	// The deployment policy can itself consult the store, never read it inside a transaction.
 	var policy *DeliveryPolicy
 	for _, m := range items {
-		if m.OwnerFollowup != "" || (m.CreatedMS > 0 && m.Conversation.Type == "room") {
+		if m.OwnerFollowup != "" || m.OwnerBotQuote != "" || (m.CreatedMS > 0 && m.Conversation.Type == "room") {
 			policy = s.delivery()
 			if scan != nil && (scan.pairing != policy.ActivePair || !policy.isOwner(b, scan.Owner)) {
 				policy.ActivePair = ""
@@ -107,7 +107,7 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 					continue
 				}
 			}
-			added, err := appendInbound(tx, now, model.NativeClient, b, m)
+			added, err := appendInbound(tx, now, model.NativeClient, b, m, policy)
 			if err != nil {
 				return false, err
 			}

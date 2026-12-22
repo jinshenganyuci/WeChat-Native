@@ -15,6 +15,17 @@ func eligible(m model.Inbound) bool {
 	if m.Direction != "incoming" || !model.ValidPerson(m.SenderID) {
 		return false
 	}
+	if m.OwnerBotQuote != "" {
+		// This marker is the only no-mention room path. It must bind to the
+		// exact quoted native server ID and cannot be combined with a followup
+		// anchor or any mention metadata. The owner pin is checked by
+		// appendInbound with the current delivery policy.
+		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
+			m.Kind == "quote" && nativeMessageID(m.OwnerBotQuote) && m.Quoted != nil &&
+			m.Quoted.MessageID == m.OwnerBotQuote && nativeMessageID(m.MessageID) &&
+			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll &&
+			len(m.NativeMentions) == 0 && m.OwnerFollowup == ""
+	}
 	if m.OwnerFollowup != "" {
 		// Shape only. A continuation needs a live native anchor in AcceptInbox.
 		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
@@ -52,8 +63,9 @@ func (s *Store) Incoming(client string, b model.Binding, m model.Inbound) error 
 	// Direct imports cannot mint a readable locator. Only AcceptInbox has
 	// checked the native cursor and the grant's starting watermark.
 	m.LocalID = 0
+	policy := s.delivery()
 	_, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (bool, error) {
-		return appendInbound(tx, now, client, b, m)
+		return appendInbound(tx, now, client, b, m, policy)
 	})
 	return err
 }
@@ -74,11 +86,17 @@ func validQuote(q *model.Quoted) bool {
 	return false
 }
 
-func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m model.Inbound) (bool, error) {
+func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m model.Inbound, policy *DeliveryPolicy) (bool, error) {
 	localID := m.LocalID
 	m.LocalID = 0 // DB offsets are private to the phone.
 	m.CreatedMS = 0
-	if !eligible(m) || (m.OwnerFollowup != "" && localID <= 0) {
+	if !eligible(m) || ((m.OwnerFollowup != "" || m.OwnerBotQuote != "") && localID <= 0) {
+		return false, nil
+	}
+	// A no-mention owner quote is a privileged native proof. Keep the owner
+	// pin check in the ledger so a forged/imported marker cannot authorize an
+	// ordinary granted friend.
+	if m.OwnerBotQuote != "" && (policy == nil || policy.ActivePair == "" || !policy.isOwner(b, m.SenderID)) {
 		return false, nil
 	}
 	ok, err := allowed(tx, client, b.Epoch, m.SenderID)
@@ -98,6 +116,14 @@ func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m 
 		if !validQuote(m.Quoted) || m.Quoted.MessageID == m.MessageID {
 			return false, model.ErrInvalid
 		}
+		if m.OwnerBotQuote != "" && (!m.Quoted.Available || m.Quoted.Kind == "unknown" ||
+			m.MentionsSelf || m.MentionsVerified || m.MentionsAll ||
+			len(m.NativeMentions) != 0 || m.OwnerFollowup != "" ||
+			m.Quoted.MessageID != m.OwnerBotQuote) {
+			return false, model.ErrInvalid
+		}
+	} else if m.OwnerBotQuote != "" {
+		return false, model.ErrInvalid
 	} else if m.Quoted != nil {
 		return false, model.ErrInvalid
 	}

@@ -68,6 +68,20 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.final.reset(marker)
 
+    async def test_quote_inbound_defaults_to_native_quote_reply(self):
+        ticket, source = self.owner_ticket("请解释", group=True)
+        ticket.event["data"].update(kind="quote", quoted={"message_id": "9", "kind": "text",
+                                                              "text": "机器人答复", "available": True})
+        event = SimpleNamespace(source=source, message_id="e1")
+        marker = self.final.set((ticket, event))
+        try:
+            result = await self.adapter.send(ticket.chat, "继续说明", reply_to="e1", metadata={"notify": True})
+            self.assertTrue(result.success)
+            self.adapter.service.pump.stage_parts.assert_called_once_with(
+                ticket.event, ticket.token, [{"type": "quote", "text": "继续说明"}])
+        finally:
+            self.final.reset(marker)
+
     async def test_no_tts_even_with_persisted_native_switch_and_no_send_voice(self):
         self.assertFalse(self.adapter._should_auto_tts_for_chat("alice"))
         self.adapter._stage_attachments = AsyncMock(return_value=True)
