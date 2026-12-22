@@ -123,7 +123,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
             _, source = self.owner_ticket("查微信收藏", group=True)
             selected.return_value = native | extended
-            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep))
+            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep | {"wechat_send"}))
 
             _, source = self.owner_ticket("查微信收藏")
             selected.return_value = set()

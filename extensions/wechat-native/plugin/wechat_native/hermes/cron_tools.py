@@ -5,7 +5,7 @@ import sqlite3
 
 from ..compat import native
 from ..core.access import AccessError
-from . import dispatch, favorites, routines
+from . import dispatch, favorites, owner_room, routines
 from .phone import PhoneError
 
 _DENIED = "无法核实本次定时执行的身份，或任务已撤销、停止或变更。"
@@ -26,7 +26,8 @@ def _bound(execution):
             or not routines._EXECUTION_ID.fullmatch(execution.execution_id)
             or native.is_delegated_child_context() or native.in_delegated_child(include_subprocesses=True)
             or native.fork_origin() or native.bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
-            or favorites._SCOPE.get() or native.bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native"):
+            or favorites._SCOPE.get() or owner_room.current.get()
+            or native.bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native"):
         return False
     # Direct scheduler runs have no session. A gateway-bound run must agree
     # with the scheduler's private execution context, not a supplied session ID.
@@ -66,7 +67,8 @@ def _invoke(args):
         raise AccessError(_DENIED)
     if not isinstance(args, dict) or args.get("action") not in ("send", "search", "members"):
         return {"error": "定时任务可查询微信好友、群和群成员并发送消息，不能递归创建任务。"}
-    actor = proactive.Actor("cron", owner, jid, eid, service.phone.binding.copy(), live)
+    actor = proactive.Actor("cron", owner, jid, eid, service.phone.binding.copy(), live,
+                            room_id=verified.room_id)
     return proactive._run(service, actor, args)
 
 

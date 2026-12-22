@@ -7,7 +7,7 @@ import secrets
 import sys
 
 
-_TARGET = {"type": "string", "maxLength": 256, "description": "好友昵称、备注、微信 ID、群名或完整群 ID。"}
+_TARGET = {"type": "string", "maxLength": 256, "description": "好友昵称、备注、微信 ID、群名或完整群 ID。已核实的来源群可用 current_room 或本群。"}
 _MEMBER = {"type": "string", "maxLength": 256, "description": "群成员昵称或微信 ID。"}
 _TARGETS = {"type": "array", "items": _TARGET}
 _MEMBERS = {"type": "array", "items": _MEMBER}
@@ -45,11 +45,12 @@ _TOOLS = {
     },
     "schedule": {
         "action": "schedule",
-        "description": "创建一次性或周期任务。可选 target 或 targets 自动投递最终报告。省略时任务可自行按结果选择收件人并调用发送工具。",
+        "description": "创建一次性或周期任务。可选 target 或 targets 自动投递最终报告。省略时任务可自行按结果选择收件人并调用发送工具。"
+                       "管理员在微信群原生 @ 时可直接创建任务，投递回本群用 target=current_room，到期返回 MEDIA:绝对路径 可发文件。",
         "required": ("schedule", "prompt"),
         "properties": {
             **_RECIPIENTS,
-            "schedule": {"type": "string", "description": "Hermes 例行任务支持的时间表达式。"},
+            "schedule": {"type": "string", "description": "Hermes 时间表达式。in 1m 表示一分钟后执行一次，every 1m 表示每分钟执行。"},
             "prompt": {"type": "string", "description": "到点执行的任务说明。"},
             "name": {"type": "string", "description": "任务名称。"},
         },

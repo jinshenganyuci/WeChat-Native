@@ -23,7 +23,7 @@ _EXECUTION_ID = re.compile(r"[a-f0-9]{32}")
 _JOB_ID = re.compile(r"[a-f0-9]{12}")
 _TAG = re.compile(r"[a-f0-9]{64}")
 _OWNER_SCOPE = "owner-v2"
-_SOURCES = ("webui", "owner_dm", "mcp")
+_SOURCES = ("webui", "owner_dm", "owner_room", "mcp")
 
 
 def _store_is_primary(service):
@@ -58,6 +58,25 @@ class Grant:
     routes: tuple[str, ...]
     failures: tuple[str, ...]
     legacy_receipt: bool = False
+    room_id: str = ""
+
+
+def _owner_tag(service, owner, key, room_id, job):
+    # The creation room is independent of automatic destinations and origin
+    # metadata. Keep the original signed material for all non-room tasks.
+    material = [key, _OWNER_SCOPE]
+    if room_id:
+        material.append(room_id)
+    return _tag(service, owner, material, job)
+
+
+def _owner_record(key, tag, room_id):
+    if key == _AUTH:
+        return {"room_id": room_id, "tag": tag} if room_id else tag
+    record = {"scope": "owner", "tag": tag}
+    if room_id:
+        record["room_id"] = room_id
+    return record
 
 
 def _verify(service, job, owner):
@@ -69,37 +88,32 @@ def _verify(service, job, owner):
         return None
     routes = targets(_normalize_deliver_value(job.get("deliver")))
     failures = targets(_normalize_deliver_value(job.get("failure_deliver")))
-    if _AUTH in job:
-        tag = job[_AUTH]
-        if not (routes or failures) or not isinstance(tag, str) or not _TAG.fullmatch(tag):
-            return None
-        if hmac.compare_digest(tag, _tag(service, owner, [_AUTH, _OWNER_SCOPE], job)):
-            return Grant(tag, routes, failures)
+    key = _AUTH if routes or failures else _TOOLS
+    if key not in job or (key == _TOOLS and job.get("no_agent")):
+        return None
+    record = job[key]
+    tag = record.get("tag") if type(record) is dict else record
+    room_id = record.get("room_id", "") if type(record) is dict else ""
+    if (not isinstance(tag, str) or not _TAG.fullmatch(tag)
+            or not isinstance(room_id, str) or (room_id and not _ROOM.fullmatch(room_id))):
+        return None
+    if (record == _owner_record(key, tag, room_id)
+            and hmac.compare_digest(tag, _owner_tag(service, owner, key, room_id, job))):
+        return Grant(tag, routes, failures, room_id=room_id)
+    if key == _AUTH and isinstance(record, str) and len(routes) == 1:
         # Previous native grants authenticated the same owner (default GUI,
         # dashboard or verified admin DM), but signed a single automatic route.
         # Verify that exact material. It does not constrain independent tools.
-        if len(routes) == 1:
-            actual = owner if routes[0] == "owner" else routes[0]
-            if hmac.compare_digest(tag, _tag(service, owner, actual, job)):
-                return Grant(tag, routes, failures, legacy_receipt=True)
-        return None
-    record = job[_TOOLS]
-    if routes or failures or type(record) is not dict or job.get("no_agent"):
-        return None
-    tag = record.get("tag")
-    if not isinstance(tag, str) or not _TAG.fullmatch(tag):
-        return None
-    if record == {"scope": "owner", "tag": tag}:
-        material = [_TOOLS, _OWNER_SCOPE]
-    elif (record.keys() == {"targets", "tag"} and type(record["targets"]) is list
-          and len(record["targets"]) == 1 and valid_target(record["targets"][0])):
+        actual = owner if routes[0] == "owner" else routes[0]
+        if hmac.compare_digest(tag, _tag(service, owner, actual, job)):
+            return Grant(tag, routes, failures, legacy_receipt=True)
+    if (key == _TOOLS and type(record) is dict and record.keys() == {"targets", "tag"}
+            and type(record["targets"]) is list and len(record["targets"]) == 1
+            and valid_target(record["targets"][0])):
         # Only verified GUI/dashboard owners could issue v0.11 tool grants.
         # Verify the original signature before recognizing that provenance.
-        material = [_TOOLS, record["targets"]]
-    else:
-        return None
-    if hmac.compare_digest(tag, _tag(service, owner, material, job)):
-        return Grant(tag, (), ())
+        if hmac.compare_digest(tag, _tag(service, owner, [_TOOLS, record["targets"]], job)):
+            return Grant(tag, (), ())
     return None
 
 
@@ -123,7 +137,7 @@ def authorized_targets(service, job):
     return frozenset(owner if ref == "owner" else ref for ref in verified.routes)
 
 
-def _canonical(service, owner, delivery, slots, known_ids):
+def _canonical(service, owner, delivery, slots, known_ids, room_id):
     """Resolve only explicit scheduler routes. Preserve other platforms and ordering."""
     from . import proactive
     lanes = delivery.split(",")
@@ -131,6 +145,10 @@ def _canonical(service, owner, delivery, slots, known_ids):
     for index, ref in slots:
         if ref == "owner":
             actual = owner
+        elif ref in ("current_room", "本群", room_id):
+            if not room_id:
+                raise ValueError("当前任务没有已核实的微信来源群。")
+            actual = room_id
         elif ref in known_ids:
             # A previous save or create_direct already selected an ID. Never
             # redirect a stale ID to a different person's matching nickname.
@@ -162,11 +180,11 @@ def bind(job, *, dashboard=False, request=None):
     other = _normalize_deliver_value(job.get("failure_deliver")) if job.get("failure_deliver") else ""
     slots, fail_slots = requested_targets(delivery), requested_targets(other)
     origin = job.get("origin")
-    if (isinstance(origin, dict) and origin.get("platform") == "wechat_native"
-            and "origin" in (delivery + "," + other).split(",")):
-        raise ValueError("微信原会话不能作为未经核实的定时投递目标。")
-    required = bool(slots or fail_slots or _AUTH in job or _TOOLS in job or request is not None)
+    has_origin = any(part.strip() == "origin" for part in (delivery + "," + other).split(","))
+    native_origin = has_origin and isinstance(origin, dict) and origin.get("platform") == "wechat_native"
+    required = bool(native_origin or slots or fail_slots or _AUTH in job or _TOOLS in job or request is not None)
     actor = None
+    room_id = ""
     try:
         if request is not None:
             service, actor = request
@@ -178,6 +196,10 @@ def bind(job, *, dashboard=False, request=None):
             if actor.source not in _SOURCES:
                 raise AccessError(_DENIED)
             actor.guard(service)
+            if actor.source == "owner_room":
+                room_id = getattr(actor, "room_id", "")
+                if not isinstance(room_id, str) or not _ROOM.fullmatch(room_id):
+                    raise AccessError(_DENIED)
         elif not dashboard:
             raise AccessError(_DENIED)
         owner = dispatch.owner_id(service)
@@ -186,40 +208,55 @@ def bind(job, *, dashboard=False, request=None):
     except (AccessError, proactive.Invalid, OSError, PhoneError):
         if required:
             raise ValueError(_DENIED) from None
-        # Local jobs from unrelated profiles, friends and groups can continue
+        # Local jobs from unrelated profiles and unauthenticated turns can continue
         # without ever inheriting the primary user's WeChat credentials.
         return
 
     try:
         known_ids = set()
-        if request is not None or dashboard:
-            # Dashboard selections and pre-resolved tool calls carry IDs.
-            # A chat-authored route can still be a directory search by name.
-            known_ids.update(ref for _, ref in slots + fail_slots)
-        elif _AUTH in job and (slots or fail_slots):
+        if request is None and (_AUTH in job or _TOOLS in job):
+            # Changing the clock from another chat must not silently retarget
+            # current_room. Only a verified prior job proves its original room.
             from ..compat.native import get_job
             previous = get_job(job["id"])
             if previous and (verified := grant(service, previous)):
                 known_ids.update(verified.routes + verified.failures)
+                room_id = verified.room_id
+        if room_id:
+            # Native creates normally arrive with the default already expanded.
+            # Updates and mixed route lists may still include literal origin.
+            def from_room(value):
+                return ",".join("wechat_native:current_room" if part.strip() == "origin" else part
+                                for part in value.split(","))
+
+            delivery = from_room(delivery if job.get("deliver") is not None else "origin")
+            other = from_room(other)
+            slots, fail_slots = requested_targets(delivery), requested_targets(other)
+        elif native_origin:
+            raise ValueError("微信原会话不能作为未经核实的定时投递目标。")
+        if request is not None or dashboard:
+            # Dashboard selections and pre-resolved tool calls carry IDs.
+            # A chat-authored route can still be a directory search by name.
+            known_ids.update(ref for _, ref in slots + fail_slots)
         if slots:
-            job["deliver"], recipients = _canonical(service, owner, delivery, slots, known_ids)
+            job["deliver"], recipients = _canonical(service, owner, delivery, slots, known_ids, room_id)
             # A failure notification can contain internal details. Use the
             # scheduler's explicit override when supplied, never leak it to a
             # newly selected external chat by default.
             if not other and recipients != {owner}:
                 job["failure_deliver"] = "local"
         if fail_slots:
-            job["failure_deliver"], _ = _canonical(service, owner, other, fail_slots, known_ids)
+            job["failure_deliver"], _ = _canonical(service, owner, other, fail_slots, known_ids, room_id)
         if actor is not None:
             actor.guard(service)
         if dispatch.owner_id(service) != owner or not _store_is_primary(service):
             raise AccessError(_DENIED)
         job.pop(_AUTH, None)
         job.pop(_TOOLS, None)
-        if slots or fail_slots:
-            job[_AUTH] = _tag(service, owner, [_AUTH, _OWNER_SCOPE], job)
-        elif not job.get("no_agent"):
-            job[_TOOLS] = {"scope": "owner", "tag": _tag(service, owner, [_TOOLS, _OWNER_SCOPE], job)}
+        key = _AUTH if slots or fail_slots else _TOOLS
+        if key == _AUTH or not job.get("no_agent"):
+            tag = _owner_tag(service, owner, key, room_id, job)
+            job[key] = _owner_record(key, tag, room_id)
     except PhoneError:
         raise ValueError("无法核实微信收件人，请确认手机通道在线后重试。") from None
     except proactive.Invalid as exc:
@@ -363,7 +400,9 @@ def deliver(adapter, job, target, text, media_files, *, for_failure=False, force
 
         if not live():
             return "denied"
-        if not _address_is_current(service, actual, owner):
+        # A signed source room need not appear among saved contacts. The phone
+        # checks the exact room ID at send time and returns the final receipt.
+        if actual != verified.room_id and not _address_is_current(service, actual, owner):
             return "target_missing"
         paths = []
         for filename, is_voice in media_files:

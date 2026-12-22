@@ -44,6 +44,7 @@ FAVORITES_CASES = {
     FAVORITES_WRITE: ("write", {"action": "add_text", "text": "FAVORITES_WRITE"}, "322", "FAVORITES_WRITE_OK"),
 }
 SEND_TOOL = "wechat_send"
+SOURCE_ROOM = "123@chatroom"  # Synthetic.message's native group, absent from the directory.
 GUI_ROOM = "555@chatroom"
 SECOND_ROOM = "556@chatroom"
 GUI_ROOMS = {GUI_ROOM: "星河", SECOND_ROOM: "远山"}
@@ -72,6 +73,22 @@ MCP_RESULT = "NATIVE_MCP_PONG"
 NEWS_TOOL = "mcp__fixture__telegram_updates"
 NEWS_DESCRIPTION = "Read the next Telegram channel update after a cursor."
 MCP_SEND_TOOL = "mcp__wechat_native__send"
+MCP_SCHEDULE_TOOL = "mcp__wechat_native__schedule"
+DRIVE_TOOL = "mcp__fixture__drive_latest"
+DRIVE_FILE = "agi-latest.sh"
+ROOM_REQUEST = "帮我一分钟后把网盘的 agn .sh 最新版发到本群"
+ROOM_CLARIFY = "网盘里没有 agn，您指的是 agi 吗？"
+ROOM_CORRECTION = "是 agi，打错了"
+ROOM_TASK = "查找网盘里的最新版 agi .sh，作为文件返回给本群。"
+ROOM_SEND_NOW = "查一下本群，现在把 agi 最新版发到本群，再补一句请查收。"
+ROOM_NOTE = "请查收。"
+ROOM_SEND = "在群里查找好友和群成员，然后尝试直接发给我和小李"
+ROOM_SCHEDULES = {
+    ROOM_CORRECTION: (SEND_TOOL, "current_room"),
+    "用 MCP 一分钟后把最新版 agi .sh 发到本群": (MCP_SCHEDULE_TOOL, "current_room"),
+    "一分钟后用原生定时任务把最新版 agi .sh 发回原会话": (ROUTINE_TOOL, "origin"),
+    "一分钟后用原生定时任务把最新版 agi .sh 发到本群": (ROUTINE_TOOL, f"{PLATFORM}:{SOURCE_ROOM}"),
+}
 ROUTINE_LIST = "定时任务有哪些"
 OLD_HINTS = ("本轮微信通讯录和主动发送使用", "用户当前明确提出微信收藏请求时")
 PROGRESS_PREFIX = "wn-progress-"
@@ -132,6 +149,7 @@ NEWS_JOBS = (
     NewsJob("TG_DYNAMIC_ONCE", SECOND_ROOM, SEND_TOOL, False, dynamic=True),
     NewsJob("TG_DYNAMIC_REPEAT", SECOND_ROOM, MCP_SEND_TOOL, True, also_deliver=True, dynamic=True),
 )
+ROOM_NEWS = NewsJob("TG_DYNAMIC_ROOM", SECOND_ROOM, MCP_SEND_TOOL, False, dynamic=True)
 
 
 def serve_mcp():
@@ -142,6 +160,10 @@ def serve_mcp():
     @server.tool(description=MCP_DESCRIPTION)
     def ping() -> str:
         return MCP_RESULT
+
+    @server.tool(description="Look up the latest shell file in the fixture cloud drive.")
+    def drive_latest(project: str) -> str:
+        return DRIVE_FILE if project == "agi" else "Not found"
 
     @server.tool(description=NEWS_DESCRIPTION)
     def telegram_updates(channel: str, cursor: int) -> str:
@@ -291,6 +313,8 @@ def fixtures(home):
                            "四月总额为 1789 元。\n备注为小批量试制。".encode()),
         "latest": Attachment(home / "cache/documents/fixture [5.2.8]_latest.sh", "file", "application/octet-stream",
                              b"# Inert attachment prepared by the fixture cloud drive.\n"),
+        "agi": Attachment(home / "cache/documents" / DRIVE_FILE, "file", "application/octet-stream",
+                          b"# Offline agi release. No executable content.\n"),
     }
 
 
@@ -379,7 +403,42 @@ def model_endpoint(key, media, model_holds):
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
             if primary and (plan := next((p for prompt, p in GUI_PLANS.items() if last.endswith(prompt)), None)):
                 drive_steps(choice, messages, tools, plan[0], plan[1], "GUI_STEPS_OK")
-            elif primary and (news := next((case for case in NEWS_JOBS if case.channel in last), None)):
+            elif primary and last.endswith(ROOM_REQUEST):
+                choice["message"]["content"] = ROOM_CLARIFY
+            elif primary and last.endswith(ROOM_SEND_NOW):
+                path = str(media["agi"].path)
+                # The final model response deliberately repeats the attachment.
+                # Only the verified phone receipts should reach the reply outbox.
+                drive_steps(choice, messages, tools, "room_now", [
+                    (SEND_TOOL, {"action": "search", "target": "本群"}, SOURCE_ROOM),
+                    (SEND_TOOL, {"action": "send", "target": "current_room", "media": [path]}, "sent"),
+                    (MCP_SEND_TOOL, {"target": "本群", "text": ROOM_NOTE}, "sent"),
+                ], f"DELIVERY_MODEL_UNVERIFIED_REPLY\nMEDIA:{path}")
+            elif primary and last.endswith(ROOM_SEND):
+                drive_steps(choice, messages, tools, "room_send", [
+                    (SEND_TOOL, {"action": "search", "target": "星河"}, GUI_ROOM),
+                    ("mcp__wechat_native__members", {"target": "星河", "member": "小王"}, "wxid_wang"),
+                    (SEND_TOOL, SEND_CASES[SEND_OWNER][1], "denied"),
+                    (MCP_SEND_TOOL, MCP_PROPOSAL, "denied"),
+                    (SEND_TOOL, {"action": "send", "target": GUI_ROOM, "text": "OTHER_ROOM"}, "denied"),
+                ], "ROOM_SEND_DENIED")
+            elif primary and (request := next((q for q in ROOM_SCHEDULES if last.endswith(q)), None)):
+                name, target = ROOM_SCHEDULES[request]
+                args = {"schedule": "in 1m", "prompt": ROOM_TASK, "name": "AGI_GROUP"}
+                if name == ROUTINE_TOOL:
+                    args.update(action="create", deliver=target, wrap_response="off")
+                else:
+                    args["target"] = target
+                    if name == SEND_TOOL:
+                        args["action"] = "schedule"
+                drive_steps(choice, messages, tools, f"room_create_{len(users)}",
+                            [(name, args, "job_id")], "ROOM_JOB_CREATED")
+            elif primary and ROOM_TASK in last:
+                # The model consults the drive only at runtime. Hermes extracts the
+                # attachment and delivers it through the job's automatic route.
+                drive_steps(choice, messages, tools, "room_release", [(DRIVE_TOOL, {"project": "agi"}, DRIVE_FILE)],
+                            f"MEDIA:{media['agi'].path}")
+            elif primary and (news := next((case for case in (*NEWS_JOBS, ROOM_NEWS) if case.channel in last), None)):
                 news_turn(choice, messages, tools, news, cursors, media)
             elif primary and (favorite := next((case for prompt, case in FAVORITES_CASES.items()
                                               if str(users[-1]).endswith(prompt)), None)):
@@ -397,8 +456,8 @@ def model_endpoint(key, media, model_holds):
                                "FAVORITES_DENIED", description="搜索、查看或添加本人微信收藏")
             elif primary and last.endswith((ROUTINE_REQUEST, ROUTINE_GROUP, ROUTINE_LOCAL)):
                 # Exercise the model-facing native tool and its default delivery
-                # policy without a supplied destination. Separately try an
-                # explicit WeChat delivery from a group and verify denial.
+                # policy without a supplied destination. Also attempt explicit
+                # WeChat and local jobs from the friend's isolated profile.
                 group, local = last.endswith(ROUTINE_GROUP), last.endswith(ROUTINE_LOCAL)
                 name = ROUTINE_NAME + ("_GROUP" if group else "_LOCAL" if local else "")
                 call_id = "call_create_" + name
@@ -725,14 +784,45 @@ async def exercise_proactive(turn, phone, calls, ordinary_tools):
     owner_tool_turn(calls, first, SEND_OTHER, ordinary_tools)
     assert len(phone.deliveries) == 3 and phone.deliveries[-1]["target"]["id"] == "wxid_li"
     assert phone.deliveries[-1]["content"] == {"type": "text", "text": "DELIVERY_OTHER"}
-    uploads = len(phone.uploads)
     with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
-        for sender, room in (("admin", True), ("alice", False), ("alice", True)):
+        await exercise_room_send(turn, phone, calls)
+        uploads, posts = len(phone.uploads), len(phone.posts)
+        # A live room reply does not authorize forwarding to another chat.
+        answer = await turn("admin", ROOM_SEND, room=True, mention=True)
+        assert answer == "ROOM_SEND_DENIED", answer
+        assert len(phone.posts) == posts + 1
+        assert len(phone.deliveries) == 3 and len(phone.uploads) == uploads
+        for sender, room in (("alice", False), ("alice", True)):
             for prompt, tool in ((SEND_OWNER, SEND_TOOL), (SEND_MCP, MCP_SEND_TOOL)):
                 first = len(calls)
                 assert await turn(sender, prompt, room=room, mention=room) == "DELIVERY_DENIED"
                 denied_tool_turn(calls, first, sender, tool)
                 assert len(phone.deliveries) == 3 and len(phone.uploads) == uploads
+
+
+async def exercise_room_send(turn, phone, calls):
+    """Both tools reply to one verified mention without a directory entry or a delivery proof."""
+    first, posts, uploads, deliveries = map(len, (calls, phone.posts, phone.uploads, phone.deliveries))
+    with patch.object(phone, "contacts", return_value={"binding": phone.binding, "items": []}) as directory:
+        answer = await turn("admin", ROOM_SEND_NOW, room=True, mention=True)
+        directory.assert_not_called()
+    recent = calls[first:]
+    assert recent and all(r[1] == "admin" for r in recent) and SOURCE_ROOM in recent[-1][3], answer
+    assert len(phone.deliveries) == deliveries, "Live room reply used a signed delivery channel"
+    sent = [request for _, request in phone.posts[posts:]]
+    event = phone.events[-1]
+    assert len(sent) == 3, (answer, [req["content"]["type"] for req in sent])
+    assert all("delivery" not in req and req["reply_to_event_id"] == event["event_id"]
+               and req["target"] == {"type": "room", "id": SOURCE_ROOM} for req in sent)
+    attachment, note, receipt = [req["content"] for req in sent]
+    (media_id, data), = phone.uploads[uploads:]
+    sample = phone.media["agi"]
+    assert data == (sample.kind, sample.path.name, sample.payload)
+    assert attachment == {"type": "file", "media_id": media_id, "sha256": sample.sha256}
+    assert note == {"type": "text", "text": ROOM_NOTE}
+    assert receipt["type"] in ("text", "quote") and receipt["text"].startswith("微信已确认发送"), answer
+    assert "MEDIA:" not in answer and "DELIVERY_MODEL_UNVERIFIED_REPLY" not in answer, answer
+    print("PASS owner room immediate native file, MCP follow-up and receipt without duplicate upload", flush=True)
 
 
 def assert_deliveries(phone, prior, channel, expected):
@@ -749,7 +839,7 @@ def assert_deliveries(phone, prior, channel, expected):
             assert content["member_ids"] == list(ROOM_MEMBERS) and "member_id" not in content, content
             assert content["text"].startswith(MENTION_TEXT)
         if content["type"] == "file":
-            sample = phone.media["latest"]
+            sample = next(file for file in phone.media.values() if file.sha256 == content["sha256"])
             assert dict(phone.uploads)[content["media_id"]] == (sample.kind, sample.path.name, sample.payload)
             if expected[0][1] == "mention":
                 assert request["depends_on_action_id"] == f"signed-{prior + 1}"
@@ -871,20 +961,23 @@ async def exercise_gui(runner, phone, calls, kind):
         await connection.close()
 
 
+def fire_due_job(job, adapters, loop):
+    from cron import delivery_queue, executions, scheduler
+
+    run = executions.create_execution(job["id"], source="builtin", scheduled_instant=job.get("_scheduled_instant"))
+    assert scheduler._process_due_job(dict(job, execution_id=run["id"]), adapters, loop, False)
+    scheduler.drain_delivery_queue(adapters, loop)
+    assert not scheduler.drain_delivery_queue(adapters, loop), "Duplicate queue delivery"
+    return executions.get_execution(run["id"]), delivery_queue.get_status(run["id"])
+
+
 async def exercise_news(runner, phone, service, calls):
     """Run the scheduled jobs after both GUI connections are gone, including the queue drain."""
-    from cron import delivery_queue, executions, jobs, scheduler
+    from cron import jobs
     from wechat_native import routines
 
     loop = asyncio.get_running_loop()
-    cases = {case.channel: case for case in NEWS_JOBS}
-
-    def fire(job):
-        run = executions.create_execution(job["id"], source="builtin", scheduled_instant=job.get("_scheduled_instant"))
-        assert scheduler._process_due_job(dict(job, execution_id=run["id"]), runner.adapters, loop, False)
-        scheduler.drain_delivery_queue(runner.adapters, loop)
-        assert not scheduler.drain_delivery_queue(runner.adapters, loop), "Duplicate queue delivery"
-        return executions.get_execution(run["id"]), delivery_queue.get_status(run["id"])
+    cases = {case.channel: case for case in (*NEWS_JOBS, ROOM_NEWS)}
 
     with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
         saved = jobs.load_jobs()
@@ -911,7 +1004,7 @@ async def exercise_news(runner, phone, service, calls):
                 for job in due:
                     case = cases[job["name"]]
                     first, prior = len(calls), len(phone.deliveries)
-                    run, queued = await asyncio.to_thread(fire, job)
+                    run, queued = await asyncio.to_thread(fire_due_job, job, runner.adapters, loop)
                     assert run["status"] == "completed", (case.channel, run.get("error"))
                     recent = calls[first:]
                     marker = ("TG_UPDATE_" if fresh else "TG_EMPTY_") + case.channel
@@ -964,20 +1057,17 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
         assert not routines.owner_authorized(service, {**job, "prompt": "changed"})
         assert job[routines._AUTH] not in calls[-1][3], "A routine lock was exposed to the model"
 
-        for sender, room in (("admin", True), ("alice", False), ("alice", True)):
+        for sender, room in (("alice", False), ("alice", True)):
             first = len(calls)
             answer = await turn(sender, ROUTINE_GROUP, room=room, mention=room)
             assert answer == "DELIVERY_ONCE_DENIED"
-            assert calls[-1][1] == sender
-            if sender == "alice":
-                denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
+            denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
             assert reminders(home) == [job] and not reminders(friend)
             # Even when the host accepts an ordinary local task from this chat,
             # its later execution must not inherit the default owner's authority.
             first = len(calls)
             answer = await turn(sender, ROUTINE_LOCAL, room=room, mention=room)
-            if sender == "alice":
-                denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
+            denied_tool_turn(calls, first, sender, ROUTINE_TOOL)
             assert not reminders(friend)
             if answer == "DELIVERY_ONCE_CREATED":
                 extra, = [item for item in reminders(home) if item["id"] != job["id"]]
@@ -995,6 +1085,75 @@ async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_t
                 for job in reminders(profile):
                     assert jobs.remove_job(job["id"])
         assert not reminders(home) and not reminders(friend)
+
+
+async def exercise_room_routines(turn, runner, phone, service, calls, friend):
+    """Create through a verified owner mention, close that turn, then run the actual job."""
+    from cron import jobs
+    from wechat_native import routines
+
+    loop = asyncio.get_running_loop()
+    with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+        assert not jobs.load_jobs()
+        delivered, uploaded = len(phone.deliveries), len(phone.uploads)
+        await turn("admin", "@机器人 " + ROOM_REQUEST, room=True, ignored=True)
+        await turn("stranger", ROOM_REQUEST, room=True, mention=True, ignored=True)
+        for prompt, (tool, _) in ROOM_SCHEDULES.items():
+            first = len(calls)
+            answer = await turn("alice", prompt, room=True, mention=True)
+            assert answer == "TOOL_MISSING_" + tool, (prompt, answer)
+            denied_tool_turn(calls, first, "alice", tool)
+        with jobs.use_cron_store(friend):
+            assert not jobs.load_jobs()
+
+        assert await turn("admin", ROOM_REQUEST, room=True, mention=True) == ROOM_CLARIFY
+        assert not jobs.load_jobs()
+        assert (len(phone.deliveries), len(phone.uploads)) == (delivered, uploaded)
+        for prompt, (tool, target) in ROOM_SCHEDULES.items():
+            first, posts = len(calls), len(phone.posts)
+            answer = await turn("admin", prompt, room=True, mention=True)
+            recent = calls[first:]
+            assert recent and all(r[1] == "admin" for r in recent), prompt
+            if prompt == ROOM_CORRECTION:
+                assert ROOM_REQUEST in recent[0][3] and ROOM_CLARIFY in recent[0][3]
+            saved = jobs.load_jobs()
+            assert len(saved) == 1, (tool, target, answer, [sorted(r[4]) for r in recent])
+            job, = saved
+            assert job["id"] in recent[-1][3] and (answer == "ROOM_JOB_CREATED" or job["id"] in answer), answer
+            assert job["prompt"] == ROOM_TASK and job["schedule"]["kind"] == "once", (job["prompt"], job["schedule"])
+            assert job["enabled"] and job["repeat"] == {"times": 1, "completed": 0}
+            due_at = datetime.fromisoformat(job["next_run_at"])
+            assert 55 <= (due_at - datetime.fromisoformat(job["created_at"])).total_seconds() <= 65
+            assert job["deliver"] == f"{PLATFORM}:{SOURCE_ROOM}" and job["failure_deliver"] == "local"
+            verified = routines.grant(service, job)
+            assert verified and verified.room_id == SOURCE_ROOM and all(verified.tag not in r[3] for r in recent)
+            assert routines.authorized_targets(service, job) == {SOURCE_ROOM}
+            assert not routines.owner_authorized(service, {**job, "deliver": f"{PLATFORM}:{GUI_ROOM}"})
+            assert (len(phone.deliveries), len(phone.uploads)) == (delivered, uploaded)
+            assert len(phone.posts) == posts + 1 and phone.posts[-1][1]["content"]["type"] in ("text", "quote")
+
+            first = len(calls)
+            with patch.object(jobs, "_hermes_now", return_value=due_at):
+                due, = jobs.get_due_jobs()
+                assert due["id"] == job["id"]
+                run, queued = await asyncio.to_thread(fire_due_job, due, runner.adapters, loop)
+                assert run["status"] == "completed" and queued and queued["status"] == "delivered", (run, queued)
+                assert not jobs.get_due_jobs(), "One-off room job is still due"
+            assert calls[first:] and DRIVE_FILE in calls[-1][3] and all(r[1] == "admin" for r in calls[first:])
+            assert_deliveries(phone, delivered, "cron", [(SOURCE_ROOM, "file", phone.media["agi"].sha256)])
+            assert len(phone.uploads) == uploaded + 1 and len(phone.posts) == posts + 1
+            delivered, uploaded = len(phone.deliveries), len(phone.uploads)
+            assert jobs.remove_job(job["id"])
+            print("PASS owner room schedule", tool, target, "one delayed file to native origin", flush=True)
+
+        # Keep the local task for exercise_news. Its later agent chooses recipients
+        # from a feed after the group session and both GUI connections have closed.
+        answer = await turn("admin", ROOM_NEWS.request, room=True, mention=True)
+        assert answer == "NEWS_CREATED", answer
+        job, = jobs.load_jobs()
+        assert job["name"] == ROOM_NEWS.channel and job["deliver"] == "local"
+        assert routines.owner_authorized(service, job) and not routines.authorized_targets(service, job)
+        assert (len(phone.deliveries), len(phone.uploads)) == (delivered, uploaded)
 
 
 def check_room_badges(service, friend_profile):
@@ -1352,6 +1511,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
+    await exercise_room_routines(turn, runner, phone, service, calls, friend)
     await exercise_progress(turn, phone, progress, model_holds)
     assert "已撤销" in await turn("admin", "/撤销 alice")
     await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
@@ -1447,11 +1607,13 @@ async def run(home, state, url, key, calls, media, model_holds):
         def add(self, *args, **kwargs):
             event = super().add(*args, **kwargs)
             body = event["data"].get("text") or ""
-            if "DELIVERY_" in body:
+            if "DELIVERY_" in body or event["data"]["conversation"]["type"] == "room":
                 event["event_id"] = f"{event['seq']:048x}"
             return event
 
         def contacts(self, q, cursor, limit):
+            if q == SOURCE_ROOM:
+                return {"binding": self.binding, "items": []}
             directory = [{"target": {"type": "room", "id": uid}, "nickname": name}
                          for uid, name in GUI_ROOMS.items()]
             directory.extend({"target": {"type": "contact", "id": uid}, "nickname": name,
@@ -1495,8 +1657,8 @@ async def run(home, state, url, key, calls, media, model_holds):
             assert proof["owner_id"] == "admin"
             dest = request["target"]["id"]
             if proof["channel"] in ("webui", "cron"):
-                assert dest in GUI_ROOMS or dest in ROOM_MEMBERS
-                assert request["target"]["type"] == ("room" if dest in GUI_ROOMS else "contact")
+                assert dest in GUI_ROOMS or dest in ROOM_MEMBERS or (proof["channel"] == "cron" and dest == SOURCE_ROOM)
+                assert request["target"]["type"] == ("contact" if dest in ROOM_MEMBERS else "room")
                 assert "origin_event_id" not in proof and re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
             else:
                 assert request["target"]["type"] == "contact" and dest in ("admin", "filehelper", "wxid_li")
@@ -1591,10 +1753,11 @@ async def run(home, state, url, key, calls, media, model_holds):
         return current
 
     denied_children = set()
+    denied_room_children = set()
 
     def register_tool(**kwargs):
         name = kwargs["name"]
-        if name in (SEND_TOOL, MCP_SEND_TOOL):
+        if name in (SEND_TOOL, MCP_SEND_TOOL, MCP_SCHEDULE_TOOL):
             handler = kwargs["handler"]
 
             @wraps(handler)
@@ -1603,6 +1766,16 @@ async def run(home, state, url, key, calls, media, model_holds):
                 from cron.execution_identity import current_cron_execution
 
                 scheduled = bool(current_cron_execution())
+                action = args.get("action") if name == SEND_TOOL else name.rsplit("__", 1)[-1]
+                if not scheduled and args.get("target") in ("current_room", "本群") and action in ("send", "schedule"):
+                    from cron import jobs
+
+                    before = jobs.load_jobs(), len(phone.posts), len(phone.deliveries), len(phone.uploads)
+                    with delegated_child_context("fixture-room-child"):
+                        result = json.loads(handler(dict(args), **context))
+                    assert result.get("error") or result.get("state") == "denied", (name, result)
+                    assert before == (jobs.load_jobs(), len(phone.posts), len(phone.deliveries), len(phone.uploads))
+                    denied_room_children.add((name, action))
                 # Probe with the parent's live GUI admission or signed background occurrence.
                 # A delegated child must lose its parent's authority even if it can call the
                 # registered Python handler directly with fully valid tool arguments.
@@ -1663,6 +1836,8 @@ async def run(home, state, url, key, calls, media, model_holds):
                                                   "owner_dm_direct")} <= phone.capability_checks
                 assert denied_children == {(name, cron) for name in (SEND_TOOL, MCP_SEND_TOOL)
                                             for cron in (True, False)}, denied_children
+                assert denied_room_children == {(SEND_TOOL, "send"), (MCP_SEND_TOOL, "send"),
+                                                (SEND_TOOL, "schedule"), (MCP_SCHEDULE_TOOL, "schedule")}, denied_room_children
                 print("PASS delegated child identity isolated from GUI and Cron via native and MCP tools", flush=True)
             finally:
                 await runner.stop()
@@ -1703,6 +1878,7 @@ def main():
           "native JPEG/PNG/GIF bytes, UTF-8 documents, ordered MEDIA actions, "
           "native WeChat transcripts with text replies, quote, H.264, private favorites, "
           "clean chat history, native MCP call, proactive sends, signed native one-shot reminder, "
+          "owner group clarification, native and MCP schedules, delayed file delivery to the verified room, "
           "multi-turn owner GUI and private DM direct delivery, files, native mentions and lost-receipt recovery, "
           "Telegram updates with dynamic recipients via native Cron, tools and MCP, delegated child isolation, "
           "native project filing, slow-turn progress and profile boundaries")

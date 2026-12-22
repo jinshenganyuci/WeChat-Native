@@ -13,7 +13,7 @@ from ..compat.native import (BasePlatformAdapter, MessageEvent, SendResult,
                                     _ExtractedResponse)
 from ..compat.native import ProfileRoute
 
-from . import activation, favorites, proactive, progress_signals, projects, routines
+from . import activation, favorites, owner_room, proactive, progress_signals, projects, routines
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from ..core.progress import ProgressTurn
@@ -226,6 +226,7 @@ class NativeAdapter(BasePlatformAdapter):
                                timestamp=datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00")))
             self._tickets[key] = ticket
             marker = favorites.begin_turn(self, ticket, fields.get('text'))
+            room_marker = owner_room.begin(self, ticket)
             observer = progress_signals.begin(self, ticket, progress.set_stage)
             try:
                 session = self._event_session_key(msg)
@@ -236,6 +237,7 @@ class NativeAdapter(BasePlatformAdapter):
                 if task is not None:
                     await asyncio.shield(task)
             finally:
+                owner_room.current.reset(room_marker)
                 progress_signals.end(observer)
                 if marker is not None:
                     favorites.end_turn(marker)
@@ -281,6 +283,8 @@ class NativeAdapter(BasePlatformAdapter):
                                         resolve_toolset(name))}
                         if favorites.owner_ticket(ticket):
                             selected.update((favorites.TOOL, proactive.TOOL))
+                        elif owner_room.eligible(ticket):
+                            selected.add(proactive.TOOL)
                         if selected and not selected & enabled_mcp_server_names(cfg):
                             # Gateway resolves this list again. Preserve an empty native MCP
                             # selection rather than letting the resolver add its defaults.
@@ -359,7 +363,7 @@ class NativeAdapter(BasePlatformAdapter):
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, **kwargs):
         ticket = self._tickets.get(event.message_id)
-        if ticket and ticket.matches(event.source) and favorites.owner_ticket(ticket):
+        if ticket and ticket.matches(event.source) and (favorites.owner_ticket(ticket) or owner_room.eligible(ticket)):
             card = proactive.card(ticket)
             if card is not None or ticket.favorite_read.is_set():
                 # Delivery receipts and private favorites must not trigger another upload.

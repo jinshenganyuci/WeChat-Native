@@ -144,7 +144,10 @@ def _submit(db, phone, key, request, **proof):
     # From here on a process death, timeout or missing by-key result can only
     # lead to lookup. Never infer that a lost HTTP response means 'unsent'.
     try:
-        receipt = phone.submit_delivery(key, request, **proof)
+        if "reply_to_event_id" in request:
+            receipt = phone.submit(key, request)
+        else:
+            receipt = phone.submit_delivery(key, request, **proof)
     except PhoneError as exc:
         # Preserve ambiguity on a transport failure or an unclassified server
         # error. A matching phone receipt always wins a race with this update.

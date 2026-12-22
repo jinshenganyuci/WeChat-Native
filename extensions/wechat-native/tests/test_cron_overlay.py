@@ -170,7 +170,8 @@ class CronOverlayTests(unittest.TestCase):
         from hermes_cli import web_server_cron as web
 
         for platform, kind, profile, cron in (("wechat_native", "dm", "other", ""),
-                                               ("wechat_native", "group", "", ""),
+                                               ("wechat_native", "group", "other", ""),
+                                               ("wechat_native", "group", "default", "true"),
                                                ("local", "dm", "other", ""),
                                                ("local", "dm", "default", "true"),
                                                ("local", "group", "", "")):
@@ -309,18 +310,65 @@ class CronOverlayTests(unittest.TestCase):
             self.assertEqual(self.create(deliver="local")["deliver"], "local")
         self.assertEqual(self.verified.call_count, 2)
 
-    def test_a_forged_owner_dm_environment_cannot_sign_a_local_job(self):
+    def test_group_turn_persists_signed_room_and_preserves_it_across_dashboard_edits(self):
+        from hermes_cli import web_server_cron as web
+        from wechat_native import proactive, routines, service
+
+        owner = NS(profiles=NS(root=self.home), phone=NS(binding={"account_id": "test"}))
+        self.verified.side_effect = routines.bind
+        room = "123@chatroom"
+        actor = NS(source="owner_room", room_id=room, guard=Mock())
+        env = {"HERMES_SESSION_PLATFORM": "wechat_native", "HERMES_SESSION_CHAT_TYPE": "group",
+               "HERMES_SESSION_PROFILE": "default", "HERMES_SESSION_CHAT_ID": "untrusted@chatroom"}
+        origin = {"platform": "wechat_native", "chat_id": "untrusted@chatroom", "thread_id": "untrusted"}
+        with (patch.object(web, "_cron_profile_home", return_value=("default", self.home)),
+              patch.object(service, "Service", return_value=owner),
+              patch.object(proactive, "lookup", side_effect=AssertionError("room not saved as a contact")),
+              patch.object(routines.dispatch, "owner_id", return_value="wxid_admin"),
+              patch.object(routines.dispatch, "sandbox_allows", return_value=True),
+              patch.object(routines.dispatch, "authorization_tag", side_effect=lambda _, data:
+                           hmac.digest(b"test only", data, hashlib.sha256).hex())):
+            with (patch("gateway.session_context.bound_session_env", side_effect=lambda key: env.get(key, "")),
+                  patch.object(proactive, "_context", return_value=(owner, actor))):
+                for dest in (None, "origin", "wechat_native:current_room", "wechat_native:" + room, "local"):
+                    with self.subTest(destination=dest):
+                        job = self.create(deliver=dest, schedule="every 10m", origin=origin if dest else None)
+                        saved = jobs.get_job(job["id"])
+                        key = "_wn_tools" if dest == "local" else "_wn_delivery"
+                        self.assertEqual(saved["deliver"], "local" if dest == "local" else "wechat_native:" + room)
+                        self.assertEqual(routines.grant(owner, saved).room_id, room)
+                        self.assertTrue(jobs._wn_has_grant(saved))
+                        self.assertIn("wechat_send", self.scheduler._resolve_cron_enabled_toolsets(saved, {}))
+                        self.assertNotIn(saved[key]["tag"], self.scheduler._build_job_prompt(saved))
+                        snap = delivery._snapshot_delivery_job(saved)
+                        saved[key]["room_id"] = "changed@chatroom"
+                        self.assertIsNone(routines.grant(owner, saved))
+                        self.assertEqual(routines.grant(owner, snap).room_id, room)
+            with patch.object(proactive, "_context", side_effect=proactive.Invalid("no verified turn")):
+                for saved in jobs.load_jobs():
+                    with self.assertRaises(ValueError):
+                        jobs.update_job(saved["id"], {"deliver": "local", "prompt": "changed"})
+                    self.assertEqual(jobs.get_job(saved["id"])["deliver"], saved["deliver"])
+            for destination in ("wechat_native:" + room, "local"):
+                public = web._call_cron_for_profile("default", "update_job", job["id"], {"deliver": destination})
+                self.assertFalse({"_wn_delivery", "_wn_tools"} & public.keys())
+                self.assertEqual(routines.grant(owner, jobs.get_job(job["id"])).room_id, room)
+
+    def test_forged_wechat_environments_cannot_sign_or_select_a_room(self):
         from wechat_native import proactive, routines
 
         self.verified.side_effect = routines.bind
-        values = {"HERMES_SESSION_PLATFORM": "wechat_native", "HERMES_SESSION_CHAT_TYPE": "dm"}
+        values = {"HERMES_SESSION_PLATFORM": "wechat_native", "HERMES_SESSION_CHAT_ID": "fake@chatroom"}
         with (patch("gateway.session_context.bound_session_env", side_effect=lambda key: values.get(key, "")),
               patch.object(proactive, "_context", side_effect=proactive.Invalid("not a verified owner"))):
-            local = self.create(deliver="local")
-            self.assertFalse({"_wn_tools", "_wn_delivery"} & local.keys())
-            with self.assertRaises(ValueError):
-                self.create(deliver="wechat_native:filehelper")
-        self.assertEqual(self.verified.call_count, 2)
+            for kind in ("dm", "group"):
+                values["HERMES_SESSION_CHAT_TYPE"] = kind
+                local = self.create(deliver="local")
+                self.assertFalse({"_wn_tools", "_wn_delivery"} & local.keys())
+                for dest in (None, "origin", "wechat_native:current_room", "wechat_native:filehelper"):
+                    with self.subTest(kind=kind, dest=dest), self.assertRaises(ValueError):
+                        self.create(deliver=dest)
+        self.assertEqual(len(jobs.load_jobs()), 2)
 
     def test_owned_mcp_schedule_persists_before_any_gateway_or_dashboard_session(self):
         from wechat_native import proactive, routines

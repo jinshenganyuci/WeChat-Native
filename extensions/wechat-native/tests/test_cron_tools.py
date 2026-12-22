@@ -58,17 +58,23 @@ class CronToolsTests(unittest.TestCase):
             "get_execution": lambda eid: self.execution if eid == self.eid else None,
             "in_delegated_child": lambda **_: False, "is_delegated_child_context": lambda: False,
             "fork_origin": lambda: False, "cancel_requested": lambda *_: False,
-            "JOB_DEFINITION_FIELDS": frozenset({"name", "prompt", "schedule", "deliver", "failure_deliver"}),
+            "JOB_DEFINITION_FIELDS": frozenset({"name", "prompt", "schedule", "deliver", "failure_deliver", "origin"}),
             "_normalize_job_record": dict, "_normalize_deliver_value": lambda val: val or "local",
             "validate_media_delivery_path": lambda path: path if Path(path).parent == self.home / "workspace" else None,
         }))
         self.sign("wxid_friend")
 
-    def sign(self, target, *, route="local"):
+    def sign(self, target, *, route="local", room_id="", origin=None):
         self.job = dict(id=self.jid, execution_id=self.eid, name="频道更新", created_at="created",
                         enabled=True, state="scheduled", schedule={"kind": "interval", "minutes": 10},
-                        prompt=f"检查 Telegram，有更新时通过微信发给 {target}，无更新时保持静默。", deliver=route)
-        routines.bind(self.job, dashboard=True)
+                        prompt=f"检查 Telegram，有更新时通过微信发给 {target}，无更新时保持静默。",
+                        deliver=route, origin=origin)
+        if room_id:
+            actor = proactive.Actor("owner_room", "wxid_admin", "thread", "event", self.service.phone.binding.copy(),
+                                    lambda: True, room_id=room_id)
+            routines.bind(self.job, request=(self.service, actor))
+        else:
+            routines.bind(self.job, dashboard=True)
         self.snapshot = deepcopy(self.job)
 
     def call(self, target="wxid_friend", **kwargs):
@@ -89,6 +95,62 @@ class CronToolsTests(unittest.TestCase):
                 self.eid = "c"*32
                 self.identity.execution_id = self.execution["id"] = self.eid
         self.gui.assert_not_called()
+
+    def test_signed_room_tools_use_the_source_id_without_a_saved_contact(self):
+        room = "555@chatroom"
+        self.directory.pop(room)
+        self.directory["777@chatroom"] = "开发群"
+        self.env["HERMES_SESSION_CHAT_ID"] = "777@chatroom"
+        for route in ("local", "wechat_native:current_room"):
+            with self.subTest(route=route):
+                self.send.reset_mock()
+                with patch.object(self.service.phone, "contacts", side_effect=AssertionError("no name lookup")):
+                    self.sign("值班同事", route=route, room_id=room)
+                    self.assertEqual(routines.grant(self.service, self.snapshot).room_id, room)
+                    for target in ("current_room", "本群", room):
+                        people = cron_tools.run(dict(action="members", target=target))
+                        self.assertEqual([m["id"] for m in people["items"]], ["wxid_lin", "wxid_zhou"])
+                        result = self.call(target, members=["小林", "小周"])
+                        self.assertEqual(result.get("state"), "sent", result)
+                        sent = self.send.call_args.kwargs
+                        self.assertEqual(sent["target"], room)
+                        self.assertEqual(sent["source"], "cron")
+                        self.assertEqual(list(sent["member_ids"]), ["wxid_lin", "wxid_zhou"])
+                        self.assertEqual(sent["text"], "@小林\u2005@小周\u2005频道更新")
+                        self.assertTrue(sent["live"]())
+                    self.assertEqual(self.send.call_count, 3)
+                    self.assertEqual(len({c.kwargs["operation"] for c in self.send.call_args_list}), 1)
+                self.assertEqual(self.call(["小李", "开发群"], text="请跟进")["state"], "sent")
+                self.assertEqual([c.kwargs["target"] for c in self.send.call_args_list[3:]],
+                                 ["wxid_friend", "777@chatroom"])
+        self.gui.assert_not_called()
+
+    def test_room_must_survive_verification_in_both_the_snapshot_and_current_job(self):
+        for route, key in (("local", routines._TOOLS), ("wechat_native:current_room", routines._AUTH)):
+            self.sign("值班同事", route=route, room_id="555@chatroom")
+            for record in (self.job[key], self.snapshot[key]):
+                for value in ("777@chatroom", None):
+                    with self.subTest(route=route, value=value), patch.dict(record):
+                        if value:
+                            record["room_id"] = value
+                        else:
+                            record.pop("room_id")
+                        self.assertIn("error", self.call("current_room"))
+                        self.assertIn("error", self.call("小李"))
+        self.send.assert_not_called()
+
+    def test_origin_route_prompt_and_session_cannot_supply_a_missing_room_grant(self):
+        room = "555@chatroom"
+        self.env["HERMES_SESSION_CHAT_ID"] = room
+        self.directory.update({"wxid_alias": "current_room", "777@chatroom": "本群"})
+        for route in ("local", "wechat_native:" + room):
+            self.sign(room, route=route, origin={"platform": "wechat_native", "chat_id": room})
+            self.assertEqual(routines.grant(self.service, self.snapshot).room_id, "")
+            for alias in ("current_room", "本群"):
+                with self.subTest(route=route, alias=alias):
+                    self.assertNotEqual(self.call(alias).get("state"), "sent")
+                    self.assertNotIn("items", cron_tools.run(dict(action="members", target=alias)))
+        self.send.assert_not_called()
 
     def test_file_from_workspace(self):
         file = self.home / "workspace" / "update.txt"

@@ -92,11 +92,11 @@ def snapshot(service, *, binding_token=None, action=None):
 def standalone_context():
     """A chat, fork, CLI child, or Cron execution must use its own in-process authority."""
     from ..compat import native
-    from . import favorites
+    from . import favorites, owner_room
 
     return (not native.in_delegated_child(include_subprocesses=True) and not native.fork_origin()
             and not native.current_execution() and not native.current_cron_execution()
-            and not favorites._SCOPE.get() and not native.viewer_turn.get()
+            and not favorites._SCOPE.get() and not owner_room.current.get() and not native.viewer_turn.get()
             and native.bound_session_env('HERMES_SESSION_PROFILE') in ('', 'default')
             and os.environ.get('HERMES_SESSION_PROFILE', '') in ('', 'default')
             and not any(native.bound_session_env(k) or os.getenv(k) for k in (

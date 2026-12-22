@@ -18,7 +18,7 @@ import time
 from typing import Callable
 
 from ..core.access import AccessError, _person
-from . import pairing_manager as manager
+from . import owner_room, pairing_manager as manager
 from .delivery_policy import sandbox_allows
 from .outbound import Unsendable, attachment_hint
 from ..core.outbox import prepare_parts
@@ -60,12 +60,17 @@ def owner_id(service) -> str:
                     or service.access._pending(db)
                     or grant["identity"] != service.profiles.identity("default", create=False)):
                 raise AccessError(_DENIED)
-            if bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native":
-                if (bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
-                        or bound_session_env("HERMES_SESSION_USER_ID") != grant["wxid"]
-                        or bound_session_env("HERMES_SESSION_CHAT_ID") != grant["wxid"]):
-                    raise AccessError(_DENIED)
-            return grant["wxid"]
+            owner = grant["wxid"]
+        # Room verification re-opens the grants store to validate the original event.
+        if owner_room.current.get():
+            if not owner_room.live(service, owner):
+                raise AccessError(_DENIED)
+        elif bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native":
+            if (bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
+                    or bound_session_env("HERMES_SESSION_USER_ID") != owner
+                    or bound_session_env("HERMES_SESSION_CHAT_ID") != owner):
+                raise AccessError(_DENIED)
+        return owner
     except (AttributeError, OSError, RuntimeError, KeyError, TypeError, ValueError):
         raise AccessError(_DENIED) from None
 
@@ -326,9 +331,21 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
     result = {"state": "denied", "sent": 0, "parts": 0}
     try:
         owner = owner_id(service)
-        if (not sandbox_allows(owner, target, service=service) or not isinstance(operation, str) or not operation.strip()
-                or not 0 < timeout <= 600 or not _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation)
-                or not callable(live) or not live()):
+        reply = source == "owner_room"
+
+        def authorized_target():
+            scope = owner_room.current.get()
+            if reply:
+                # This existing phone channel independently checks the original
+                # event, its sender, expiry, native mention and exact room.
+                return bool(scope and not confirmation and not member_id and not member_ids
+                            and scope[1].chat == target and scope[1].event["event_id"] == event_id
+                            and owner_room.live(service, owner))
+            return (not scope and sandbox_allows(owner, target, service=service)
+                    and _proof_ok(source, target not in (owner, "filehelper"), event_id, confirmation))
+
+        if (not isinstance(operation, str) or not operation.strip() or not 0 < timeout <= 600
+                or not callable(live) or not live() or not authorized_target()):
             return result
         if not isinstance(media, (list, tuple)) or not isinstance(text, str) or "\0" in text:
             return _failure(result, "invalid_payload")
@@ -338,12 +355,13 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
         ids = list(member_ids) if member_ids else ([member_id] if member_id else [])
         if ids and not _valid_mention(target, ids, text, assembled=True):
             return _failure(result, "invalid_mention")
-        _secret()
+        if not reply:
+            _secret()
         binding, phone = service.phone.binding, service.phone
 
         def allowed():
             return (live() and service.phone is phone and phone.binding == binding
-                    and sandbox_allows(owner, target, service=service) and owner_id(service) == owner)
+                    and authorized_target() and owner_id(service) == owner)
 
         items = [{"type": "text", "text": text}] if text and not ids else []
         for item in media:
@@ -405,11 +423,15 @@ def deliver(service, *, source: str, target: str, operation: str, text: str = ""
                                "deadline": datetime.fromtimestamp(expires, timezone.utc).isoformat()}
                     if result["sent"]:
                         request["depends_on_action_id"] = result["action_id"]
-                    secret = _secret()
+                    if reply:
+                        request["reply_to_event_id"] = event_id
+                        proof = {}
+                    else:
+                        proof = dict(channel=source, owner_id=owner, origin_event_id=event_id,
+                                     confirmation=confirmation, secret=_secret())
                     result.pop("replayed", None)
                     result["state"] = "unknown"
-                    _submit(db, phone, k, request, channel=source, owner_id=owner, origin_event_id=event_id,
-                            confirmation=confirmation, secret=secret)
+                    _submit(db, phone, k, request, **proof)
                 if _row(db, k)["state"] == "unknown":
                     result["state"] = "unknown"
                 # A completed part should not consume a later part's receipt budget.

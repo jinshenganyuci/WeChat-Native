@@ -206,6 +206,107 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.send()["state"], "denied")
         self.assertFalse(self.sent)
 
+    def _owner_room(self):
+        from test_pump import Device
+        from wechat_native.hermes import owner_room
+        from wechat_native.compat import native
+        import threading
+
+        room, event_id = "123@chatroom", "b" * 48
+        event = Device().add(sender_id=self.admin, text="是 agi，打错了", mentions_self=True,
+                             mentions_verified=True, native_mentions=["self"],
+                             conversation={"type": "room", "id": room})
+        event.update(binding=self.binding.copy(), event_id=event_id)
+        ticket = NS(event=event, owner=True, profile="default", token="grant", chat=room, thread="thread")
+        adapter = NS(service=self.s, halt=threading.Event(), _tickets={event_id: ticket})
+        self.s.route = Mock(return_value=ticket.token)
+        self.s.access.destination = Mock(return_value=("default", True))
+        self.bound = {"HERMES_SESSION_" + k: v for k, v in {
+            "PLATFORM": "wechat_native", "CHAT_TYPE": "group", "CHAT_ID": room, "USER_ID": self.admin,
+            "ACTOR_ID": self.admin, "MESSAGE_ID": event_id, "THREAD_ID": ticket.thread}.items()}
+        self.enterContext(patch.dict(vars(native), {"fork_origin": lambda: False}))
+        self.addCleanup(owner_room.current.reset, owner_room.begin(adapter, ticket))
+        return adapter, ticket
+
+    def test_live_mention_is_scoped_to_one_owner_event_and_one_room(self):
+        from wechat_native import proactive
+        from wechat_native.hermes import favorites, owner_room
+        from wechat_native.compat import native
+
+        adapter, ticket = self._owner_room()
+        self.assertFalse(favorites.owner_ticket(ticket))
+        self.assertIsNone(favorites._SCOPE.get())
+        service, actor = proactive._context()
+        actor.guard(service)
+        self.assertEqual((actor.source, actor.room_id), ("owner_room", ticket.chat))
+        for ref in ("current_room", "本群", ticket.chat):
+            result = proactive._request(service, actor, {"action": "search", "target": ref})
+            self.assertEqual([row["id"] for row in result["items"]], [ticket.chat])
+
+        def denied():
+            self.assertFalse(actor.live())
+            with self.assertRaises(AccessError):
+                actor.guard(service)
+            with self.assertRaises(AccessError):
+                dispatch.owner_id(service)
+
+        for field in (*self.bound, "HERMES_SESSION_PROFILE", "HERMES_CRON_SESSION"):
+            with self.subTest(field=field), patch.dict(self.bound, {field: "other"}):
+                denied()
+        for field, value in (("mentions_verified", False), ("mentions_self", False),
+                             ("mentions_all", True), ("native_mentions", []),
+                             ("sender_id", "someone"), ("direction", "outgoing")):
+            with self.subTest(field=field), patch.dict(ticket.event["data"], {field: value}):
+                denied()
+        with patch.dict(ticket.event, occurred_at="2001-01-01T00:00:00+00:00"):
+            denied()
+        with patch.dict(self.phone.binding, binding_epoch=4):
+            denied()
+        with patch.dict(vars(native), {"fork_origin": lambda: "fork"}):
+            denied()
+        with patch.dict(adapter._tickets, {}, clear=True):
+            denied()
+        self.delegated = True
+        denied()
+        self.delegated = False
+        with patch.object(service, "route", return_value=None):
+            denied()
+        with patch.object(service.access, "destination", return_value=("other", False)):
+            denied()
+        marker = owner_room.current.set(None)
+        try:
+            denied()
+        finally:
+            owner_room.current.reset(marker)
+        adapter.halt.set()
+        denied()
+        self.assertFalse(self.sent)
+
+    def test_current_room_tool_replies_have_real_receipts_and_no_cross_chat_transport(self):
+        from wechat_native import proactive
+
+        _, ticket = self._owner_room()
+        service, actor = proactive._context()
+        self.phone.submit = Mock(return_value=self.receipt("room-message", "sent"))
+        args = dict(action="send", target="current_room", text="更新", request_id="release")
+        for ref in ("current_room", "本群", ticket.chat):
+            result = proactive._request(service, actor, {**args, "target": ref})
+            self.assertEqual(result["state"], "sent")
+        self.phone.submit.assert_called_once()
+        sent = self.phone.submit.call_args.args[1]
+        self.assertEqual(sent["target"], ticket.event["data"]["conversation"])
+        self.assertEqual(sent["reply_to_event_id"], ticket.event["event_id"])
+        self.assertNotIn("delivery", sent)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            for kw in (dict(event_id="b" * 48, target="other@chatroom"), dict(event_id="a" * 48),
+                       dict(event_id="b" * 48, member_id="wxid_member"), dict(source="webui"),
+                       dict(source="cron", confirmation="e" * 64)):
+                payload = dict(target=ticket.chat, source="owner_room", operation="forged", live=actor.live)
+                payload.update(kw)
+                self.assertEqual(self.send(**payload)["state"], "denied")
+        self.phone.submit.assert_called_once()
+        self.assertFalse(self.sent)
+
     def test_replay_and_changed_tail_rejected_across_processes(self):
         text = "标题\n" + "测试🍵文本。" * 680 + "\n代码"
         result = self.send(text=text)

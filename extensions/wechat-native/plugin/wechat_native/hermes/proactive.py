@@ -17,9 +17,9 @@ import time
 from ..core import mentions, proactive_pending as pending
 from ..core.access import AccessError
 from ..core.receipts import claim_recipients
-from ..core.addressing import _FILE, _SELF, _display, _value, lookup, unique
+from ..core.addressing import _FILE, _ROOM_ID, _SELF, _display, _value, lookup, unique
 from ..core.proactive_pending import Ambiguous, Invalid, digest
-from . import dispatch, favorites
+from . import dispatch, favorites, owner_room
 from .outbound import Unsendable, attachment_hint
 from .phone import PhoneError
 
@@ -39,13 +39,21 @@ class Actor:
     turn: str
     binding: dict
     live: object
+    room_id: str = ""
 
     @property
     def scope(self):
-        return digest([self.source, self.owner, self.session, self.binding])
+        values = [self.source, self.owner, self.session, self.binding]
+        if self.room_id:
+            values.append(self.room_id)
+        return digest(values)
 
     def guard(self, service):
-        if (self.source not in ("owner_dm", "webui", "cron", "mcp") or not self.session
+        if (self.source not in ("owner_dm", "owner_room", "webui", "cron", "mcp") or not self.session
+                or (self.source == "owner_room" and not self.room_id)
+                or not isinstance(self.room_id, str)
+                or (self.room_id and (self.source not in ("owner_room", "cron")
+                                      or not _ROOM_ID.fullmatch(self.room_id)))
                 or not self.turn or not self.owner or not self.live()
                 or service.phone.binding != self.binding or dispatch.owner_id(service) != self.owner):
             raise AccessError(_DENIED)
@@ -63,6 +71,20 @@ def _context():
     from ..compat.native import is_delegated_child_context, bound_session_env, get_hermes_home, fork_origin
     if is_delegated_child_context() or fork_origin() or bound_session_env("HERMES_CRON_SESSION"):
         raise AccessError(_DENIED)
+    scope = owner_room.current.get()
+    if scope:
+        adapter, ticket = scope
+        service = adapter.service
+        event = ticket.event
+        sender = event["data"]["sender_id"]
+
+        def room_live():
+            return owner_room.current.get() is scope and owner_room.live(service, sender)
+
+        if not room_live():
+            raise AccessError(_DENIED)
+        return service, Actor("owner_room", sender, ticket.thread, event["event_id"],
+                              event["binding"].copy(), room_live, room_id=ticket.chat)
     turn = favorites._SCOPE.get()
     if turn:
         adapter, ticket, _ = turn
@@ -101,6 +123,18 @@ def resolve(service, owner, query, *, room=False):
     if room:
         rows = [r for r in rows if r["type"] == "room"]
     return unique(rows, query)
+
+
+def _source_room(actor, query):
+    if query in ("current_room", "本群") or (actor.room_id and query == actor.room_id):
+        if not actor.room_id:
+            raise Invalid("当前会话或任务没有已核实的微信来源群。")
+        return {"type": "room", "name": "本群", "id": actor.room_id}
+
+
+def _destination(service, actor, query, *, room=False):
+    query = _value(query, 256)
+    return _source_room(actor, query) or resolve(service, actor.owner, query, room=room)
 
 
 def _list(args, key, *, optional=False):
@@ -143,10 +177,15 @@ def _plan(service, actor, args):
     members = [] if scheduling else _list(args, "member", optional=True)
     choices = {}
     for query in queries:
-        row = resolve(service, actor.owner, query, room=bool(members))
+        row = _destination(service, actor, query, room=bool(members))
         choices[row["id"]] = row
     actor.guard(service)
-    if any(not dispatch.sandbox_allows(actor.owner, uid, service=service) for uid in choices):
+    if actor.source == "owner_room" and not scheduling:
+        if set(choices) != {actor.room_id}:
+            raise AccessError("手机的群消息回复通道只能即时回复原群。定时任务支持其他收件人。")
+        if members:
+            raise Invalid("手机的即时原群回复接口不支持原生 @。定时投递支持原生 @。")
+    elif any(not dispatch.sandbox_allows(actor.owner, uid, service=service) for uid in choices):
         raise AccessError(_RESTRICTED)
     body = {"choices": list(choices.values())}
     if "request_id" in args:
@@ -194,7 +233,7 @@ def _send_one(service, actor, body, row):
     operation = digest(["wechat-tool-v2", actor.scope, uid, action])
     channel = "webui" if actor.source == "mcp" else actor.source
     proof = ""
-    if channel == "cron" or uid not in (actor.owner, "filehelper"):
+    if channel != "owner_room" and (channel == "cron" or uid not in (actor.owner, "filehelper")):
         proof = digest(["owner-action-v2", actor.source, operation])
     options = {}
     if len(ids) == 1:
@@ -202,20 +241,21 @@ def _send_one(service, actor, body, row):
     elif ids:
         options["member_ids"] = ids
     result = dispatch.deliver(service, source=channel, target=uid, operation=operation,
-                              text=text, media=body["media"], event_id=actor.turn if channel == "owner_dm" else "",
+                              text=text, media=body["media"], event_id=actor.turn if channel in ("owner_dm", "owner_room") else "",
                               confirmation=proof, live=actor.live, timeout=160 if channel == "cron" else 35, **options)
     state = result["state"]
+    destination = "本群" if actor.source == "owner_room" else _display(row)
     if state == "sent":
         note = "（已有回执，未重复发送）" if result.get("replayed") else ""
         if result.get("mention_mode") == "individual":
             note += "（手机端按成员分别原生 @）"
-        message = f"微信已确认发送给{_display(row)}，共 {result['sent']} 条。{note}"
+        message = f"微信已确认发送给{destination}，共 {result['sent']} 条。{note}"
     else:
         reason = result.get("message") or {
             "denied": "当前身份、配对或投递范围已变化。", "unknown": _UNAVAILABLE,
             "conflict": "相同操作编号已用于不同内容，请检查原回执。",
         }.get(state, "未取得全部成功回执。")
-        message = f"{_display(row)} 已确认 {result.get('sent', 0)} 条。{reason}"
+        message = f"{destination} 已确认 {result.get('sent', 0)} 条。{reason}"
     return {**result, "target": uid, "message": message}
 
 
@@ -266,9 +306,11 @@ def _request(service, actor, args, *, preview_only=False):
         raise Invalid("不支持的微信操作或参数。")
     if action in ("search", "members"):
         if action == "search":
-            rows = lookup(service, args.get("target", ""))
+            query = _value(args.get("target", ""), 256, optional=True)
+            room = _source_room(actor, query)
+            rows = [room] if room else lookup(service, query)
         else:
-            row = resolve(service, actor.owner, args.get("target"), room=True)
+            row = _destination(service, actor, args.get("target"), room=True)
             rows = mentions.members(service, row["id"], args.get("member", ""))
         actor.guard(service)
         return {"state": "contacts" if action == "search" else "members", "items": rows,
@@ -308,7 +350,7 @@ def preview(service, actor, args):
 
 
 def card(ticket):
-    if favorites.owner_ticket(ticket):
+    if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
         with _LOCK:
             saved = _CARDS.pop((ticket.thread, ticket.event["event_id"]), None)
             if saved and saved[0] > time.monotonic():
@@ -320,10 +362,12 @@ def _run(service, actor, args):
         result = _request(service, actor, args)
     except Exception as exc:
         result = _failure(exc)
-    # Only the actual WeChat admin DM needs a receipt rendered as plain text.
-    # Desktop and web results stay structured so a search can't hide a later error.
-    if (actor.source == "owner_dm" and isinstance(args, dict) and args.get("action") in ("send", "schedule")
-            and result.get("state") != "choose"):
+    # A completed tool reply must not be uploaded again by the final MEDIA
+    # handler. Leave room scheduling and ordinary conversation to the agent.
+    action = args.get("action") if isinstance(args, dict) else None
+    if ((actor.source == "owner_dm" and action in ("send", "schedule") and result.get("state") != "choose")
+            or (actor.source == "owner_room" and action == "send"
+                and (result.get("sent") or result.get("state") == "unknown"))):
         with _LOCK:
             key = actor.session, actor.turn
             now = time.monotonic()
@@ -354,7 +398,9 @@ def register_tool(ctx):
                    "search 查好友和群，members 查群成员。send 直接发给 target 指定的姓名、备注、微信 ID 或群 ID，"
                    "多个对象传 targets 数组。member 或 members 用于群内原生 @，可只提醒或附带正文和文件。"
                    "AList、UC 等先用相应工具准备本地文件，media 传绝对路径。不同内容可连续调用。"
-                   "schedule 创建一次性或周期任务，指定目标自动投递最终报告，不指定时可在运行中按条件选人推送。"
+                   "schedule 按 Hermes 时间表达式创建任务，in 1m 表示一分钟后执行一次，every 1m 表示每分钟执行。指定目标自动投递最终报告，不指定时可在运行中按条件选人推送。"
+                   "管理员在微信群原生 @ 时可直接创建任务，投递回本群用 target=current_room，到期返回 MEDIA:绝对路径 可发文件。"
+                   "即时回复本群用普通回复、MEDIA:绝对路径 或 send(target=current_room)。"
                    "重试沿用 request_id，主动再发相同内容可用不同编号。按每个目标的回执报告结果，unknown 不代表成功。")
     string = {"type": "string"}
     strings = {"type": "array", "items": string}

@@ -19,11 +19,16 @@ _wn_request_binding = ContextVar("wn_request_binding", default=None)
 
 def _wn_default_deliver(deliver):
     if deliver in (None, "origin"):
-        # Only the verified owner turn can seal this implicit private destination.
+        # The session selects a required check, never a recipient ID. The
+        # adapter alone can resolve current_room from a live owner ticket.
         from gateway.session_context import bound_session_env
-        if (bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native"
-                and bound_session_env("HERMES_SESSION_CHAT_TYPE") == "dm"):
-            return "wechat_native"
+        if bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native":
+            kind = bound_session_env("HERMES_SESSION_CHAT_TYPE")
+            if kind == "dm":
+                return "wechat_native"
+            if (kind == "group" and bound_session_env("HERMES_SESSION_PROFILE") in ("", "default")
+                    and not bound_session_env("HERMES_CRON_SESSION")):
+                return "wechat_native:current_room"
     return deliver
 
 
@@ -48,23 +53,25 @@ def _wn_has_grant(job):
     # definition, live execution, recipient and current store on every call.
     if ("_wn_delivery" in job) == ("_wn_tools" in job) or job.get("profile") not in (None, "", "default"):
         return False
-    tools = job.get("_wn_tools")
-    tag = tools.get("tag") if isinstance(tools, dict) else job.get("_wn_delivery")
+    record = job.get("_wn_tools", job.get("_wn_delivery"))
+    tag = record.get("tag") if isinstance(record, dict) else job.get("_wn_delivery")
     return bool(isinstance(tag, str) and re.fullmatch("[a-f0-9]{64}", tag) and callable(_wn_binder()))
 
 
 def _wn_needs_binding(job):
     # A job can deliver through a tool even when its report goes elsewhere.
     # Only the adapter can authenticate the author and resolve recipients.
-    if _wn_delivery_requested(job) or "_wn_tools" in job or _wn_request_binding.get() is not None:
+    if (_wn_delivery_requested(job) or "_wn_tools" in job or isinstance(job.get("_wn_delivery"), dict)
+            or _wn_request_binding.get() is not None):
         return True
     if job.get("no_agent"):
         return False
     if _wn_dashboard.get():
         return True
     from gateway.session_context import bound_session_env
-    return (bound_session_env("HERMES_SESSION_PLATFORM") in ("local", "wechat_native")
-            and bound_session_env("HERMES_SESSION_CHAT_TYPE") == "dm"
+    platform = bound_session_env("HERMES_SESSION_PLATFORM")
+    kind = bound_session_env("HERMES_SESSION_CHAT_TYPE")
+    return ((platform, kind) in (("local", "dm"), ("wechat_native", "dm"), ("wechat_native", "group"))
             and bound_session_env("HERMES_SESSION_PROFILE") in ("", "default")
             and not bound_session_env("HERMES_CRON_SESSION"))
 
@@ -80,6 +87,7 @@ def _bind_wn_routine(job):
             raise ValueError("WeChat Native delivery requires a connected administrator profile")
         # Without the plugin a local/other-channel job stays usable, but an
         # old tool grant cannot survive a change to its definition.
+        job.pop("_wn_delivery", None)
         job.pop("_wn_tools", None)
         return
     binder(job, dashboard=_wn_dashboard.get())
@@ -104,10 +112,9 @@ _UPDATE_AFTER = '''        _fill_missing_next_run(updated)
         # approve a recipient nor change the original authorization.
         from cron.job_definition import JOB_DEFINITION_FIELDS
         if set(updates).intersection(JOB_DEFINITION_FIELDS | {"repeat", "interpreter", "created_at"}):
-            if not _wn_delivery_requested(updated):
-                updated.pop("_wn_delivery", None)
             if _wn_needs_binding(updated):
                 return auth_pending, copy.deepcopy(job), copy.deepcopy(updated)
+            updated.pop("_wn_delivery", None)
         jobs[i] = updated
         save_jobs(jobs)
         return _normalize_job_record(updated)

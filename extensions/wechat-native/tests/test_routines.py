@@ -108,6 +108,108 @@ class NativeRoutinesTests(unittest.TestCase):
         self.assertRegex(self.job[routines._AUTH], r"^[a-f0-9]{64}$")
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_only_the_live_owner_room_can_supply_the_current_room(self):
+        self.actor.source = "owner_room"
+        self.actor.room_id = room = "123@chatroom"
+        self.job.update(origin={"platform": "wechat_native", "chat_id": "fake@chatroom"},
+                        prompt="示例文字含有 another@chatroom")
+        self.address.side_effect = AssertionError("source room may be missing from contacts")
+        for dest in (None, "origin", "wechat_native:current_room", "wechat_native:本群", "wechat_native:" + room):
+            with self.subTest(dest=dest):
+                job = {**self.job, "deliver": dest}
+                routines.bind(job)
+                self.assertEqual(job["deliver"], "wechat_native:" + room)
+                self.assertEqual(job["failure_deliver"], "local")
+                self.assertEqual(routines.authorized_targets(self.s, job), {room})
+                self.assertEqual(routines.grant(self.s, job).room_id, room)
+        self.job.update(deliver="origin,telegram:example,wechat_native:current_room,wechat_native:" + room,
+                        failure_deliver="wechat_native:owner")
+        self.signed()
+        self.assertEqual(self.job["deliver"], "wechat_native:" + room + ",telegram:example")
+        self.assertEqual(self.send(), "denied")
+        self.assertEqual(self.send(target={**self.target, "chat_id": "fake@chatroom"}), "denied")
+        self.assertEqual(self.send(target={**self.target, "chat_id": room}), "sent")
+        self.assertEqual(self.dispatcher.call_args.kwargs["target"], room)
+        operation = self.dispatcher.call_args.kwargs["operation"]
+        self.assertEqual(self.send(target={**self.target, "chat_id": room}), "sent")
+        self.assertEqual(self.dispatcher.call_args.kwargs["operation"], operation)
+        self.assertEqual(self.send(for_failure=True), "sent")
+        self.assertEqual(self.dispatcher.call_args.kwargs["target"], self.own)
+        self.assertNotEqual(self.dispatcher.call_args.kwargs["operation"], operation)
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_room_provenance_is_signed_even_when_the_report_goes_elsewhere(self):
+        self.actor.source = "owner_room"
+        self.actor.room_id = room = "123@chatroom"
+        for dest, expected in (("local", set()), ("wechat_native", {self.own}),
+                               ("wechat_native:研发同事", {self.contact["id"]})):
+            with self.subTest(dest=dest):
+                job = {**self.job, "deliver": dest}
+                routines.bind(job)
+                key = routines._AUTH if expected else routines._TOOLS
+                record = job[key]
+                self.assertEqual(routines.grant(self.s, job).room_id, room)
+                self.assertEqual(routines.authorized_targets(self.s, job), expected)
+                for forged in ({**record, "room_id": "another@chatroom"}, {**record, "room_id": "owner"},
+                               {**record, "extra": 1}, record["tag"], {"scope": "owner", "tag": record["tag"]}):
+                    self.assertIsNone(routines.grant(self.s, {**job, key: forged}))
+                self.assertIsNone(routines.grant(self.s, {**job, "origin": {"chat_id": room}}))
+                self.assertIsNone(routines.grant(self.s, {**job, "deliver": "wechat_native:" + room}))
+        self.address.assert_called_once_with(self.s, "研发同事")
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_an_edit_from_a_different_group_does_not_retarget_the_creation_room(self):
+        self.address.side_effect = AssertionError("origin not saved as a contact")
+        for source, room, delivery in (("owner_room", "123@chatroom", "wechat_native:current_room"),
+                                       ("owner_room", "123@chatroom", "local"), ("webui", "", "local")):
+            with self.subTest(room=room, delivery=delivery):
+                self.actor.source, self.actor.room_id = source, room
+                job = {**self.job, "deliver": delivery}
+                routines.bind(job)
+                self.current = deepcopy(job)
+                self.actor.source, self.actor.room_id = "owner_room", "other@chatroom"
+                job["schedule"] = {"kind": "interval", "minutes": 120}
+                routines.bind(job)
+                self.assertEqual(routines.grant(self.s, job).room_id, room)
+                self.assertEqual(job["deliver"], self.current["deliver"])
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_new_request_ids_are_independent_per_origin_room(self):
+        for room in ("123@chatroom", "456@chatroom"):
+            actor = proactive.Actor("owner_room", self.own, "same-thread", "event", self.phone.binding,
+                                    lambda: True, room_id=room)
+            body = {"choices": [{"id": room}], "request_id": "daily",
+                    "spec": {"prompt": "定时检查更新", "schedule": "every 1h"}}
+            result = routines.create_direct(self.s, actor, body, actor.turn)
+            self.assertEqual(routines.create_direct(self.s, actor, body, actor.turn), result)
+            self.assertEqual(self.current["deliver"], "wechat_native:" + room)
+        self.assertEqual(self.do_create.call_count, 2)
+
+    def test_room_binding_requires_live_authority_valid_id_and_current_external_policy(self):
+        room = "123@chatroom"
+        self.job.update(deliver="wechat_native:current_room", origin={"platform": "wechat_native", "chat_id": room})
+        self.actor.source, self.actor.room_id = "owner_room", room
+        with self.assertRaisesRegex(ValueError, "只允许管理员"):
+            routines.bind(self.job)
+        with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+            for source, value in (("owner_room", ""), ("owner_room", "wxid_invalid"), ("friend", room),
+                                  ("owner_dm", room), ("webui", room), ("mcp", room)):
+                self.actor.source, self.actor.room_id = source, value
+                with self.subTest(source=source, value=value), self.assertRaises(ValueError):
+                    routines.bind(self.job)
+                self.assertNotIn(routines._AUTH, self.job)
+            self.actor.source, self.actor.room_id = "owner_room", room
+            self.actor.guard.side_effect = [None, routines.AccessError("expired")]
+            with self.assertRaises(ValueError):
+                routines.bind(self.job)
+            self.assertNotIn(routines._AUTH, self.job)
+            self.actor.guard.side_effect = None
+            self.signed()
+        self.assertEqual(self.send(target={**self.target, "chat_id": room}), "denied")
+        self.address.assert_not_called()
+        self.dispatcher.assert_not_called()
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
     def test_gui_or_dashboard_signs_telegram_once_and_periodic_without_confirmation(self):
         self.actor.source = "webui"
         room = {"type": "room", "id": "room_9@chatroom", "name": "周末登山队"}
@@ -209,6 +311,23 @@ class NativeRoutinesTests(unittest.TestCase):
 
     def actor_for(self, source):
         return proactive.Actor(source, self.own, "session", "turn-one", self.phone.binding, lambda: True)
+
+    @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
+    def test_direct_room_schedule_and_dynamic_task_do_not_need_a_contact_entry(self):
+        room = "123@chatroom"
+        actor = proactive.Actor("owner_room", self.own, "session", "turn", self.phone.binding, lambda: True,
+                                room_id=room)
+        for schedule in ("in 5m", "every 1h"):
+            for choices in ([{"id": room}], []):
+                with self.subTest(schedule=schedule, choices=choices):
+                    body = {"choices": choices, "spec": {"schedule": schedule, "prompt": "定时检查更新"}}
+                    saved = routines.create_direct(self.s, actor, body, actor.turn)
+                    self.assertEqual(routines.create_direct(self.s, actor, body, actor.turn), saved)
+                    self.assertEqual(routines.grant(self.s, self.current).room_id, room)
+                    self.assertEqual(self.current["deliver"], "wechat_native:" + room if choices else "local")
+        self.assertEqual(self.do_create.call_count, 4)
+        self.address.assert_not_called()
+        self.dispatcher.assert_not_called()
 
     @patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed")
     def test_direct_schedule_is_idempotent_per_operation_and_works_without_a_fixed_target(self):
