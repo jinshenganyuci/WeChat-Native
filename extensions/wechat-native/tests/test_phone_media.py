@@ -212,6 +212,29 @@ class MediaTest(unittest.TestCase):
             self.phone.upload_media(self.source, "file", DOC, upload_id=UPLOAD)
         self.assertEqual(len(calls), 1)
 
+    def test_quoted_media_uses_only_the_current_event_id_and_validates_the_original_kind(self):
+        data = b"sample document"
+        ref = dict(message_id="101", kind="file", available=True, event_id="other-event", path="/untrusted")
+        quoted = {**EVENT, "data": dict(direction="incoming", kind="quote", message_id="102", quoted_media=True,
+            sender_id="friend", conversation=dict(type="room", id="room@chatroom"), quoted=ref,
+            mentions_self=True, mentions_verified=True, mentions_all=False, native_mentions=["self"])}
+        calls = self.wire(pickup(data), download(data))
+        with patch.object(self.phone, "validate_media_size") as size_policy:
+            result = self.phone.fetch_quoted_media(quoted, self.home)
+        size_policy.assert_called_once_with(len(data))
+        self.assertEqual(result["path"].read_bytes(), data)
+        self.assertEqual(calls[0].args, ("POST", "/v1/events/" + EVENT["event_id"] + "/media"))
+        self.assertIsNone(calls[0].kwargs["body"])
+        for reply in (pickup(data, event_id=ref["event_id"]), pickup(data, kind="image")):
+            calls = self.wire(reply)
+            with self.assertRaisesRegex(PhoneError, "invalid_media"):
+                self.phone.fetch_quoted_media(quoted, self.home)
+            self.assertEqual(len(calls), 1)
+        calls = self.wire()
+        with self.assertRaisesRegex(PhoneError, "invalid_event"):
+            self.phone.fetch_quoted_media({**quoted, "data": {**quoted["data"], "mentions_verified": False}}, self.home)
+        self.assertFalse(calls)
+
     def test_fetch_resumes_with_strong_etag_and_verifies_before_publish(self):
         data = b"sample document"
         calls = self.wire(pickup(data), download(data, content=data[:3]), download(data, start=3))

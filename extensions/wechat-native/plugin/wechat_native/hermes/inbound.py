@@ -99,12 +99,13 @@ def _cache(home: Path, kind: str) -> Path:
     return directory
 
 
-def _fetch(phone, event, directory, allowed):
+def _fetch(phone, event, directory, allowed, *, via_quote=False):
     # Only poll the same inbound object while WeChat is downloading it. No
     # outbound action or message submission is involved in this retry loop.
     # The first request can start one native download. Larger documents
     # often outlive the first few polls. Re-open only the same event.
-    large = event["data"]["kind"] in ("file", "video")
+    kind = event["data"]["quoted"]["kind"] if via_quote else event["data"]["kind"]
+    large = kind in ("file", "video")
     delays = (1, 2, 4, 8, 8, 8, None) if large else (1, 2, 4, 8, None)
     started = time.monotonic()
     for delay in delays:
@@ -113,7 +114,8 @@ def _fetch(phone, event, directory, allowed):
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         try:
-            return phone.fetch_media(event, directory)
+            fetch = phone.fetch_quoted_media if via_quote else phone.fetch_media
+            return fetch(event, directory)
         except PhoneError as exc:
             transient = exc.code == "transport" or exc.status in (502, 503, 504)
             if (delay is None or (exc.code != "media_pending" and not transient)
@@ -178,7 +180,7 @@ def _private_file(path, stage):
     return info.st_size
 
 
-def _attachment(phone, event, home, kind, allowed):
+def _attachment(phone, event, home, kind, allowed, *, via_quote=False):
     from ..compat.native import MessageType, clean_attachment_filename
 
     cache = _cache(home, kind)
@@ -186,7 +188,7 @@ def _attachment(phone, event, home, kind, allowed):
     prefix = "wn_" + hashlib.sha256(scope).hexdigest()[:24] + "_"
     with TemporaryDirectory(prefix=prefix, dir=cache) as tmp:
         stage = Path(tmp)
-        media = _fetch(phone, event, stage, allowed)
+        media = _fetch(phone, event, stage, allowed, via_quote=via_quote)
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         if media.get("quality") in ("thumb", "thumbnail"):
@@ -257,7 +259,7 @@ def _quote(data):
 
 
 def _quoted_attachment(phone, event, home, allowed, resolve_quote):
-    """A preview is never a download grant. Ask the live pump for an authorized source."""
+    """Ask the live pump to validate the phone's attachment reference."""
     data = event["data"]
     fields = _quote(data)
     ref = data.get("quoted")
@@ -272,7 +274,8 @@ def _quoted_attachment(phone, event, home, allowed, resolve_quote):
         if original is None:
             fields["reply_to_text"] += " 没有找到同一会话中仍可访问的原件。"
             return fields
-        attachment = _attachment(phone, original.event, home, ref["kind"], lambda: allowed() and original.allowed())
+        attachment = _attachment(phone, original.event, home, ref["kind"],
+                                 lambda: allowed() and original.allowed(), via_quote=original.via_quote)
     except PhoneError as exc:
         if exc.code in ("binding_mismatch", "ledger_mismatch", "disabled") or (
                 exc.code == "cancelled" and not allowed()):

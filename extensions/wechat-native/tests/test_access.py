@@ -124,12 +124,44 @@ class TestAccess(unittest.TestCase):
 
         for changes in ({"owner_bot_quote": "901"},
                         {"owner_bot_quote": True},
+                        {"owner_followup": "899"},
+                        {"quoted": {**quoted, "kind": []}},
                         {"quoted": {**quoted, "message_id": "901"}},
                         {"mentions_self": True, "mentions_verified": False},
                         {"native_mentions": ["self"], "mentions_self": False}):
             forged = event("admin", group=True, **{**base, **changes})
             self.assertEqual(_inbound(forged), 0)
             self.assertIsNone(self.access.route(forged))
+
+    def test_room_quoted_media_requires_the_current_turn_and_a_native_mention(self):
+        from wechat_native.core.pump import _inbound
+
+        self.access.owner("admin")
+        self.access.bind("friend", "alice")
+        ref = {"message_id": "100", "kind": "image", "available": True}
+        media = dict(kind="quote", quoted=ref, quoted_media=True, message_id="101")
+        for sender, expected in (("admin", ("default", True)), ("friend", ("alice", False)),
+                                 ("stranger", None)):
+            msg = event(sender, group=True, **media)
+            self.assertGreater(_inbound(msg), 0)
+            grant = self.access.route(msg)
+            self.assertEqual(self.access.destination(msg, grant) if grant else None, expected)
+        for changes in (
+            {"quoted_media": False}, {"quoted_media": 1}, {"quoted_media": "true"},
+            {"kind": []}, {"quoted": {**ref, "kind": []}}, {"quoted": {**ref, "kind": "text"}},
+            {"quoted": {**ref, "available": False}}, {"quoted": {**ref, "message_id": "101"}},
+            {"quoted": {**ref, "message_id": "9223372036854775808"}}, {"quoted": None},
+            {"conversation": {"type": "contact", "id": "admin"}}, {"native_mentions": ["admin"]},
+            {"owner_bot_quote": "100"}, {"owner_followup": "99"}, {"mentions_verified": False},
+        ):
+            forged = event(group=True, **{**media, **changes})
+            self.assertEqual(_inbound(forged), 0, changes)
+            self.assertIsNone(self.access.route(forged), changes)
+
+        followup = event(group=True, kind="quote", quoted=ref, message_id="101",
+                         owner_followup="99", mentions_self=False, mentions_verified=False, native_mentions=[])
+        self.assertEqual(_inbound(followup), 0)
+        self.assertIsNone(self.access.route(followup))
 
     def test_disabled_service_does_not_read_private_pairing_or_ledger(self):
         with (patch('wechat_native.service.enabled', return_value=False),

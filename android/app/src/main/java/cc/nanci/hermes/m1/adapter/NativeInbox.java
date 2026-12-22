@@ -20,15 +20,15 @@ public final class NativeInbox {
     static final String HIGH_WATER = "SELECT COALESCE(MAX(msgId),0) FROM message";
     // Read at most the native sender prefix for room rows. Never treat a sender
     // in private message text, or a second line in a room message, as identity.
-    static final String HEADERS = "SELECT msgId,COALESCE(msgSvrId,0),talker,"
+    private static final String HEADER_COLUMNS = "SELECT msgId,COALESCE(msgSvrId,0),talker,"
             + "CASE WHEN isSend=0 THEN COALESCE(type,0) ELSE 0 END,"
             + "CASE WHEN isSend=0 AND type IN (34,43,62) AND substr(talker,-9)='@chatroom' "
             + "AND instr(substr(content,1,129),':') BETWEEN 2 AND 129 "
             + "THEN substr(content,1,instr(substr(content,1,129),':')-1) "
             + "WHEN isSend=0 AND substr(talker,-9)='@chatroom' "
             + "AND instr(substr(content,1,130),':'||char(10)) BETWEEN 2 AND 129 "
-            + "THEN substr(content,1,instr(substr(content,1,130),':'||char(10))-1) END,createTime "
-            + "FROM message WHERE msgId>? ORDER BY msgId ASC LIMIT 32";
+            + "THEN substr(content,1,instr(substr(content,1,130),':'||char(10))-1) END,createTime ";
+    static final String HEADERS = HEADER_COLUMNS + "FROM message WHERE msgId>? ORDER BY msgId ASC LIMIT 32";
     // Recheck the exact row before taking any payload. Polling never returns
     // file paths, raw media XML or attachment bytes. Bound even a malformed cell.
     static final String BODY = "SELECT CASE WHEN type=1 AND length(CAST(content AS BLOB))<=32520 "
@@ -39,16 +39,8 @@ public final class NativeInbox {
             + "AND type=? AND isSend=0 AND (?='' OR substr(content,1,length(?))=? COLLATE BINARY)";
     // Exact lookup for the row referenced by a native quote. The sender prefix
     // is derived from SQLite content, never from the untrusted quote card.
-    static final String QUOTED = "SELECT msgId,COALESCE(msgSvrId,0),talker,"
-            + "CASE WHEN isSend=0 THEN COALESCE(type,0) ELSE 0 END,"
-            + "CASE WHEN isSend=0 AND type IN (34,43,62) AND substr(talker,-9)='@chatroom' "
-            + "AND instr(substr(content,1,129),':') BETWEEN 2 AND 129 "
-            + "THEN substr(content,1,instr(substr(content,1,129),':')-1) "
-            + "WHEN isSend=0 AND substr(talker,-9)='@chatroom' "
-            + "AND instr(substr(content,1,130),':'||char(10)) BETWEEN 2 AND 129 "
-            + "THEN substr(content,1,instr(substr(content,1,130),':'||char(10))-1) END,"
-            + "createTime,isSend FROM message WHERE msgId=? AND msgSvrId=? "
-            + "AND talker COLLATE BINARY=? AND type=?";
+    static final String QUOTED = HEADER_COLUMNS + "FROM message WHERE msgId=? AND msgSvrId=? "
+            + "AND talker COLLATE BINARY=? AND type=? AND isSend=0";
 
     private NativeInbox() {}
 
@@ -177,40 +169,19 @@ public final class NativeInbox {
         }
     }
 
-    // The current message passed the exact-row, sender and native mention gates.
-    // Keep the referenced message separate from the sender's actual words.
+    // A quote candidate has passed the sender check. Only the referenced
+    // native row can establish the owner exception to the mention rule.
     private static JSONObject quote(ClassLoader loader, String self, Header h, JSONObject event) throws Exception {
         CurrentStore.Login login = new CurrentStore.Login(loader, self);
         if (!login.valid()) throw new IOException("store_changed");
-        JSONObject parsed;
+        JSONObject result;
         try {
-            parsed = NativeQuote.inbound(loader, self, h, IncomingMedia.verifiedRow(loader, h),
-                    event.optBoolean("mentions_self"));
+            result = NativeQuote.inbound(loader, self, h, IncomingMedia.verifiedRow(loader, h), event);
         } catch (ReflectiveOperationException | RuntimeException | IncomingMedia.Missing | LinkageError missing) {
             return null;
         }
         if (!login.valid()) throw new IOException("store_changed");
-        if (parsed == null || !(parsed.opt("text") instanceof String text) || checkedText(text) == null
-                || !(parsed.opt("quoted") instanceof JSONObject reference)) return null;
-        boolean mentioned = event.optBoolean("mentions_self");
-        boolean outbound = reference.optBoolean("outbound");
-        // NativeQuote has already authenticated the referenced row, including
-        // its direction. An owner-only, no-@ quote is privileged only when the
-        // referenced message is an existing message sent by this bot. Bind the
-        // attestation to that exact server ID so it cannot be copied to another
-        // quote or used by a different owner/grant downstream.
-        if (h.owner && !mentioned) {
-            if (!reference.optBoolean("available")
-                    || !outbound
-                    || !(reference.opt("message_id") instanceof String quotedID)
-                    || quotedID.isEmpty()) return null;
-            event.put("owner_bot_quote", quotedID);
-        }
-        // Keep the outbound proof inside the phone adapter only. The public
-        // quoted preview is intentionally display-only and has no authority
-        // fields.
-        reference.remove("outbound");
-        return event.put("text", text).put("quoted", reference);
+        return result;
     }
 
     static String checkedText(String text) {
@@ -232,13 +203,7 @@ public final class NativeInbox {
                         Long.toString(h.type), prefix, prefix, prefix}, rows -> {
                     if (!rows.next() || (h.created > 0 && rows.number(3) != h.created)
                             || (h.room && rows.number(2) > 1048576)) return null;
-                    Set<String> recipients = h.recipients(self, h.room ? rows.blob(1) : null);
-                    // The only no-mention room entry is an administrator
-                    // quoting a message previously sent by this bot. All
-                    // other room quotes still require a verified native @.
-                    if (recipients == null && h.owner && "quote".equals(kind)) {
-                        recipients = Collections.emptySet();
-                    }
+                    Set<String> recipients = h.recipients(self, h.room ? rows.blob(1) : null, kind);
                     if (recipients == null) return null;
                     String text = h.body(rows.text(0));
                     if (text == null || rows.next()) return null;
@@ -252,7 +217,8 @@ public final class NativeInbox {
                             .put("native_mentions", new JSONArray(recipients))
                             .put("mentions_verified", mentioned).put("mentions_self", mentioned)
                             .put("mentions_all", false);
-                    if (h.room && !mentioned && !h.followup.isEmpty()) event.put("owner_followup", h.followup);
+                    if (h.room && !mentioned && !"quote".equals(kind) && !h.followup.isEmpty())
+                        event.put("owner_followup", h.followup);
                     if (h.owner && h.created > 0) event.put("created_ms", h.created);
                     return event;
                 });
@@ -267,14 +233,18 @@ public final class NativeInbox {
                                long type) throws Exception {
         if (!NativeTarget.room(chat) || local <= 0 || server <= 0 || type <= 0) return null;
         return CurrentStore.read(loader, self, QUOTED,
-                new String[]{Long.toString(local), Long.toString(server), chat, Long.toString(type)}, rows -> {
-                    if (!rows.next() || rows.next() || rows.number(6) != 0
-                            || rows.number(0) != local || rows.number(1) != server
-                            || !chat.equals(rows.text(2)) || rows.number(3) != type) return null;
-                    String sender = rows.text(4);
-                    if (!NativeTarget.person(sender)) return null;
-                    return new Header(local, server, chat, type, sender, rows.number(5), "", false);
-                });
+                new String[]{Long.toString(local), Long.toString(server), chat, Long.toString(type)},
+                rows -> quotedHeader(rows, self, chat, local, server, type));
+    }
+
+    static Header quotedHeader(CurrentStore.Rows rows, String self, String chat, long local, long server,
+                               long type) throws Exception {
+        if (!rows.next() || rows.number(0) != local || rows.number(1) != server
+                || !chat.equals(rows.text(2)) || rows.number(3) != type) return null;
+        String sender = rows.text(4);
+        if (!NativeDirectory.personal(sender, self)) return null;
+        Header source = new Header(local, server, chat, type, sender, rows.number(5), "", false);
+        return rows.next() ? null : source;
     }
 
     static final class Header {
@@ -334,10 +304,17 @@ public final class NativeInbox {
 
         /** An unmentioned continuation keeps both mention flags false and carries a distinct anchor. */
         Set<String> recipients(String self, byte[] buffer) {
+            return recipients(self, buffer, kind());
+        }
+
+        Set<String> recipients(String self, byte[] buffer, String kind) {
             if (!room) return Collections.emptySet();
             Set<String> ids = InboundGroupMention.readNativeRecipients(buffer);
-            if (owner && ids.isEmpty() && followup.matches("[1-9][0-9]{0,18}")
-                    && !followup.equals(Long.toString(server)) && InboundGroupMention.isUnaddressed(buffer)) {
+            // Generic type 49 needs classification before it can qualify. The
+            // second read uses the resolved kind, so a file cannot slip through.
+            boolean candidate = "quote".equals(kind) || (type == 49 && "candidate".equals(kind));
+            boolean live = followup.matches("[1-9][0-9]{0,18}") && !followup.equals(Long.toString(server));
+            if (owner && (candidate || live) && ids.isEmpty() && InboundGroupMention.isUnaddressed(buffer)) {
                 return Collections.emptySet();
             }
             if (!ids.contains(self)) return null;

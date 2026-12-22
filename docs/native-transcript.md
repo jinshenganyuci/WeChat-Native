@@ -8,7 +8,7 @@
 
 1. 分身上报 `kind=voice` 事件，沿用按人授权与会话隔离。插件先保存原事件和游标，再确认连续位置。事件不附录音、路径或转写正文。引用里的语音标记不能触发转写。
 2. [插件](../extensions/wechat-native/plugin/wechat_native/core/phone.py) 核对当前账号绑定和 `voice/receive` 能力，使用配对证书请求 [`POST /v1/events/{event_id}/transcript`](../protocol/README.md#按事件请求微信语音转文字)。只传原事件 ID、四个绑定头和空 JSON 对象 `{}`。手机拒绝以本地行号、原生消息编号或路径选取语音。
-3. [手机账本](../daemon/internal/ledger/attachment.go) 核对配对客户端、绑定代次、发信人、当前授权及来源有效期。0.13.0 的来源窗口最长 7 天，旧版为 1 小时。交给分身前，为原事件记录一次启动许可。即使连接在提交后中断，也不补发第二次启动许可。
+3. [手机账本](../daemon/internal/ledger/attachment.go) 核对配对客户端、绑定代次、发信人、当前授权及来源有效期。从 0.13.0 起，来源窗口最长 7 天，旧版为 1 小时。交给分身前，为原事件记录一次启动许可。即使连接在提交后中断，也不补发第二次启动许可。
 4. [分身适配器](../android/app/src/main/java/cc/nanci/hermes/m1/adapter/IncomingMedia.java) 核对账号、会话和原消息。[3240 转写逻辑](../android/app/src/main/java/cc/nanci/hermes/m1/adapter/NativeTranscription.java) 优先查找本条语音的 `VoiceTransText` 完成记录。没有记录时，分身持首次许可等待微信下载完成，最多等待 2.4 秒。再次确认原消息及完成记录后，才可通过 `ExtTranslateVoiceEvent` 发起一次转写。后续请求只查结果，不打开聊天界面。
 5. 转写就绪后，插件核对响应与原事件一致。[入站适配器](../extensions/wechat-native/plugin/wechat_native/hermes/inbound.py) 给正文加上 `【微信语音转写】` 前缀，以原消息身份交给 [Hermes Gateway](../extensions/wechat-native/plugin/wechat_native/hermes/adapter.py)。语音沿用发信人绑定的智能体、工具权限、记忆和会话。管理员本人可以用语音安排发送和例行任务。转写内容不会直接触发斜杠管理命令。
 

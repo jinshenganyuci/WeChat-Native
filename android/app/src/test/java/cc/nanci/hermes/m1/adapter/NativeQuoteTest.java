@@ -35,6 +35,7 @@ public final class NativeQuoteTest {
         String chat = CHAT, raw = "original", text = "真实原文";
         long local = 8, server = SERVER;
         int direction, type = 1, status = 2;
+        public String K1() { return text; }
         public String O1() { return raw; }
         public String N0() { return chat; }
         public long G0() { return server; }
@@ -49,7 +50,7 @@ public final class NativeQuoteTest {
         public static final Lookup u1 = new Lookup();
         static final ThreadLocal<Row> original = new ThreadLocal<>();
         public Row l(String chat, long id) {
-            assertEquals(CHAT, chat);
+            assertTrue(CHAT.equals(chat) || ROOM.equals(chat));
             assertEquals(SERVER, id);
             return original.get(); // Deliberately return mismatches to exercise adapter checks.
         }
@@ -212,65 +213,139 @@ public final class NativeQuoteTest {
                 .putInt(0).putShort((short) xml.length).put(xml).put((byte) '}').array();
     }
 
-    @Test public void roomPreviewRequiresTheSameAuthorAndAnIndependentNativeMention() {
-        String room = "212@chatroom", self = "wxid_me";
-        NativeInbox.Header reply = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT);
-        NativeInbox.Header original = NativeQuote.previewHeader(self, reply, room, 24, 498, 1, 0);
-        assertNotNull(original);
-        assertEquals(24, original.local);
-        assertEquals(498, original.server);
-        assertEquals(CHAT, original.sender);
-        assertEquals("原文", original.body(CHAT + ":\n原文"));
-        assertNull(original.body("wxid_other:\n" + CHAT + ":\n原文"));
-        assertEquals(Set.of(self), reply.recipients(self, mentions(self)));
-        assertNull(original.recipients(self, null));
-        assertNull(original.recipients(self, mentions("other")));
-        assertNull(original.recipients(self, mentions("all," + self)));
-        assertEquals(Set.of(self), original.recipients(self, mentions(self)));
-        NativeInbox.Header nested = NativeQuote.previewHeader(self, reply, room, 24, 498, 49, 0);
-        assertEquals(CHAT + ":\n", nested.prefix());
-        assertNull(nested.recipients(self, null));
+    private static final String ROOM = "212@chatroom", SELF = "wxid_me";
+
+    private static NativeInbox.Header question(boolean owner, boolean live, long type) {
+        return new NativeInbox.Header(28, 500, ROOM, type, CHAT, 1234, live ? "123" : "", owner);
     }
 
-    @Test public void ownerMayQuoteOwnSentRoomMessageWithoutMentionButOthersNeedMention() {
-        assertTrue(NativeQuote.roomQuoteAllowed(true, false, 1));
-        assertFalse(NativeQuote.roomQuoteAllowed(false, false, 1));
-        assertTrue(NativeQuote.roomQuoteAllowed(true, true, 1));
-        assertTrue(NativeQuote.roomQuoteAllowed(true, true, 0));
-        assertTrue(NativeQuote.roomQuoteAllowed(false, true, 0));
-        assertFalse(NativeQuote.roomQuoteAllowed(true, false, 0));
-        assertFalse(NativeQuote.roomQuoteAllowed(true, true, 2));
-    }
-
-    @Test public void quotedMediaHintIsLimitedToOlderIncomingMediaInTheVerifiedOwnersRoom() {
-        String room = "212@chatroom";
-        NativeInbox.Header admin = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT, 1234, "", true);
-        NativeInbox.Header friend = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT);
-        for (String kind : new String[]{"image", "native_gif", "file", "video"}) {
-            assertTrue(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 0, kind));
-            assertFalse(NativeQuote.ownerMediaPreview(friend, room, 24, 498, 0, kind));
-            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 1, kind));
-            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 29, 498, 0, kind));
-            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 500, 0, kind));
-            assertFalse(NativeQuote.ownerMediaPreview(admin, "213@chatroom", 24, 498, 0, kind));
+    public static final class Cursor {
+        int pos;
+        int count = 1;
+        String sender = "wxid_other";
+        int type;
+        public boolean moveToNext() { return ++pos <= count; }
+        public long getLong(int index) {
+            assertEquals(1, pos);
+            return switch (index) { case 0 -> 8; case 1 -> SERVER; case 3 -> type;
+                case 5 -> 123L; default -> throw new AssertionError(); };
         }
-        for (String kind : new String[]{"text", "quote", "voice", "unknown", null}) {
-            assertFalse(NativeQuote.ownerMediaPreview(admin, room, 24, 498, 0, kind));
+        public String getString(int index) {
+            assertEquals(1, pos);
+            return index == 2 ? ROOM : sender;
+        }
+        public void close() {}
+    }
+
+    private final Cursor cursor = new Cursor();
+
+    private NativeQuote.Original preview(Row row, NativeInbox.Header outer, boolean mentioned) throws Exception {
+        cursor.type = row.type;
+        cursor.pos = 0;
+        Lookup.original.set(row);
+        try {
+            return NativeQuote.original(loader, ROOM, SERVER, false, SELF, outer, mentioned,
+                    (cl, self, chat, local, server, type) -> {
+                        try (CurrentStore.Rows rows = new CurrentStore.Rows(cursor)) {
+                            return NativeInbox.quotedHeader(rows, self, chat, local, server, type);
+                        }
+                    });
+        } finally {
+            Lookup.original.remove();
         }
     }
 
-    @Test public void roomPreviewNeverFallsBackToAnUnscopedConversationLookup() throws Exception {
-        String room = "212@chatroom", self = "wxid_me";
-        NativeInbox.Header reply = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, CHAT);
-        assertNull(NativeQuote.original(loader, room, 498, false));
-        assertNull(NativeQuote.previewHeader(self, null, room, 24, 498, 1, 0));
-        assertNull(NativeQuote.previewHeader(self, reply, "213@chatroom", 24, 498, 1, 0));
-        assertNull(NativeQuote.previewHeader(self, reply, room, 24, 498, 1, 1));
-        assertNull(NativeQuote.previewHeader(self, reply, room, 28, 498, 1, 0));
-        assertNull(NativeQuote.previewHeader(self, reply, room, 24, 500, 1, 0));
-        for (String sender : new String[]{null, "", self, "filehelper", "gh_robot", "wxid_a\n"}) {
-            NativeInbox.Header untrusted = new NativeInbox.Header(28, 500, room, NativeInbox.APP_QUOTE, sender);
-            assertNull(NativeQuote.previewHeader(self, untrusted, room, 24, 498, 1, 0));
+    @Test public void onlyOwnerMayQuoteOurOlderSentRowWithoutMentionEvenDuringFollowup() throws Exception {
+        Row row = new Row();
+        row.chat = ROOM;
+        row.direction = 1;
+        row.text = "输出: 完成";
+        for (long type : new long[]{NativeInbox.APP_QUOTE, 49}) {
+            for (boolean live : new boolean[]{false, true}) {
+                NativeInbox.Header owner = question(true, live, type), friend = question(false, false, type);
+                assertEquals(Set.of(), owner.recipients(SELF, null, "quote"));
+                assertNull(friend.recipients(SELF, null, "quote"));
+                assertNull(owner.recipients(SELF, mentions("another"), "quote"));
+                assertNull(owner.recipients(SELF, mentions("all"), "quote"));
+                assertNull(owner.recipients(SELF, new byte[]{1}, "quote"));
+                assertEquals("输出: 完成", preview(row, owner, false).text);
+                assertNull(preview(row, friend, false));
+                assertTrue(preview(row, friend, true).outbound);
+                row.direction = 0;
+                row.text = "\n其他人";
+                assertNull(preview(row, owner, false));
+                assertEquals("其他人", preview(row, owner, true).text);
+                row.direction = 1;
+                row.text = "输出: 完成";
+            }
         }
+        NativeInbox.Header generic = question(true, false, 49);
+        assertNotNull(generic.recipients(SELF, null, "candidate"));
+        assertNull(generic.recipients(SELF, null, "file"));
+        row.status = 5;
+        assertNull(preview(row, generic, false));
+        row.status = 2;
+        row.F = 4;
+        assertNull(preview(row, generic, false));
+        row.F = 0;
+        row.local = 28;
+        assertNull(preview(row, generic, false));
+        row.local = 29;
+        assertNull(preview(row, generic, false));
+        row.local = 8;
+        row.chat = "213@chatroom";
+        assertNull(preview(row, generic, false));
+        assertNull(NativeQuote.original(loader, ROOM, SERVER, false));
+    }
+
+    @Test public void nativeMentionAdmitsAnotherAuthorsOriginalWithoutAnEarlierMention() throws Exception {
+        Row row = new Row();
+        row.chat = ROOM;
+        row.text = "\n真实原文";
+        for (boolean owner : new boolean[]{true, false}) {
+            NativeInbox.Header outer = question(owner, false, NativeInbox.APP_QUOTE);
+            assertEquals(Set.of(SELF), outer.recipients(SELF, mentions(SELF)));
+            NativeQuote.Original result = preview(row, outer, true);
+            assertEquals("真实原文", result.text);
+            assertEquals("wxid_other", result.source.sender);
+            assertEquals(123, result.source.created);
+            assertNull(result.source.recipients(SELF, null));
+            assertFalse(result.hasMedia());
+            for (int type : new int[]{3, 43, 62, 0x100031, 0x41000031, 49}) {
+                row.type = type;
+                row.raw = "share";
+                result = preview(row, outer, true);
+                assertTrue(result.hasMedia());
+                assertNull(result.text);
+                assertEquals(SERVER, result.source.server);
+                assertNull(preview(row, outer, false));
+                row.direction = 1;
+                assertFalse(preview(row, outer, true).hasMedia());
+                row.direction = 0;
+            }
+            row.type = 1;
+        }
+    }
+
+    @Test public void missingAmbiguousOrUnauthenticatedSourceCannotSupplyContext() throws Exception {
+        Row row = new Row();
+        row.chat = ROOM;
+        row.text = "\n不能信任卡片预览";
+        NativeInbox.Header outer = question(true, false, 49);
+        cursor.count = 0;
+        assertNull(preview(row, outer, true));
+        cursor.count = 2;
+        assertNull(preview(row, outer, true));
+        cursor.count = 1;
+        for (String sender : new String[]{null, "", SELF, "filehelper", "gh_robot", "wxid_a\n"}) {
+            cursor.sender = sender;
+            assertNull(preview(row, outer, true));
+        }
+        cursor.sender = "wxid_other";
+        row.local++;
+        assertNull(preview(row, outer, true));
+        row.local--;
+        assertNull(preview(row, new NativeInbox.Header(28, SERVER, ROOM, 49, CHAT), true));
+        assertNull(preview(row, new NativeInbox.Header(28, 500, "213@chatroom", 49, CHAT), true));
     }
 }

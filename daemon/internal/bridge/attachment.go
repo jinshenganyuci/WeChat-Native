@@ -88,6 +88,9 @@ func (s *Service) fetch(ctx context.Context, client string, b model.Binding, eve
 	if p.fetches == nil {
 		return empty, model.ErrOffline
 	}
+	if src.QuotedMedia && !p.quotedMedia {
+		return empty, model.ErrUnsupported
+	}
 	if !p.support.Phase2 && model.RequiresPhase2(src.Kind) {
 		return empty, model.ErrUnsupported
 	}
@@ -164,9 +167,13 @@ func (p *peer) requestFetch(call *fetchCall) reply {
 	call.file.Kind = src.Kind
 	p.fetch = call
 	p.lastExtra = true
-	return reply{"op": "fetch", "binding": p.b, "id": call.id, "kind": src.Kind,
+	request := reply{"op": "fetch", "binding": p.b, "id": call.id, "kind": src.Kind,
 		"start_download": start, "owner_followup": src.OwnerFollowup,
 		"local_id": src.LocalID, "message_id": src.MessageID, "target": src.Conversation.ID, "sender_id": src.SenderID}
+	if src.QuotedMedia {
+		request["quoted_message_id"] = src.Quoted.MessageID
+	}
+	return request
 }
 
 // Each piece has a small JSON header followed by exactly length raw bytes on

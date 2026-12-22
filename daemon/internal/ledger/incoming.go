@@ -16,19 +16,19 @@ func eligible(m model.Inbound) bool {
 		return false
 	}
 	if m.OwnerBotQuote != "" {
-		// This marker is the only no-mention room path. It must bind to the
+		// This marker is the only no-mention room quote path. It must bind to the
 		// exact quoted native server ID and cannot be combined with a followup
 		// anchor or any mention metadata. The owner pin is checked by
 		// appendInbound with the current delivery policy.
 		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
-			m.Kind == "quote" && nativeMessageID(m.OwnerBotQuote) && m.Quoted != nil &&
-			m.Quoted.MessageID == m.OwnerBotQuote && nativeMessageID(m.MessageID) &&
+			m.Kind == "quote" && nativeMessageID(m.OwnerBotQuote) && m.Quoted != nil && m.Quoted.Available &&
+			m.Quoted.MessageID == m.OwnerBotQuote && nativeMessageID(m.MessageID) && m.MessageID != m.OwnerBotQuote &&
 			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll &&
 			len(m.NativeMentions) == 0 && m.OwnerFollowup == ""
 	}
 	if m.OwnerFollowup != "" {
 		// Shape only. A continuation needs a live native anchor in AcceptInbox.
-		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
+		return m.Kind != "quote" && m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
 			nativeMessageID(m.MessageID) && nativeMessageID(m.OwnerFollowup) && m.MessageID != m.OwnerFollowup &&
 			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll && len(m.NativeMentions) == 0
 	}
@@ -62,10 +62,9 @@ func (s *Store) Incoming(client string, b model.Binding, m model.Inbound) error 
 	}
 	// Direct imports cannot mint a readable locator. Only AcceptInbox has
 	// checked the native cursor and the grant's starting watermark.
-	m.LocalID = 0
-	policy := s.delivery()
+	m.LocalID, m.QuotedMedia = 0, false
 	_, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (bool, error) {
-		return appendInbound(tx, now, client, b, m, policy)
+		return appendInbound(tx, now, client, b, m, nil)
 	})
 	return err
 }
@@ -116,14 +115,6 @@ func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m 
 		if !validQuote(m.Quoted) || m.Quoted.MessageID == m.MessageID {
 			return false, model.ErrInvalid
 		}
-		if m.OwnerBotQuote != "" && (!m.Quoted.Available || m.Quoted.Kind == "unknown" ||
-			m.MentionsSelf || m.MentionsVerified || m.MentionsAll ||
-			len(m.NativeMentions) != 0 || m.OwnerFollowup != "" ||
-			m.Quoted.MessageID != m.OwnerBotQuote) {
-			return false, model.ErrInvalid
-		}
-	} else if m.OwnerBotQuote != "" {
-		return false, model.ErrInvalid
 	} else if m.Quoted != nil {
 		return false, model.ErrInvalid
 	}

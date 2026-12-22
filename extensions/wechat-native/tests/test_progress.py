@@ -131,7 +131,7 @@ class ProgressTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.device.posts), 2)
         answer_key, answer = self.device.posts[1]
         self.assertNotEqual(answer_key, key)
-        self.assertEqual(answer["content"], {"type": "text", "text": "answer"})
+        self.assertEqual(answer["content"], {"type": "quote", "text": "answer"})
         self.assertEqual(answer["reply_to_event_id"], turn.event["event_id"])
         self.assertFalse(self.device.lookups)
         self.store.clear.assert_called_once_with(turn.key)

@@ -32,6 +32,7 @@ type message struct {
 	Items                                          json.RawMessage
 	After                                          *int64
 	VoiceText                                      bool            `json:"voice_text"`
+	QuotedMedia                                    bool            `json:"quoted_media"`
 	Text                                           *string         `json:"text"`
 	NextCursor                                     string          `json:"next_cursor"`
 	Favorites                                      bool            `json:"favorites"`
@@ -42,29 +43,30 @@ type message struct {
 }
 type reply map[string]any
 type peer struct {
-	s         *Service
-	c         net.Conn
-	b         model.Binding
-	task      model.Work
-	query     bool
-	lastRead  bool
-	file      *os.File
-	size      int64
-	m3        bool
-	support   model.HookSupport
-	voiceText bool
-	directory chan *directoryCall
-	fetches   chan *fetchCall
-	fetch     *fetchCall
-	done      chan struct{}
-	page      *directoryCall
-	scan      *inboxScan
-	favorites chan *favoriteCall
-	favorite  *favoriteCall
-	lastExtra bool
-	nextScan  time.Time
-	typings   chan *typingCall
-	typing    *typingCall
+	s           *Service
+	c           net.Conn
+	b           model.Binding
+	task        model.Work
+	query       bool
+	lastRead    bool
+	file        *os.File
+	size        int64
+	m3          bool
+	support     model.HookSupport
+	voiceText   bool
+	quotedMedia bool
+	directory   chan *directoryCall
+	fetches     chan *fetchCall
+	fetch       *fetchCall
+	done        chan struct{}
+	page        *directoryCall
+	scan        *inboxScan
+	favorites   chan *favoriteCall
+	favorite    *favoriteCall
+	lastExtra   bool
+	nextScan    time.Time
+	typings     chan *typingCall
+	typing      *typingCall
 }
 
 var accountPattern = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -206,6 +208,7 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 			p.fetches = make(chan *fetchCall, 4)
 			p.support.Phase2 = m.Phase2
 			p.voiceText = p.support.Phase2 && m.VoiceText
+			p.quotedMedia = p.support.Phase2 && m.QuotedMedia
 			p.support.RoomMention = p.support.Phase2 && m.RoomMention
 			p.support.RoomMentionBatch = p.support.RoomMention && m.RoomMentionBatch
 			if m.Favorites {
@@ -216,7 +219,8 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	s.power = "unverified"
 	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
 	return reply{"op": "bound", "binding": b, "phase2": p.support.Phase2, "voice_text": p.voiceText,
-		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
+		"quoted_media": p.quotedMedia,
+		"favorites":    p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
 		"room_mention": p.support.RoomMention, "room_mention_batch": p.support.RoomMentionBatch}, nil
 }
 

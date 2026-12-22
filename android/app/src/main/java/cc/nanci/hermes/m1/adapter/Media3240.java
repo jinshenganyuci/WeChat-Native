@@ -44,7 +44,10 @@ final class Media3240 {
         return null;
     }
 
-    static Source image(CurrentStore.Login login, NativeInbox.Header h, Object row, boolean first, File cache) throws Exception {
+    static Source image(IncomingMedia.Verified media, boolean first, File cache) throws Exception {
+        CurrentStore.Login login = media.login;
+        NativeInbox.Header h = media.header;
+        Object row = media.row;
         ClassLoader loader = login.loader;
         Object store = loader.loadClass("y71.a1").getMethod("Yj").invoke(null);
         Class<?> db = loader.loadClass("y71.k0");
@@ -60,7 +63,7 @@ final class Media3240 {
         }
         // d3 resolves only the completed image, preferring the HD sibling if downloaded.
         if (!(boolean) fields.getMethod("l").invoke(image)) {
-            if (NativeDownload.image(login, h, row, image, first)) throw new Missing("pending");
+            if (NativeDownload.image(media, image, first)) throw new Missing("pending");
             String thumb = (String) fields.getField("g").get(image);
             throw new Missing(thumb == null || thumb.isEmpty() ? "pending" : "thumbnail");
         }
@@ -81,8 +84,8 @@ final class Media3240 {
             String mime = imageMime(head);
             if (mime == null && NativeRaster.wrapped(head)) {
                 stream.close();
-                IncomingMedia.recheck(login, h, "image");
-                return NativeRaster.convert(login, h, path, cache);
+                media.recheck();
+                return NativeRaster.convert(media, path, cache);
             }
             if (mime == null) throw new Missing("unavailable");
             return new Source("wechat-image" + (mime.equals("image/jpeg") ? ".jpg" : ".png"), mime, size, stream);
@@ -227,7 +230,10 @@ final class Media3240 {
         return record;
     }
 
-    static Source document(CurrentStore.Login login, NativeInbox.Header h, Object row, boolean first) throws Exception {
+    static Source document(IncomingMedia.Verified media, boolean first) throws Exception {
+        CurrentStore.Login login = media.login;
+        NativeInbox.Header h = media.header;
+        Object row = media.row;
         ClassLoader loader = login.loader;
         Object app = NativeReceipt.appMessage(loader, row);
         Class<?> payload = loader.loadClass("oz0.r");
@@ -243,7 +249,7 @@ final class Media3240 {
                 Object existing = NativeDownload.byMediaId(loader, id);
                 if (existing != null) return returnedFile(login, h, app, existing, id, name, size);
             }
-            if (first) NativeDownload.document(login, h, row, app, name, size);
+            if (first) NativeDownload.document(media, app, name, size);
             throw new Missing("pending");
         }
         Class<?> fields = loader.loadClass("tm.s");

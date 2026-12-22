@@ -85,15 +85,36 @@ func TestOwnerFollowupInFlightScanCannotTransferToAnotherPair(t *testing.T) {
 	p.ActivePair = "second-lease"
 	start := roomQuestion("601")
 	start.LocalID, start.CreatedMS = 1, time.Now().UnixMilli()
-	items := []model.Inbound{start, followup(start, 2, "602")}
-	if err := s.AcceptScannedInbox(b, 0, gen, 2, items, scan); err != nil {
+	items := []model.Inbound{start, followup(start, 2, "602"), ownerBotQuote(roomQuestion("599"), 3, "603")}
+	if err := s.AcceptScannedInbox(b, 0, gen, 3, items, scan, true); err != nil {
 		t.Fatal(err)
 	}
 	if r, err := s.Range(native, b); err != nil || r.Latest != 1 {
-		t.Fatal("continued under another pairing", r, err)
+		t.Fatal("continued or admitted a no-mention owner quote under another pairing", r, err)
 	}
 	if next, err := s.OwnerRoomWindow(b, []string{"friend"}); err != nil || next.Anchor != "" {
 		t.Fatal("carried the old conversation to the new pairing", err)
+	}
+}
+
+func TestOwnerFollowupCannotAuthorizeQuoteOfAnotherMember(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair = "pair-a"
+	grant(t, s, b, "friend")
+	gen := beginMediaInbox(t, s, b, 0)
+	now := time.Now().UTC()
+	s.now = func() time.Time { return now }
+	start := roomQuestion("701")
+	start.LocalID, start.CreatedMS = 1, now.UnixMilli()
+	q := followup(start, 2, "702")
+	q.Kind = "quote"
+	q.Quoted = &model.Quoted{MessageID: "700", Kind: "file", Available: true}
+	if err := s.AcceptInbox(b, 0, gen, 2, []model.Inbound{start, q}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.Range(native, b); err != nil || r.Latest != 1 {
+		t.Fatal("owner follow-up authorized a quote without @", r, err)
 	}
 }
 

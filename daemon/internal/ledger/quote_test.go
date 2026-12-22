@@ -149,3 +149,58 @@ func TestQuoteFreshnessCheckedAtPermit(t *testing.T) {
 	}
 	denied(t, s, native, r)
 }
+
+func TestGrantedFriendQuoteOnlyAuthorizesReplyInTheOriginRoom(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair = "active-pair"
+	grant(t, s, b, "friend", "second")
+	gen := beginMediaInbox(t, s, b, 0)
+	m := roomQuestion("201")
+	m.SenderID, m.LocalID, m.Kind = "second", 1, "quote"
+	m.Quoted = &model.Quoted{MessageID: "198", Kind: "file", Available: true}
+	if err := s.AcceptInbox(b, 0, gen, 1, []model.Inbound{m}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Events(native, b, 0, 1)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatal("missing native room quote", err)
+	}
+	r := request(b)
+	r.Target, r.Content.Type, r.ReplyToEventID = m.Conversation, "quote", page.Items[0].EventID
+	p.ActivePair = ""
+	denied(t, s, native, r)
+	p.ActivePair = "active-pair"
+	denied(t, s, owner, r)
+	bad := r
+	bad.Target.ID = "different@chatroom"
+	denied(t, s, native, bad)
+	bad.Target = model.Target{Type: "contact", ID: "second"}
+	denied(t, s, native, bad)
+	m.MessageID = "202"
+	bad.Target, bad.ReplyToEventID = r.Target, oneMessage(t, s, b, m)
+	denied(t, s, native, bad)
+	// A native reply does not require legacy global delivery or the owner's
+	// proactive send permission. The nested media never becomes the target.
+	a := submitReply(t, s, "friend-quote", r)
+	w := authorize(t, s, a)
+	if w.QuoteMessageID != "201" || w.Request.Target != r.Target {
+		t.Fatal("wrong group or nested reference used")
+	}
+	if _, err := s.Report(model.Report{Binding: b, ActionID: a.ActionID, Permit: w.Permit,
+		NativeID: "43", State: "sent"}); err != nil {
+		t.Fatal(err)
+	}
+	p.AllowProactiveExternal = true
+	cross := deliveryRequest(b, "owner_room", "another@chatroom")
+	cross.Delivery.OriginEventID, cross.Delivery.Confirmation = r.ReplyToEventID, strings.Repeat("a", 64)
+	denied(t, s, native, signDelivery("denied", cross))
+	r.Content.Type = "text"
+	next := submitReply(t, s, "friend-more", r)
+	grant(t, s, b, "friend")
+	if got, err := s.Get(native, b, next.ActionID); err != nil || got.State != "cancelled" {
+		t.Fatal("revoked friend retained queued reply", err)
+	}
+	grant(t, s, b, "friend", "second")
+	denied(t, s, native, r)
+}

@@ -42,8 +42,11 @@ async def check_mcp_owner(home, device):
         await cli.initialize()
         assert {t.name for t in (await cli.list_tools()).tools} == {
             'send', 'search', 'members', 'schedule', 'favorites', 'wechat_prepare_send', 'wechat_prepare_schedule'}
-        preview = await cli.call_tool("wechat_prepare_send", {"target": "文件传输助手", "text": "fixture message"})
+        # A display alias needs a live directory to exclude collisions. Only
+        # the canonical built-in ID can be previewed offline in this process.
+        preview = await cli.call_tool("wechat_prepare_send", {"target": "filehelper", "text": "fixture message"})
         assert preview.structured_content["state"] == "draft", preview.structured_content
+        assert [r["id"] for r in preview.structured_content["targets"]] == ["filehelper"]
         assert "fixture message" not in str(preview) and grant['token'] not in str(preview)
         assert not (service.root / "send-approval.sqlite").exists()
         assert not (service.root / "dispatch.sqlite").exists()

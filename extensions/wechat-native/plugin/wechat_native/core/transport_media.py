@@ -268,12 +268,18 @@ def _save(phone, obj, directory):
     return directory / name
 
 
-def fetch(phone: Phone, event, directory):
+def fetch(phone: Phone, event, directory, *, quoted=False):
     _require(isinstance(event, dict) and event.get("type") == "message"
              and isinstance(event.get("data"), dict) and event["data"].get("direction") == "incoming"
              and _action_id(event.get("event_id")), "invalid_event")
     phone._check(event.get("binding"))
-    kind = event["data"].get("kind")
+    if quoted:
+        from .access import quoted_media_attested
+
+        _require(quoted_media_attested(event["data"]), "invalid_event")
+        kind = event["data"]["quoted"]["kind"]
+    else:
+        kind = event["data"].get("kind")
     _require(isinstance(kind, str) and kind in _MIME, "invalid_event")
     event_id = event["event_id"]
     capability = phone.require_capability(kind, "receive") if kind == "video" else None

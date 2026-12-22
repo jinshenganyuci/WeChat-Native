@@ -200,15 +200,20 @@ def check_m3(doc):
             and mention_not["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
             and room_rule["else"]["not"]["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
             and followup["required"] == ["owner_followup"]
+            and followup["not"] == {"required": ["owner_bot_quote"]}
+            and continuation["kind"] == {"not": {"const": "quote"}}
             and msg["properties"]["owner_followup"]["pattern"] == "^[1-9][0-9]{0,18}$"
             and bot_quote["required"] == ["owner_bot_quote"]
+            and bot_quote["not"] == {"required": ["owner_followup"]}
             and quote_props["kind"]["const"] == "quote"
+            and quote_props["quoted"]["properties"]["available"]["const"] is True
+            and quote_props["quoted"]["properties"]["kind"]["not"]["const"] == "unknown"
             and msg["properties"]["owner_bot_quote"]["pattern"] == "^[1-9][0-9]{0,18}$"
             and continuation["native_mentions"]["maxItems"] == 0
             and all(continuation[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
             and all(quote_props[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
             and quote_props["native_mentions"]["maxItems"] == 0,
-            "rooms require a native mention or a distinct verified owner follow-up")
+            "room mentions, owner continuations and owner bot quotes are mutually exclusive")
     for path, method in (("/events", "get"), ("/events/ack", "post")):
         expired = resolve(doc, paths[path][method]["responses"]["410"])
         event_error = expired["content"]["application/json"]["schema"]
@@ -371,6 +376,25 @@ def check_phase2_quote(doc):
             and unavailable["then"]["properties"]["kind"]["const"] == "unknown"
             and set(opaque["if"]["properties"]["kind"]["not"]["enum"]) == {"text", "quote"}
             and opaque["then"]["not"]["required"] == ["text"], "redact unavailable or media quote body")
+    # A room with mentions_self=true can only take the native mention branch
+    # validated in check_m3. The preview itself remains display-only.
+    marker = message["properties"]["quoted_media"]
+    media = message["dependentSchemas"]["quoted_media"]["properties"]
+    original = media["quoted"]["properties"]
+    require(marker["type"] == "boolean" and marker["const"] is True
+            and "quoted_media" not in message["required"]
+            and media["kind"]["const"] == "quote" and media["message_id"]["pattern"] == id_pattern
+            and media["conversation"]["properties"]["type"]["const"] == "room"
+            and media["mentions_self"]["const"] is True
+            and original["available"]["const"] is True
+            and set(original["kind"]["enum"]) == M4_MEDIA | PHASE2_MEDIA,
+            "only verified native room mentions with available media may carry quoted_media")
+    route = doc["paths"][EVENT_MEDIA]["post"]["x-quoted-media"]
+    require(route["since"] == "0.14.0"
+            and set(route["peer-requires"]) == {"m3", "m4", "phase2", "quoted_media"}
+            and route["event-flag"] == "data.quoted_media" and route["lookup"] == "outer_quote_event_id"
+            and route["source"] == "earlier_incoming_same_room" and route["requires-original-event"] is False,
+            "quoted media uses only the current outer event and a verified earlier incoming row")
 
 
 def check_transcript(doc):
@@ -816,7 +840,7 @@ def main():
     check_room_mention(doc)
     check_fixture(doc, read("fixtures/m1.json"))
     print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, "
-          "admin delivery, typing, owner DM/room, owner favorites, single/batch/Cron room mentions)")
+          "admin delivery, typing, owner DM/room, owner favorites, native quoted media, single/batch/Cron room mentions)")
 
 
 if __name__ == "__main__":

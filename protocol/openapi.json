@@ -3,7 +3,7 @@
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
     "version": "1.0.0-draft.12",
-    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
     {
@@ -1849,7 +1849,15 @@
       "post": {
         "operationId": "resolveEventMedia",
         "summary": "按已授权入站事件取件，返回状态或只读媒体引用",
-        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。仅支持手机入账后七天内仍获授权且可定位的图片、动图、文件或视频。撤销、超时、未知事件、语音或旧版缺少取件信息均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。引用消息的 quoted.message_id 不能作为取件凭据。",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。使用手机入账七天内仍获授权的原始媒体事件，或带 quoted_media=true 的群引用事件。后者用当前引用事件的外层 event_id 取同群更早的入站原件，可取图片、动图、文件或视频，响应 kind 对应 quoted.kind。原件无需单独入账。不得提交 quoted.message_id、预览、路径或发送者。撤权、事件过期、未知事件、语音或缺少受信来源均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。",
+        "x-quoted-media": {
+          "since": "0.14.0",
+          "peer-requires": ["m3", "m4", "phase2", "quoted_media"],
+          "event-flag": "data.quoted_media",
+          "lookup": "outer_quote_event_id",
+          "source": "earlier_incoming_same_room",
+          "requires-original-event": false
+        },
         "x-required-scope": "media.read",
         "x-required-client": "wechat-native",
         "x-required-additional-scopes": [
@@ -3991,18 +3999,39 @@
           "owner_followup": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,18}$",
-            "description": "仅管理员同群续聊。值为在当前配对下发起本次对话的微信原生提及消息的 message_id。"
+            "description": "仅管理员的非引用同群续聊。值为在当前配对下发起本次对话的微信原生提及消息的 message_id。"
           },
           "owner_bot_quote": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,18}$",
             "description": "仅管理员本人无 @ 引用机器人在本群发出的消息。值必须等于 quoted.message_id，由手机核验原消息为本账号出站记录。"
           },
+          "quoted_media": {
+            "type": "boolean",
+            "const": true,
+            "description": "仅由支持本功能的手机守护进程和 Hook 对原生 @ 机器人的群引用事件核实后提供。缺省时不能用该引用事件直接取原件。"
+          },
           "quoted": {
             "$ref": "#/components/schemas/QuotedMessage"
           }
         },
-        "description": "仅投递获授权好友的入站消息。私聊 sender_id 必须等于 conversation.id。群聊需要真实原生提及当前账号，管理员在该群的短时续聊则携带 owner_followup。管理员无 @ 引用本群机器人出站消息时携带 owner_bot_quote，且值等于 quoted.message_id。图片、动图、文件和视频按事件外层 event_id 取件，语音用同一外层 ID 请求转文字。引用的当前正文和原消息摘要分开传递。引用媒体仅能从已入账且仍获授权的原始事件取件，quoted.message_id 不能单独作为取件凭据。",
+        "description": "仅投递已授权发件人的入站消息。私聊 sender_id 必须等于 conversation.id。管理员本人在群里原生 @ 后可用 owner_followup 短时续聊非引用消息，或用 owner_bot_quote 无 @ 引用同群机器人的出站消息。两者互斥，其他群引用都需原生 @ 机器人。引用原件只能用有权取件的外层事件 ID 定位。仅凭 quoted 摘要或其中的 message_id 不能取件。",
+        "dependentSchemas": {
+          "quoted_media": {
+            "properties": {
+              "kind": {"const": "quote"},
+              "message_id": {"pattern": "^[1-9][0-9]{0,18}$"},
+              "conversation": {"properties": {"type": {"const": "room"}}},
+              "mentions_self": {"const": true},
+              "quoted": {
+                "properties": {
+                  "available": {"const": true},
+                  "kind": {"enum": ["image", "native_gif", "file", "video"]}
+                }
+              }
+            }
+          }
+        },
         "allOf": [
           {
             "if": {
@@ -4058,7 +4087,9 @@
                   "required": [
                     "owner_followup"
                   ],
+                  "not": {"required": ["owner_bot_quote"]},
                   "properties": {
+                    "kind": {"not": {"const": "quote"}},
                     "message_id": {
                       "pattern": "^[1-9][0-9]{0,18}$"
                     },
@@ -4080,9 +4111,16 @@
                   "required": [
                     "owner_bot_quote"
                   ],
+                  "not": {"required": ["owner_followup"]},
                   "properties": {
                     "kind": {
                       "const": "quote"
+                    },
+                    "quoted": {
+                      "properties": {
+                        "available": {"const": true},
+                        "kind": {"not": {"const": "unknown"}}
+                      }
                     },
                     "message_id": {
                       "pattern": "^[1-9][0-9]{0,18}$"

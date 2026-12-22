@@ -16,7 +16,9 @@ func nativeMessageID(id string) bool {
 	return err == nil && n > 0 && strconv.FormatInt(n, 10) == id
 }
 
-// InboundMedia returns the original message identity for the local adapter.
+// InboundMedia returns the authenticated event identity for the local adapter.
+// For a quoted attachment it retains the outer quote's identity and supplies
+// the referenced message and its media kind for native verification.
 // A public event ID is a lookup key, never a bearer token. Call again before
 // releasing staged bytes; no database transaction spans native or network I/O.
 func (s *Store) InboundMedia(client string, b model.Binding, eventID string) (model.Inbound, error) {
@@ -77,9 +79,32 @@ func inboundMedia(tx *sql.Tx, now time.Time, client string, b model.Binding, eve
 	}
 	switch m.Kind {
 	case "image", "native_gif", "file", "video", "voice":
-		return m, nil
+		if !m.QuotedMedia {
+			return m, nil
+		}
+	case "quote":
+		if kind := quotedMediaKind(m); m.QuotedMedia && kind != "" {
+			m.Kind = kind
+			return m, nil
+		}
+	}
+	return model.Inbound{}, model.ErrNotFound
+}
+
+// A native mention on the outer group quote is required even for the owner.
+// The adapter will re-read that exact quote and same-room original before any
+// file access. A quoted message ID is never accepted from a remote client.
+func quotedMediaKind(m model.Inbound) string {
+	if m.Kind != "quote" || m.Conversation.Type != "room" || !m.MentionsSelf || !m.MentionsVerified ||
+		m.OwnerFollowup != "" || m.OwnerBotQuote != "" || !eligible(m) || !nativeMessageID(m.MessageID) ||
+		!validQuote(m.Quoted) || !m.Quoted.Available || m.Quoted.MessageID == m.MessageID {
+		return ""
+	}
+	switch m.Quoted.Kind {
+	case "image", "native_gif", "file", "video":
+		return m.Quoted.Kind
 	default:
-		return model.Inbound{}, model.ErrNotFound
+		return ""
 	}
 }
 

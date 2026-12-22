@@ -37,7 +37,8 @@ final class NativeRaster {
         }
     }
 
-    static Source convert(CurrentStore.Login login, NativeInbox.Header h, String path, File cache) throws Exception {
+    static Source convert(IncomingMedia.Verified media, String path, File cache) throws Exception {
+        CurrentStore.Login login = media.login;
         ClassLoader loader = login.loader;
         Method decoder = loader.loadClass("com.tencent.mm.graphics.e")
                 .getMethod("g", InputStream.class, Rect.class, BitmapFactory.Options.class);
@@ -50,7 +51,7 @@ final class NativeRaster {
         int width = options.outWidth, height = options.outHeight;
         if (width <= 0 || height <= 0) throw new Missing("unavailable");
         if (!bitmapRepresentable(width, height)) throw new Missing("too_large");
-        IncomingMedia.recheck(login, h, "image");
+        media.recheck();
         options.inJustDecodeBounds = false;
         options.inSampleSize = 1;
         options.inScaled = false;

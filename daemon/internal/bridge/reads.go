@@ -111,7 +111,7 @@ func (p *peer) completeRead(m message) (reply, error) {
 					return nil, model.ErrUnsupported
 				}
 			}
-			err := p.s.AcceptScannedInbox(p.b, scan.after, scan.generation, *m.After, items, scan.window)
+			err := p.s.AcceptScannedInbox(p.b, scan.after, scan.generation, *m.After, items, scan.window, p.quotedMedia)
 			if err != nil && !errors.Is(err, model.ErrConflict) {
 				return nil, err
 			}

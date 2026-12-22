@@ -165,16 +165,27 @@ func (p *DeliveryPolicy) authorizeTarget(tx *sql.Tx, client, key string, r model
 
 func (p *DeliveryPolicy) replySource(tx *sql.Tx, client string, r model.ActionRequest, now time.Time) (string, error) {
 	if !p.permitsTarget(r) {
-		// Active owner delivery covers replying to the owner's original room.
-		// The narrower reply-only grant still works without external delivery.
-		if r.Target.Type != "room" || !(p.AllowOwnerRoomReplies || p.AllowProactiveExternal) {
+		if r.Target.Type != "room" {
 			return "", model.ErrForbidden
 		}
-		m, err := p.ownerRoomEvent(tx, now, client, r.Binding, r.ReplyToEventID)
+		// nativeEvent requires a current sender grant and the real inbox
+		// locator. A friend's addressed quote can receive a reply in that
+		// exact room. It never authorizes a signed owner delivery.
+		m, err := nativeEvent(tx, now, client, r.Binding, r.ReplyToEventID)
+		if errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
+			return "", model.ErrForbidden
+		}
 		if err != nil {
 			return "", err
 		}
 		if m.Conversation != r.Target {
+			return "", model.ErrForbidden
+		}
+		if p.isOwner(r.Binding, m.SenderID) {
+			if !p.AllowOwnerRoomReplies && !p.AllowProactiveExternal {
+				return "", model.ErrForbidden
+			}
+		} else if p.ActivePair == "" || m.Kind != "quote" || !m.MentionsSelf || !m.MentionsVerified || !validQuote(m.Quoted) {
 			return "", model.ErrForbidden
 		}
 		return m.MessageID, nil

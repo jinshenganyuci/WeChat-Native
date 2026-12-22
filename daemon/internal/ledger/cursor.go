@@ -3,8 +3,9 @@ package ledger
 import (
 	"database/sql"
 	"errors"
-	"mobileprobe/internal/model"
 	"time"
+
+	"mobileprobe/internal/model"
 )
 
 type point struct {
@@ -40,16 +41,16 @@ func (s *Store) Inbox(b model.Binding) (int64, []string, int64, error) {
 }
 
 func (s *Store) AcceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound) error {
-	return s.acceptInbox(b, after, generation, next, items, nil)
+	return s.acceptInbox(b, after, generation, next, items, nil, false)
 }
 
 // AcceptScannedInbox additionally fences a pause, re-pair or owner change
 // while a native page was being read. The hook cannot provide the lease.
-func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan RoomWindow) error {
-	return s.acceptInbox(b, after, generation, next, items, &scan)
+func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan RoomWindow, quotedMedia bool) error {
+	return s.acceptInbox(b, after, generation, next, items, &scan, quotedMedia)
 }
 
-func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan *RoomWindow) error {
+func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan *RoomWindow, quotedMedia bool) error {
 	// The deployment policy can itself consult the store, never read it inside a transaction.
 	var policy *DeliveryPolicy
 	for _, m := range items {
@@ -98,6 +99,10 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 			if !allowed {
 				continue
 			}
+			// Both the negotiated peer capability and the current event's native
+			// original-row proof are required. Older or unscoped imports cannot
+			// enable resolving the source via the outer quote event.
+			m.QuotedMedia = m.QuotedMedia && quotedMedia && quotedMediaKind(m) != ""
 			if m.OwnerFollowup != "" {
 				keep, err := policy.acceptFollowup(tx, b, now, m)
 				if err != nil {

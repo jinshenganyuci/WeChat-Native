@@ -29,8 +29,8 @@ func ValidRoom(id string) bool {
 	return ok && userID.MatchString(name)
 }
 
-// Quoted is a display-only preview of a referenced message. It never grants
-// permission to reply, to fetch media or to attribute the current sender.
+// Quoted describes a referenced message. It is never accepted as proof of a
+// sender or as a reply or media lookup credential from a remote client.
 type Quoted struct {
 	MessageID string `json:"message_id"`
 	Kind      string `json:"kind"`
@@ -49,6 +49,7 @@ type Inbound struct {
 	Kind             string   `json:"kind"`
 	Text             string   `json:"text,omitempty"`
 	Quoted           *Quoted  `json:"quoted,omitempty"`
+	QuotedMedia      bool     `json:"quoted_media,omitempty"` // Accepted only with the negotiated native capability.
 	NativeMentions   []string `json:"native_mentions"`
 	MentionsVerified bool     `json:"mentions_verified"`
 	MentionsAll      bool     `json:"mentions_all"`

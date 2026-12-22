@@ -37,7 +37,7 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, voiceText, favorites, preSubmitFailure, typing, roomMention, roomMentionBatch;
+    private boolean phase2, quotedMedia, voiceText, favorites, preSubmitFailure, typing, roomMention, roomMentionBatch;
     private final NativeTyping typingState = new NativeTyping();
     private HookChannel link;
 
@@ -68,10 +68,11 @@ final class CloneWorker {
                         JSONObject result=c.call(new JSONObject().put("op","hello").put("uid",Process.myUid())
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
                                 .put("favorites",true).put("typing",typingAvailable).put("room_mention",roomMentionAvailable)
-                                .put("room_mention_batch",roomMentionAvailable)
+                                .put("room_mention_batch",roomMentionAvailable).put("quoted_media",true)
                                 .put("build",3240).put("account",account));
                         require("bound".equals(result.getString("op")));
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
+                        quotedMedia=phase2 && Boolean.TRUE.equals(result.opt("quoted_media"));
                         voiceText=phase2 && Boolean.TRUE.equals(result.opt("voice_text"));
                         favorites=Boolean.TRUE.equals(result.opt("favorites"));
                         preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
@@ -210,6 +211,7 @@ final class CloneWorker {
         identity();
         String id=task.getString("id");
         String kind=task.getString("kind");
+        require(quotedMedia || !task.has("quoted_message_id"));
         require(id.matches("[a-f0-9]{32}"));
         if ("voice".equals(kind)) {
             require(voiceText);

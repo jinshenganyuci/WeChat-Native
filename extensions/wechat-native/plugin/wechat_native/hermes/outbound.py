@@ -31,15 +31,16 @@ async def _snapshot(spool, *args, **kwargs):
         raise
 
 
-def _commit(service, pump, ticket, parts, owned):
-    if pump.stage_parts(ticket.event, ticket.token, parts):
+def _commit(service, pump, ticket, parts, owned, quote):
+    options = {"quote": False} if quote is False else {}
+    if pump.stage_parts(ticket.event, ticket.token, parts, **options):
         return True
     for path in owned:
         service.spool.discard(path)
     return False
 
 
-async def stage_response(service, ticket, event, extracted, content, *, quote=False):
+async def stage_response(service, ticket, event, extracted, content, *, quote=None):
     """Snapshot media before Hermes releases tool artifacts. Enqueue one batch even for captions."""
     from ..compat.native import cache_image_from_url
 
@@ -87,7 +88,7 @@ async def stage_response(service, ticket, event, extracted, content, *, quote=Fa
         # bytes that may already be referenced by a committed SQLite transaction.
         owned = staged
         staged = []
-        return await asyncio.to_thread(_commit, service, pump, ticket, parts, owned)
+        return await asyncio.to_thread(_commit, service, pump, ticket, parts, owned, quote)
     finally:
         for path in staged:
             service.spool.discard(path)

@@ -210,6 +210,27 @@ class PumpTests(unittest.TestCase):
         turn.set_result(None)
         self.assertIsNone(self.pump.quoted_media(event, "grant-1"))
 
+    def test_room_quoted_media_resolves_current_live_turn_without_an_original_in_the_inbox(self):
+        turn = Future()
+        self.reply.return_value = turn
+        ref = dict(available=True, kind="image", message_id="900", event_id="forged", path="/untrusted")
+        event = self.phone.add(message_kind="quote", message_id="901", quoted=ref, quoted_media=True,
+                               conversation=dict(type="room", id="1@chatroom"), native_mentions=["self"],
+                               mentions_self=True, mentions_verified=True)
+        self.pump.step()
+        quoted = self.pump.quoted_media(event, "grant-1")
+        self.assertTrue(quoted.via_quote and quoted.allowed())
+        self.assertIs(quoted.event, event)
+        self.assertEqual(self.phone.pages, [0])
+        for forged in ({**event, "event_id": ref["event_id"]},
+                       {**event, "data": {**event["data"], "conversation": dict(type="room", id="2@chatroom")}}):
+            self.assertIsNone(self.pump.quoted_media(forged, "grant-1"))
+        self.assertIsNone(self.pump.quoted_media(event, "wrong-token"))
+        self.route.return_value = None
+        self.assertFalse(quoted.allowed())
+        self.assertIsNone(self.pump.quoted_media(event, "grant-1"))
+        turn.set_result(None)
+
     def test_group_quote_cannot_read_another_sender_room_kind_or_unadmitted_message(self):
         room = dict(conversation=dict(type="room", id="123@chatroom"), native_mentions=["self"],
                     mentions_self=True, mentions_verified=True)
@@ -306,6 +327,38 @@ class PumpTests(unittest.TestCase):
         self.assertEqual([r["content"].get("text") for _, r in self.phone.posts], ["private", "next", None])
         self.assertEqual({r["reply_to_event_id"] for _, r in self.phone.posts}, {event["event_id"]})
         self.assertFalse(self.phone.lookups)
+
+    def test_room_replies_default_to_native_quote_including_followups(self):
+        room = dict(conversation=dict(type="room", id="1@chatroom"))
+        self.reply.return_value = "字" * 1801
+        mentioned = self.phone.add(**room, native_mentions=["self"], mentions_self=True, mentions_verified=True)
+        followup = self.phone.add(**room, message_id="101", owner_followup="100")
+        for _ in range(4):
+            self.pump.step()
+        requests = [r for _, r in self.phone.posts]
+        self.assertEqual([r["content"]["type"] for r in requests], ["quote", "text"] * 2)
+        self.assertEqual([r["reply_to_event_id"] for r in requests],
+                         [mentioned["event_id"]] * 2 + [followup["event_id"]] * 2)
+
+    def test_room_reply_only_quotes_first_text_after_attachment_and_can_opt_out(self):
+        self.phone.upload_media = Mock(side_effect=self.uploaded)
+        for choice, expected in ((None, "quote"), (False, "text")):
+            event = self.phone.add(conversation=dict(type="room", id="1@chatroom"), native_mentions=["self"],
+                                   mentions_self=True, mentions_verified=True)
+            turn = Future()
+            self.reply.return_value = turn
+            self.pump.step()
+            self.assertTrue(self.pump.stage_parts(event, "grant-1", [self.attachment(),
+                dict(type="text", text="文件说明"), dict(type="text", text="第二行")], quote=choice))
+            turn.set_result(None)
+            start = len(self.phone.posts)
+            self.pump.step()
+            self.upload_done()
+            for _ in range(3):
+                self.pump.step()
+            requests = [r for _, r in self.phone.posts[start:]]
+            self.assertEqual([r["content"]["type"] for r in requests], ["file", expected, "text"])
+            self.assertEqual({r["reply_to_event_id"] for r in requests}, {event["event_id"]})
 
     def test_revocation_during_quote_preflight_also_blocks_fallback(self):
         def revoke(*args):

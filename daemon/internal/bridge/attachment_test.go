@@ -63,6 +63,42 @@ func newCapture(t *testing.T, kind string) *captureLab {
 	return &captureLab{ipcLab: l, c: c, b: b, event: page.Items[0].EventID, kind: kind}
 }
 
+// The real Hook keeps polling after an idle wakeup or a due inbox scan.
+// In particular, a grant change can leave a buffered wake across reconnects
+// and win the select in peer.wait even when a fetch is ready. Poll the same
+// request until dispatch, without submitting a second download.
+func pollForFetch(t *testing.T, ctx context.Context, c *tls.Conn, b model.Binding, result <-chan fetchResult) hookResponse {
+	t.Helper()
+	for {
+		select {
+		case got := <-result:
+			t.Fatal("fetch ended before native dispatch", got.err)
+		case <-ctx.Done():
+			t.Fatal("fetch dispatch timed out", ctx.Err())
+		default:
+		}
+		r, err := ipcExchange(c, hookCommand(b, "poll", ""))
+		if err != nil {
+			t.Fatal("fetch poll failed", err)
+		}
+		switch r.Op {
+		case "fetch":
+			return r
+		case "idle":
+			continue
+		case "inbox":
+			if r.Binding != b {
+				t.Fatal("inbox switched binding during fetch")
+			}
+			scan := hookCommand(b, "incoming", "")
+			scan.Unavailable = true
+			exchange(t, c, scan, "recorded")
+		default:
+			t.Fatalf("unexpected operation while awaiting fetch: %q", r.Op)
+		}
+	}
+}
+
 func (l *captureLab) start(t *testing.T, ctx context.Context, w io.Writer) (string, <-chan fetchResult) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -77,7 +113,7 @@ func (l *captureLab) start(t *testing.T, ctx context.Context, w io.Writer) (stri
 		file, err := l.FetchMedia(ctx, model.NativeClient, l.b, l.event, w)
 		result <- fetchResult{file: file, err: err}
 	}()
-	r := exchange(t, l.c, hookCommand(l.b, "poll", ""), "fetch")
+	r := pollForFetch(t, ctx, l.c, l.b, result)
 	if r.Binding != l.b || r.LocalID != 11 || r.MessageID != "9223372036854775807" || r.Kind != l.kind ||
 		r.SenderID != "alice" || r.Target != "alice" || len(r.ID) != 32 || r.ID == l.event {
 		t.Fatal("fetch did not resolve native event")
@@ -159,6 +195,106 @@ func TestFetchBinaryMedia(t *testing.T) {
 	// An inbound transfer must never create an outbound action or permit.
 	if _, err := l.Prepare(l.b); !errors.Is(err, model.ErrNotFound) {
 		t.Fatal("fetch created outgoing work", err)
+	}
+}
+
+func TestFetchQuotedRoomFileFromTheOuterEvent(t *testing.T) {
+	l := startIPC(t, t.TempDir())
+	c := l.pair(t)
+	hello := message{Op: "hello", Account: strings.Repeat("a", 64), UID: 99910355, Build: 3240,
+		M3: true, M4: true, Phase2: true, QuotedMedia: true}
+	bound := exchange(t, c, hello, "bound")
+	if !bound.QuotedMedia {
+		t.Fatal("quoted media was not negotiated")
+	}
+	b := bound.Binding
+	if err := l.ReplacePeople(model.NativeClient, b, []string{"alice"}); err != nil {
+		t.Fatal(err)
+	}
+	after, _, gen, err := l.Inbox(b)
+	if err != nil || after != -1 {
+		t.Fatal("grant baseline", after, err)
+	}
+	if err := l.AcceptInbox(b, after, gen, 10, nil); err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, c, hookCommand(b, "poll", ""), "inbox")
+	q := model.Inbound{LocalID: 11, MessageID: "9223372036854775807", Direction: "incoming", Kind: "quote",
+		SenderID: "alice", Text: "整理一下这份文件", Conversation: model.Target{Type: "room", ID: "123@chatroom"},
+		NativeMentions: []string{"wxid_bot"}, MentionsSelf: true, MentionsVerified: true, QuotedMedia: true,
+		Quoted: &model.Quoted{MessageID: "501", Kind: "file", Available: true}}
+	in := hookCommand(b, "incoming", "")
+	in.Items, _ = json.Marshal([]model.Inbound{q})
+	in.After = &q.LocalID
+	exchange(t, c, in, "recorded")
+	page, err := l.Events(model.NativeClient, b, 0, 10)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatal("a previously unadmitted original must not create a new turn", len(page.Items), err)
+	}
+	var published model.Inbound
+	event := page.Items[0]
+	if err := json.Unmarshal(event.Data, &published); err != nil || !published.QuotedMedia || published.LocalID != 0 {
+		t.Fatal("wrong outer quote event", published, err)
+	}
+	if _, err := l.FetchMedia(context.Background(), model.NativeClient, b, "501", io.Discard); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("the original server ID became a lookup credential", err)
+	}
+
+	// A downgraded hook cannot consume the one-time claim or see the request.
+	legacy := l.pair(t)
+	hello.QuotedMedia = false
+	if r := exchange(t, legacy, hello, "bound"); r.Binding != b || r.QuotedMedia {
+		t.Fatal("legacy hook did not retain the original binding", r)
+	}
+	if _, err := l.FetchMedia(context.Background(), model.NativeClient, b, event.EventID, io.Discard); !errors.Is(err, model.ErrUnsupported) {
+		t.Fatal("legacy hook accepted a quoted media fetch", err)
+	}
+
+	c = l.pair(t)
+	hello.QuotedMedia = true
+	if r := exchange(t, c, hello, "bound"); r.Binding != b || !r.QuotedMedia {
+		t.Fatal("new hook did not renegotiate quoted media", r)
+	}
+	begin := func(w io.Writer, startDownload bool) (string, <-chan fetchResult) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.Cleanup(cancel)
+		result := make(chan fetchResult, 1)
+		go func() {
+			file, err := l.FetchMedia(ctx, model.NativeClient, b, event.EventID, w)
+			result <- fetchResult{file: file, err: err}
+		}()
+		r := pollForFetch(t, ctx, c, b, result)
+		if r.Binding != b || r.LocalID != q.LocalID || r.MessageID != q.MessageID || r.Target != q.Conversation.ID ||
+			r.SenderID != q.SenderID || r.QuotedMessageID != q.Quoted.MessageID || r.Kind != q.Quoted.Kind ||
+			r.StartDownload == nil || *r.StartDownload != startDownload {
+			t.Fatal("fetch did not preserve the outer event or native reference", r)
+		}
+		return r.ID, result
+	}
+
+	var dst bytes.Buffer
+	id, done := begin(&dst, true)
+	file := []byte("original quoted file\n")
+	header := fileHeader(b, id, len(file))
+	exchange(t, c, header, "recorded")
+	x := &captureLab{c: c, b: b}
+	x.piece(t, id, 0, file, "recorded")
+	finish := hookCommand(b, "finish", id)
+	sum := sha256.Sum256(file)
+	finish.SHA256 = hex.EncodeToString(sum[:])
+	exchange(t, c, finish, "recorded")
+	got := <-done
+	if got.err != nil || got.file.State != "ready" || got.file.Kind != "file" || !bytes.Equal(dst.Bytes(), file) {
+		t.Fatal("quoted file did not complete over IPC", got)
+	}
+
+	id, done = begin(io.Discard, false)
+	if err := l.ReplacePeople(model.NativeClient, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, c, fileHeader(b, id, len(file)), "denied")
+	if got := <-done; !errors.Is(got.err, model.ErrNotFound) {
+		t.Fatal("revoked quote admitted a new transfer", got)
 	}
 }
 

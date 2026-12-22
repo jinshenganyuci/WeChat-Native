@@ -25,6 +25,7 @@ class AccessError(Exception):
 
 _SPECIAL = frozenset('all filehelper weixin fmessage newsapp notification_messages brandsessionholder '
                      'medianote floatbottle weixinreminder qqmail weibo message_fold'.split())
+_QUOTE_KINDS = ('text', 'quote', 'voice', *OUTBOUND_MEDIA_KINDS)
 _TABLES = '''
 CREATE TABLE IF NOT EXISTS wx_claim(
     profile TEXT COLLATE NOCASE PRIMARY KEY, identity TEXT NOT NULL UNIQUE,
@@ -71,7 +72,15 @@ def supported_message(data):
     if not isinstance(data, dict):
         return False
     kind = data.get('kind')
+    if not isinstance(kind, str):
+        return False
     if (kind == 'quote') != ('quoted' in data):
+        return False
+    if kind == 'quote' and (not isinstance(data['quoted'], dict)
+                            or not isinstance(data['quoted'].get('kind'), str)):
+        return False
+    if (('owner_followup' in data and (kind == 'quote' or 'owner_bot_quote' in data))
+            or ('quoted_media' in data and not quoted_media_attested(data))):
         return False
     if kind in ('text', 'quote'):
         return isinstance(data.get('text'), str) and bool(data['text'].strip())
@@ -100,13 +109,41 @@ def owner_followup(data):
     chat = data.get("conversation")
     anchor = data.get("owner_followup")
     current = data.get("message_id")
-    return (isinstance(chat, dict) and chat.get("type") == "room"
+    return (data.get("kind") != "quote" and "owner_bot_quote" not in data and "quoted_media" not in data
+            and isinstance(chat, dict) and chat.get("type") == "room"
             and isinstance(chat.get("id"), str)
             and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", chat["id"]))
             and data.get("mentions_self") is False and data.get("mentions_verified") is False
             and data.get("mentions_all") is False and data.get("native_mentions") == []
-            and anchor != current and all(isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,18}", v)
-                                          and int(v) < 2**63 for v in (anchor, current)))
+            and anchor != current and _native_message_id(anchor) and _native_message_id(current))
+
+
+def _native_message_id(value):
+    return (isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+            and int(value) < 2**63)
+
+
+def quoted_media_attested(data):
+    """Validate the envelope of the phone's current-event media assertion."""
+    if not isinstance(data, dict):
+        return False
+    chat = data.get("conversation")
+    ref = data.get("quoted")
+    sender = data.get("sender_id")
+    mentions = data.get("native_mentions")
+    return (data.get("quoted_media") is True and data.get("kind") == "quote"
+            and "owner_followup" not in data and "owner_bot_quote" not in data
+            and isinstance(chat, dict) and chat.get("type") == "room"
+            and isinstance(chat.get("id"), str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", chat["id"]) is not None
+            and data.get("mentions_self") is True and data.get("mentions_verified") is True
+            and data.get("mentions_all") is False and _person(sender)
+            and isinstance(mentions, list) and 1 <= len(mentions) <= 512
+            and all(_person(x) for x in mentions) and len(set(mentions)) == len(mentions)
+            and mentions != [sender] and isinstance(ref, dict) and ref.get("available") is True
+            and isinstance(ref.get("kind"), str) and ref["kind"] in OUTBOUND_MEDIA_KINDS
+            and _native_message_id(ref.get("message_id")) and _native_message_id(data.get("message_id"))
+            and ref["message_id"] != data["message_id"])
 
 
 def owner_bot_quote(data):
@@ -122,19 +159,16 @@ def owner_bot_quote(data):
     ref = data.get("quoted")
     marker = data.get("owner_bot_quote")
     current = data.get("message_id")
-    if (data.get("kind") != "quote" or not isinstance(chat, dict)
+    if (data.get("kind") != "quote" or "owner_followup" in data or "quoted_media" in data
+            or not isinstance(chat, dict)
             or chat.get("type") != "room"
             or not isinstance(chat.get("id"), str)
             or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", chat["id"])
             or not isinstance(ref, dict) or ref.get("available") is not True
-            or ref.get("kind") not in {"text", "quote", "image", "native_gif", "file", "voice", "video"}
+            or not isinstance(ref.get("kind"), str) or ref["kind"] not in _QUOTE_KINDS
             or not isinstance(marker, str)
             or marker != ref.get("message_id")
-            or not re.fullmatch(r"[1-9][0-9]{0,18}", marker)
-            or int(marker) >= 2**63
-            or not isinstance(current, str)
-            or not re.fullmatch(r"[1-9][0-9]{0,18}", current)
-            or int(current) >= 2**63 or marker == current
+            or not _native_message_id(marker) or not _native_message_id(current) or marker == current
             or data.get("mentions_all") is not False):
         return False
     return (data.get("mentions_self") is False

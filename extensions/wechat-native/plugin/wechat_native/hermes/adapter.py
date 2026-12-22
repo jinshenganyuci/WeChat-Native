@@ -370,19 +370,21 @@ class NativeAdapter(BasePlatformAdapter):
         if (ticket is None or self._tickets.get(reply_to) is not ticket or ticket.chat != chat_id
                 or not ticket.matches(event.source) or self.halt.is_set() or not self.service.pump):
             return self._refuse()
-        # Gateway supplies reply_to as an origin anchor on *all* final replies.
-        # Only an explicit metadata choice requests a quote on plain input.
+        # Gateway supplies reply_to as an origin anchor on every final reply.
         meta = metadata if isinstance(metadata, dict) else {}
         if meta.get("_interim_send"):
             return self._refuse()
         explicit = meta.get("reply_to")
         if explicit is not None and explicit != reply_to:
             return self._refuse()
-        # A quote-triggered turn keeps the native reply bubble by default.
-        # Explicit metadata still controls ordinary messages, while this
-        # event-local choice cannot be supplied by quoted content or callers.
-        quote = (explicit is not None or meta.get("quote") is True
-                 or ticket.event["data"].get("kind") == "quote")
+        data = ticket.event["data"]
+        quote = meta.get("quote")
+        if explicit is not None:
+            quote = True
+        elif type(quote) is not bool:
+            # Keep None for the pump's default when a response only contains
+            # attachments, so any generated explanation follows that default.
+            quote = True if data["conversation"]["type"] == "room" or data["kind"] == "quote" else None
         extracted = getattr(event, "_wn_attachments", None)
         if media:
             extracted = SimpleNamespace(media_files=[media] + list(getattr(extracted, "media_files", [])),
@@ -393,7 +395,9 @@ class NativeAdapter(BasePlatformAdapter):
             accepted = await self._stage_attachments(event, ticket, extracted, content, quote=quote)
         else:
             parts = [{"type": "quote" if quote else "text", "text": content}]
-            accepted = await asyncio.to_thread(self.service.pump.stage_parts, ticket.event, ticket.token, parts)
+            options = {"quote": False} if quote is False else {}
+            accepted = await asyncio.to_thread(self.service.pump.stage_parts, ticket.event, ticket.token, parts,
+                                               **options)
         if not accepted:
             return self._refuse()
         return SendResult(success=True, message_id=reply_to, raw_response={"queued": True})
@@ -416,7 +420,7 @@ class NativeAdapter(BasePlatformAdapter):
         event._wn_attachments = result if has_media(result) else None
         return result
 
-    async def _stage_attachments(self, event, ticket, extracted, content, *, quote=False):
+    async def _stage_attachments(self, event, ticket, extracted, content, *, quote=None):
         if (not ticket or not ticket.matches(event.source) or self.halt.is_set()
                 or self._tickets.get(event.message_id) is not ticket):
             return False
@@ -432,7 +436,8 @@ class NativeAdapter(BasePlatformAdapter):
             return await super()._deliver_attachments(
                 event, extracted, metadata, anything_sent=anything_sent, record_delivery=record_delivery)
         if not extracted.text_content:
-            accepted = await self._stage_attachments(event, self._tickets.get(event.message_id), extracted, "")
+            opts = {"quote": False} if isinstance(metadata, dict) and metadata.get("quote") is False else {}
+            accepted = await self._stage_attachments(event, self._tickets.get(event.message_id), extracted, "", **opts)
             record_delivery(SendResult(success=True, message_id=event.message_id,
                                        raw_response={"queued": True}) if accepted else self._refuse())
 
@@ -445,7 +450,7 @@ def register(ctx):
         return
     from ..compat.platform import register_native
     register_native(ctx, name="wechat_native", label="WeChat Native", dashboard_label="WeChat Native",
-        dashboard_description="通过已配对的微信分身收发。按好友授权，群内仅响应真实提及。",
+        dashboard_description="通过已配对的微信分身收发。按好友授权，支持群内原生 @、管理员续聊和引用回复。",
         adapter_factory=NativeAdapter, check_fn=lambda: True, validate_config=activation.configured,
         is_connected=activation.configured, env_enablement_fn=lambda: {"paired": True} if activation.configured() else None,
         trusted_inbound=False, allowlist_suppresses_pairing=True, allow_update_command=False,

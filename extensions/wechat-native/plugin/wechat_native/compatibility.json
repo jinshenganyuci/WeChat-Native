@@ -1,5 +1,5 @@
 {
-  "epoch": 1,
+  "epoch": 2,
   "backward_compatible": true,
-  "migration": "Python-only releases preserve the previous SQLite, JSON, and phone protocol layout. Changes to this contract require a Docker image and an explicit migration plan."
+  "migration": "Use the 0.14.0 image and phone build for owner_bot_quote and quoted_media. Existing pairing, SQLite and JSON state stay in place. Older phones retain ordinary mentions and ledger-backed media. Further changes to this contract require an image update."
 }

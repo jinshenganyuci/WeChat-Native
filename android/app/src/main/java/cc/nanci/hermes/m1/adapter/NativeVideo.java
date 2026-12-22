@@ -237,7 +237,10 @@ final class NativeVideo {
                 f.getField("d").getInt(info), f.getField("e").getInt(info), f.getField("l").getLong(info));
     }
 
-    static Source video(CurrentStore.Login login, NativeInbox.Header h, Object row, boolean first) throws Exception {
+    static Source video(IncomingMedia.Verified media, boolean first) throws Exception {
+        CurrentStore.Login login = media.login;
+        NativeInbox.Header h = media.header;
+        Object row = media.row;
         if ((h.type != 43 && h.type != 62) || h.server <= 0) throw new Missing("unavailable");
         ClassLoader loader = login.loader;
         Class<?> f = loader.loadClass(INFO), m = loader.loadClass(MSG);
@@ -247,7 +250,7 @@ final class NativeVideo {
             if (f.getField("i").getInt(info) == FAILED) throw new Missing("unavailable");
             if (first && idle(f, info)) {
                 Method start = loader.loadClass(LOGIC).getMethod("F", String.class);
-                IncomingMedia.recheck(login, h, "video");
+                media.recheck();
                 Object current = incoming(login, h, key);
                 if (idle(f, current) && f.getField("f").getInt(current) == f.getField("f").getInt(info)
                         && login.valid()) start.invoke(null, key);
@@ -265,13 +268,13 @@ final class NativeVideo {
                 && !Media3240.under(path, Media3240.legacy(login, "video"))) throw new Missing("unavailable");
         long size = f.getField("f").getInt(info);
         if (Media3240.length(loader, path) != size) throw new Missing("pending");
-        IncomingMedia.recheck(login, h, "video");
+        media.recheck();
         // A valid ftyp may span more than a small mark buffer. Keep its scan
         // separate so the response starts at byte zero without retaining it.
         try (DataInputStream header = new DataInputStream(Media3240.open(loader, path))) {
             checkHeader(header, size);
         }
-        IncomingMedia.recheck(login, h, "video");
+        media.recheck();
         if (Media3240.length(loader, path) != size) throw new Missing("pending");
         return new Source("wechat-video.mp4", "video/mp4", size, Media3240.open(loader, path));
     }

@@ -143,6 +143,30 @@ class InboundTests(unittest.TestCase):
             self.prepare(allowed=lambda: False, resolve_quote=Mock())
         self.phone.fetch_media.assert_not_called()
 
+    def test_current_attested_quote_reads_media_without_replacing_authored_text(self):
+        original = dict(message_id="200", kind="file", available=True)
+        self.event["data"].update(kind="quote", message_id="201", quoted=original, quoted_media=True,
+                                  text="请解释这个文件")
+        guards = Mock(return_value=True)
+
+        def download(event, directory):
+            self.assertIs(event, self.event)
+            path = directory / "quoted.txt"
+            path.write_bytes(b"original contents")
+            path.chmod(0o600)
+            return dict(kind="file", path=path, filename=path.name, mime_type="text/plain",
+                        bytes=path.stat().st_size, quality="original")
+
+        self.phone.fetch_quoted_media.side_effect = download
+        resolved = QuotedMedia(self.event, guards, via_quote=True)
+        msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: resolved)
+        self.assertTrue(msg.text.startswith("请解释这个文件"))
+        self.assertIn("original contents", msg.text)
+        self.assertEqual(Path(msg.media_urls[0]).read_bytes(), b"original contents")
+        self.phone.fetch_media.assert_not_called()
+        self.phone.fetch_quoted_media.assert_called_once()
+        self.assertGreaterEqual(guards.call_count, 2)
+
     def test_revocation_during_download_never_publishes_attachment(self):
         with self.assertRaisesRegex(InboundError, "停止"):
             self.prepare(allowed=Mock(side_effect=[True, False]))

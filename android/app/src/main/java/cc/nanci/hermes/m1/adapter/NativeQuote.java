@@ -54,105 +54,72 @@ final class NativeQuote {
         final long local;
         final String kind, text;
         final boolean outbound;
+        final NativeInbox.Header source;
 
-        Original(Object row, long local, String kind, String text) {
-            this(row, local, kind, text, false);
-        }
-
-        Original(Object row, long local, String kind, String text, boolean outbound) {
+        Original(Object row, long local, String kind, String text, boolean outbound, NativeInbox.Header source) {
             this.row = row;
             this.local = local;
             this.kind = kind;
             this.text = text;
             this.outbound = outbound;
+            this.source = source;
+        }
+
+        boolean hasMedia() {
+            return source != null && NativeJob.mediaLimit(kind) > 0;
         }
     }
 
-    // pz0.h0.l is the server-ID lookup, not k (local ID). ChatFooter.n1 also
-    // excludes the revoked bit of tm.d8.F and type 10000. Restrict new sends
-    // to incoming events. In a DM a reply can also refer to our own sent row.
+    interface SourceReader {
+        NativeInbox.Header read(ClassLoader loader, String self, String chat, long local, long server,
+                                long type) throws Exception;
+    }
+
     static Original original(ClassLoader loader, String chat, long server, boolean sending) throws Exception {
-        return original(loader, chat, server, sending, null, null);
+        return original(loader, chat, server, sending, null, null, false, NativeInbox::quotedSource);
     }
 
-    // Derive the expected author from the already admitted reply. The original must
-    // independently pass the same exact sender prefix, direction and native @ checks.
-    static NativeInbox.Header previewHeader(String self, NativeInbox.Header reply, String chat,
-                                            long local, long server, int type, int direction) {
-        if (reply == null || !reply.room || !reply.chat.equals(chat) || direction != 0
-                || !NativeDirectory.personal(reply.sender, self) || !NativeTarget.person(self)
-                || local <= 0 || server <= 0 || local == reply.local || server == reply.server) return null;
-        return new NativeInbox.Header(local, server, chat, type, reply.sender);
+    private static boolean revoked(ClassLoader loader, Object row) throws ReflectiveOperationException {
+        return (loader.loadClass("tm.d8").getField("F").getInt(row) & 4) != 0;
     }
 
-    // The checked native row can supply its media kind to an owner reply.
-    // No content, filename or sender is taken from a quoted preview. Reading
-    // bytes still needs an independently accepted, currently authorized event.
-    static boolean ownerMediaPreview(NativeInbox.Header reply, String chat, long local, long server,
-                                     int direction, String kind) {
-        return reply != null && reply.owner && reply.room && reply.chat.equals(chat) && direction == 0
-                && local > 0 && local < reply.local && server > 0 && server != reply.server
-                && ("image".equals(kind) || "native_gif".equals(kind) || "file".equals(kind) || "video".equals(kind));
-    }
-
-    private static Original original(ClassLoader loader, String chat, long server, boolean sending,
-                                     String self, NativeInbox.Header reply) throws Exception {
-        return original(loader, chat, server, sending, self, reply, true);
-    }
-
-    private static Original original(ClassLoader loader, String chat, long server, boolean sending,
-                                     String self, NativeInbox.Header reply, boolean mentioned) throws Exception {
+    // pz0.h0.l resolves server IDs. Never substitute a local ID or the embedded card.
+    static Original original(ClassLoader loader, String chat, long server, boolean sending,
+                             String self, NativeInbox.Header outer, boolean mentioned, SourceReader reader)
+            throws Exception {
         if (server <= 0 || !(NativeTarget.person(chat) || NativeTarget.room(chat))) return null;
-        boolean roomPreview = !sending && NativeTarget.room(chat);
-        if (roomPreview && reply == null) return null;
+        boolean preview = !sending && NativeTarget.room(chat);
+        if (preview && (outer == null || !chat.equals(outer.chat) || !NativeTarget.person(self)
+                || !NativeDirectory.personal(outer.sender, self) || outer.server <= 0 || server == outer.server
+                || (outer.type != NativeInbox.APP_QUOTE && outer.type != 49))) return null;
         Object store = loader.loadClass("pz0.i0").getField("u1").get(null);
         Object row = loader.loadClass("pz0.h0").getMethod("l", String.class, long.class)
                 .invoke(store, chat, server);
         Class<?> message = loader.loadClass(MESSAGE);
         if (!message.isInstance(row) || !chat.equals(message.getMethod("N0").invoke(row))
-                || server != (long) message.getMethod("G0").invoke(row)) return null;
+                || server != (long) message.getMethod("G0").invoke(row) || revoked(loader, row)) return null;
         long local = (long) message.getMethod("getMsgId").invoke(row);
         int direction = (int) message.getMethod("C0").invoke(row);
         if (local <= 0 || (direction != 0 && (sending || direction != 1
                 || (int) message.getMethod("M0").invoke(row) != 2))) return null;
-        if ((loader.loadClass("tm.d8").getField("F").getInt(row) & 4) != 0) return null;
         int type = (int) message.getMethod("getType").invoke(row);
-        JSONObject admitted = null;
-        if (roomPreview) {
-            if (!roomQuoteAllowed(reply.owner, mentioned, direction)) return null;
-            // Incoming quoted rows are authenticated by the current event's
-            // native @ and exact room/server lookup. Do not trust the display
-            // name embedded in the quote card, so an administrator may quote
-            // another member's message.
+        NativeInbox.Header source = null;
+        if (preview) {
+            if (local >= outer.local || (!mentioned && !(outer.owner && direction == 1))) return null;
+            // Only the question needs a native mention. Its author may differ from
+            // the original sender, whose prefix comes from the exact SQLite row.
             if (direction == 0) {
-                // Resolve the actual sender prefix from the referenced SQLite
-                // row. The current reply sender is the administrator, and may
-                // differ from the person whose message was quoted.
-                NativeInbox.Header source = NativeInbox.quotedSource(loader, self, chat, local, server, type);
-                if (source != null) {
-                    // Do not run the normal inbox reader here. That reader
-                    // intentionally requires the *source* message to @ the
-                    // bot, which is unrelated to an administrator quoting an
-                    // arbitrary same-room member message. The row, room,
-                    // server ID and sender prefix were already authenticated
-                    // by quotedSource.
-                    admitted = quotedContent(loader, source, row, type, direction);
-                }
+                source = reader.read(loader, self, chat, local, server, type);
+                if (source == null) return null;
             }
         }
         String kind = new NativeInbox.Header(local, server, chat, type, null).kind();
         if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
         if (kind == null) return null;
-        if (roomPreview && admitted == null && direction != 1
-                && !roomQuoteAllowed(reply.owner, mentioned, direction)) return null;
         String text = null;
-        if ("text".equals(kind) && admitted != null) {
-            text = NativeInbox.checkedText(admitted.getString("text"));
-            if (text == null) return null;
-        } else if ("text".equals(kind)) {
-            // i06.d1.c strips through the room sender's colon. Remove only
-            // its separator newline, preserving user-authored whitespace.
-            String body = (String) loader.loadClass("i06.d1").getMethod("c", message).invoke(null, row);
+        if ("text".equals(kind)) {
+            String body = direction == 1 ? (String) message.getMethod("K1").invoke(row)
+                    : (String) loader.loadClass("i06.d1").getMethod("c", message).invoke(null, row);
             text = checkedOriginalText(chat, direction, body);
             if (text == null) return null;
         } else if ("quote".equals(kind)) {
@@ -160,27 +127,7 @@ final class NativeQuote {
             if (nested == null) return null;
             text = nested.text; // One level only. Never walk a reference chain.
         }
-        return new Original(row, local, kind, text, direction == 1);
-    }
-
-    private static JSONObject quotedContent(ClassLoader loader, NativeInbox.Header source, Object row,
-                                            int type, int direction) throws Exception {
-        String kind = source.kind();
-        if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
-        if (kind == null) return null;
-        JSONObject value = new JSONObject().put("kind", kind);
-        if ("text".equals(kind)) {
-            String body = (String) loader.loadClass("i06.d1").getMethod("c",
-                    loader.loadClass(MESSAGE)).invoke(null, row);
-            String text = checkedOriginalText(source.chat, direction, body);
-            if (text == null) return null;
-            value.put("text", text);
-        } else if ("quote".equals(kind)) {
-            Reply nested = decode(loader, row);
-            if (nested == null) return null;
-            value.put("text", nested.text);
-        }
-        return value;
+        return new Original(row, local, kind, text, direction == 1, source);
     }
 
     static String checkedOriginalText(String chat, int direction, String body) {
@@ -191,44 +138,45 @@ final class NativeQuote {
         return NativeInbox.checkedText(body);
     }
 
-    static JSONObject inbound(ClassLoader loader, String self, NativeInbox.Header h, Object row) throws Exception {
-        return inbound(loader, self, h, row, true);
-    }
-
-    /**
-     * A room quote of an incoming message still needs a real @ mention. The
-     * sole no-mention exception is the verified owner quoting a row sent by
-     * this bot in the same room.
-     */
     static JSONObject inbound(ClassLoader loader, String self, NativeInbox.Header h, Object row,
-                              boolean mentioned) throws Exception {
-        if (self == null || self.isEmpty() || !self.equals(NativeAccount.current(loader))) return null;
+                              JSONObject event) throws Exception {
+        if (!self.equals(NativeAccount.current(loader)) || revoked(loader, row)) return null;
         Reply reply = decode(loader, row);
         if (reply == null || reply.server == h.server) return null;
+        boolean mentioned = event.optBoolean("mentions_self") && event.optBoolean("mentions_verified");
         Original source;
         try {
-            source = original(loader, h.chat, reply.server, false, self, h, mentioned);
+            source = original(loader, h.chat, reply.server, false, self, h, mentioned, NativeInbox::quotedSource);
         } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
             source = null;
         }
         if (!self.equals(NativeAccount.current(loader))) return null;
-        // In a room, an unmentioned quote is admitted only for the pinned
-        // owner and only when the exact referenced row is outbound from this
-        // account. This is independent of the short follow-up window.
-        if (h.room && !mentioned && (h.owner == false || source == null || !source.outbound
-                || source.local >= h.local)) return null;
-        // `outbound` is an in-process attestation used by NativeInbox to mint
-        // owner_bot_quote. NativeInbox removes it before the event crosses the
-        // phone boundary, so the public Quoted schema remains display-only.
+        if (h.room && !mentioned) {
+            if (!h.owner || source == null || !source.outbound) return null;
+            event.put("owner_bot_quote", Long.toString(reply.server));
+        } else if (mentioned && source != null && source.hasMedia()) {
+            event.put("quoted_media", true);
+        }
         JSONObject quoted = new JSONObject().put("message_id", Long.toString(reply.server))
-                .put("available", source != null).put("kind", source == null ? "unknown" : source.kind)
-                .put("outbound", source != null && source.outbound);
+                .put("available", source != null).put("kind", source == null ? "unknown" : source.kind);
         if (source != null && source.text != null) quoted.put("text", source.text);
-        return new JSONObject().put("text", reply.text).put("quoted", quoted);
+        return event.put("text", reply.text).put("quoted", quoted);
     }
 
-    static boolean roomQuoteAllowed(boolean owner, boolean mentioned, int direction) {
-        return direction == 0 ? mentioned : direction == 1 && owner;
+    // Re-read both rows for every fetch and at completion. No cached permission,
+    // author, media path or payload from the original quote card is sufficient.
+    static NativeInbox.Header quotedMedia(ClassLoader loader, String self, NativeInbox.Header outer,
+                                           long expected, String kind) throws Exception {
+        if (!outer.room || !outer.followup.isEmpty() || !NativeDirectory.personal(outer.sender, self)
+                || (outer.type != NativeInbox.APP_QUOTE && outer.type != 49)) return null;
+        JSONObject event = NativeInbox.read(loader, self, outer, "quote");
+        if (event == null || !event.optBoolean("mentions_self") || !event.optBoolean("mentions_verified")) return null;
+        Object row = IncomingMedia.verifiedRow(loader, outer);
+        if (revoked(loader, row)) return null;
+        Reply reply = decode(loader, row);
+        if (reply == null || reply.server != expected) return null;
+        Original source = original(loader, outer.chat, expected, false, self, outer, true, NativeInbox::quotedSource);
+        return source != null && source.hasMedia() && source.kind.equals(kind) ? source.source : null;
     }
 
     // Input-bar quote builder K0 is independent of the view lifecycle on this

@@ -498,6 +498,11 @@ class Phone:
         from .transport_media import fetch
         return fetch(self, event, directory)
 
+    def fetch_quoted_media(self, event: dict, directory: Path) -> dict:
+        """Retrieve the original attachment referenced by this authenticated event."""
+        from .transport_media import fetch
+        return fetch(self, event, directory, quoted=True)
+
     def _action(self, obj):
         _require(_action_id(obj.get("action_id")) and isinstance(obj.get("state"), str)
                  and obj["state"] in _STATES)

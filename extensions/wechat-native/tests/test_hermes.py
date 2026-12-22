@@ -82,6 +82,21 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.final.reset(marker)
 
+    async def test_room_reply_quotes_by_default_and_respects_explicit_opt_out(self):
+        ticket, source = self.owner_ticket("看一下", group=True)
+        event = SimpleNamespace(source=source, message_id="e1")
+        marker = self.final.set((ticket, event))
+        try:
+            for meta, kind, options in (({}, "quote", {}), ({"quote": False}, "text", {"quote": False}),
+                                        ({"reply_to": "e1", "quote": False}, "quote", {})):
+                result = await self.adapter.send(ticket.chat, "收到", reply_to="e1", metadata=meta)
+                self.assertTrue(result.success)
+                self.adapter.service.pump.stage_parts.assert_called_once_with(
+                    ticket.event, ticket.token, [{"type": kind, "text": "收到"}], **options)
+                self.adapter.service.pump.stage_parts.reset_mock()
+        finally:
+            self.final.reset(marker)
+
     async def test_no_tts_even_with_persisted_native_switch_and_no_send_voice(self):
         self.assertFalse(self.adapter._should_auto_tts_for_chat("alice"))
         self.adapter._stage_attachments = AsyncMock(return_value=True)

@@ -211,7 +211,7 @@ class OutboundTests(unittest.IsolatedAsyncioTestCase):
         for path in (source, unrelated, pending, fresh):
             self.assertEqual(path.read_bytes(), b"test")
 
-    async def stage(self, *files, local=(), urls=(), caption="", document=False, voices=(), quote=False):
+    async def stage(self, *files, local=(), urls=(), caption="", document=False, voices=(), quote=None):
         extracted = SimpleNamespace(media_files=[(str(path), path in voices) for path in files],
                                     local_files=list(map(str, local)), images=[(url, "") for url in urls],
                                     force_document_attachments=document)

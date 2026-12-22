@@ -24,7 +24,8 @@ def event(seq=3, sender="owner", text="/收藏 搜索 P3", kind="text", room=Fal
             "mentions_self": room, "mentions_verified": room, "mentions_all": False,
             "conversation": {"id": "99@chatroom" if room else sender, "type": "room" if room else "contact"}}
     if quote is not None:
-        data["quoted"] = {"message_id": quote, "text": "/收藏 文字 untrusted"}
+        data["quoted"] = {"message_id": quote, "available": True, "kind": "text",
+                          "text": "/收藏 文字 untrusted"}
     return {"event_id": f"{seq:048x}", "seq": seq, "binding": BINDING.copy(), "type": "message", "data": data,
             "occurred_at": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat()}
 
@@ -147,6 +148,7 @@ class FavoritesTest(unittest.TestCase):
 
     def test_collect_quoted_and_previous_require_signed_source(self):
         quoted = event(kind="quote", text="/收藏", quote="21")
+        quoted["data"]["quoted"] = {"message_id": "21", "available": True, "kind": "image"}
         other = event(seq=2, sender="friend")
         older = event(seq=1, kind="image", text="")
         self.phone.page.return_value = {"items": [older, other]}

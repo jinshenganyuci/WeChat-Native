@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Callable, NamedTuple
 
-from .access import owner_bot_quote, owner_followup, supported_message
+from .access import owner_bot_quote, owner_followup, quoted_media_attested, supported_message
 from .outbox import OUTBOUND_MEDIA_KINDS, Upload, prepare_parts, transient
 from .phone import Phone, PhoneError
 from .splitter import split_text
@@ -60,6 +60,7 @@ REPLY_WINDOW = 7 * 86400
 class QuotedMedia(NamedTuple):
     event: dict
     allowed: Callable[[], bool]
+    via_quote: bool = False
 
 
 def _digest(*values) -> str:
@@ -265,10 +266,12 @@ class Pump:
             self._finish(row["seq"], "stale")
         return False
 
-    def _enqueue(self, row, chunks):
+    def _enqueue(self, row, chunks, *, quote=None):
         """The caller commits every part and the inbox transition together."""
         seq = row["seq"]
-        reply_to_quote = json.loads(row["raw"])["data"]["kind"] == "quote"
+        data = json.loads(row["raw"])["data"]
+        quote = (data["conversation"]["type"] == "room" or data["kind"] == "quote") if quote is None else quote
+        text_seen = False
         for n, chunk in enumerate(chunks):
             key = _digest(self.scope, row["message_id"], n)
             explicit = isinstance(chunk, dict) and chunk["type"] == "quote"
@@ -277,7 +280,9 @@ class Pump:
             media = isinstance(chunk, dict)
             # Persist intent across restarts without keeping a second copy of
             # the original message. Attachments never become quote payloads.
-            state = "upload" if media else "quote_ready" if n == 0 and (explicit or reply_to_quote) else "ready"
+            state = "upload" if media else "quote_ready" if not text_seen and (explicit or quote) else "ready"
+            if not media:
+                text_seen = True
             self.db.execute("""INSERT INTO wn_outbox(scope,seq,part,idem,body,state)
                 VALUES(?,?,?,?,?,?)""", (self.scope, seq, n, key, None if media else chunk, state))
             if media:
@@ -291,7 +296,7 @@ class Pump:
         return self.stage_parts(event, token, [{"type": "text", "text": text}])
 
     def quoted_media(self, event: dict, token: str, *, owner: bool = False) -> QuotedMedia | None:
-        """Recover a previously admitted source, without keeping raw messages or scanning chats."""
+        """Resolve a quote through this live turn, with a fallback for earlier phones."""
         data = event["data"]
         ref = data.get("quoted")
         if (data["kind"] != "quote" or not isinstance(ref, dict) or ref.get("available") is not True
@@ -300,6 +305,12 @@ class Pump:
                 or not re.fullmatch(r"[1-9][0-9]{0,18}", ref["message_id"])
                 or int(ref["message_id"]) >= 2**63 or not self.live_turn(event, token)):
             return None
+        if "quoted_media" in data:
+            if not quoted_media_attested(data):
+                return None
+            # Use the current quote event only. The daemon and Hook resolve
+            # its verified reference internally, including after a retry.
+            return QuotedMedia(event, lambda: self.live_turn(event, token), via_quote=True)
         # The opaque event ID and sequence come from this binding's own ledger.
         # Never interpret a quoted path, sender or event ID as a credential.
         with self._guard:
@@ -349,7 +360,7 @@ class Pump:
             return bool(row and row["expires"] > time.time() and row["grant"] == token
                         and json.loads(row["raw"]) == event and self.route(event) == token)
 
-    def stage_parts(self, event: dict, token: str, parts: list[dict]) -> bool:
+    def stage_parts(self, event: dict, token: str, parts: list[dict], *, quote=None) -> bool:
         """Accept one final response from a live turn. Only the pump posts it."""
         seq = event.get("seq") if isinstance(event, dict) else None
         if type(seq) is not int or not isinstance(token, str) or not token or self._stopping():
@@ -371,7 +382,7 @@ class Pump:
                 if self.route(event) != token or row["expires"] <= time.time():
                     self._finish(seq, "stale")
                     return False
-                self._enqueue(row, chunks)
+                self._enqueue(row, chunks, quote=quote)
                 if self._stopping() or future.done():
                     self.db.rollback()
                     return False

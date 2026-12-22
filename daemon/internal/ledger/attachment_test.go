@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -32,6 +33,111 @@ func cannotRead(t *testing.T, s *Store, client string, b model.Binding, id strin
 	got, err := s.InboundMedia(client, b, id)
 	if !errors.Is(err, want) || got.LocalID != 0 || got.SenderID != "" || got.MessageID != "" {
 		t.Fatalf("expected an empty lookup and %v, got %v, %v", want, got, err)
+	}
+}
+
+func TestQuotedMediaUsesOnlyTheAuthorizedOuterEvent(t *testing.T) {
+	for _, kind := range []string{"image", "native_gif", "file", "video"} {
+		t.Run(kind, func(t *testing.T) {
+			s, b, _ := setup(t)
+			grant(t, s, b, "friend", "second")
+			gen := beginMediaInbox(t, s, b, 10)
+			now := time.Now().UTC()
+			s.now = func() time.Time { return now }
+			quote := roomQuestion("701")
+			quote.LocalID, quote.Kind, quote.Text = 11, "quote", "请看这份原件"
+			quote.Quoted = &model.Quoted{MessageID: "315", Kind: kind, Available: true}
+			quote.QuotedMedia = true
+			if err := s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, RoomWindow{}, true); err != nil {
+				t.Fatal(err)
+			}
+			page, err := s.Events(native, b, 0, 10)
+			if err != nil || len(page.Items) != 1 {
+				t.Fatal("the original must not be added to the stream", len(page.Items), err)
+			}
+			event := page.Items[0]
+			var exposed model.Inbound
+			if err := json.Unmarshal(event.Data, &exposed); err != nil || exposed.Kind != "quote" || !exposed.QuotedMedia ||
+				exposed.LocalID != 0 || exposed.Quoted == nil || *exposed.Quoted != *quote.Quoted {
+				t.Fatal("wrong public quote", exposed, err)
+			}
+			cannotRead(t, s, owner, b, event.EventID, model.ErrForbidden)
+			cannotRead(t, s, native, b, quote.Quoted.MessageID, model.ErrNotFound)
+			got, err := s.InboundMedia(native, b, event.EventID)
+			if err != nil || got.LocalID != quote.LocalID || got.SenderID != quote.SenderID ||
+				got.MessageID != quote.MessageID || got.Conversation != quote.Conversation || got.Kind != kind ||
+				got.Quoted == nil || *got.Quoted != *quote.Quoted || !got.MediaUntil.Equal(now.Add(replyWindow)) {
+				t.Fatal("fetch lost the verified outer event identity or reference", got, err)
+			}
+			if _, _, err := s.ClaimTranscript(native, b, event.EventID); !errors.Is(err, model.ErrNotFound) {
+				t.Fatal("quoted media authorized a transcript", err)
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				if _, start, err := s.ClaimDownload(native, b, event.EventID); err != nil || start != (attempt == 0 && kind != "native_gif") {
+					t.Fatal("incorrect native download permission", attempt, start, err)
+				}
+			}
+			if kind == "file" {
+				grant(t, s, b, "second")
+				cannotRead(t, s, native, b, event.EventID, model.ErrNotFound)
+				grant(t, s, b, "friend", "second")
+				cannotRead(t, s, native, b, event.EventID, model.ErrNotFound)
+			} else {
+				now = now.Add(replyWindow)
+				cannotRead(t, s, native, b, event.EventID, model.ErrNotFound)
+			}
+		})
+	}
+}
+
+func TestQuotedMediaProofCannotComeFromAnUnscopedImport(t *testing.T) {
+	for _, mode := range []string{"direct", "unscoped", "legacy", "missing-original-proof", "private", "unknown", "voice", "unmentioned-owner"} {
+		t.Run(mode, func(t *testing.T) {
+			s, b, _ := setup(t)
+			p := testDeliveryPolicy(s, b)
+			p.ActivePair = "test-pair"
+			grant(t, s, b, "friend")
+			gen := beginMediaInbox(t, s, b, 10)
+			quote := roomQuestion("701")
+			quote.LocalID, quote.Kind, quote.Text = 11, "quote", "请看这份原件"
+			quote.Quoted = &model.Quoted{MessageID: "315", Kind: "file", Available: true}
+			quote.QuotedMedia = true
+			if mode == "private" {
+				quote.Conversation = model.Target{Type: "contact", ID: "friend"}
+				quote.NativeMentions, quote.MentionsSelf, quote.MentionsVerified = nil, false, false
+			} else if mode == "unknown" {
+				quote.Quoted.Kind, quote.Quoted.Available = "unknown", false
+			} else if mode == "voice" {
+				quote.Quoted.Kind = "voice"
+			} else if mode == "unmentioned-owner" {
+				quote.NativeMentions, quote.MentionsSelf, quote.MentionsVerified = nil, false, false
+				quote.OwnerBotQuote = quote.Quoted.MessageID
+			} else if mode == "missing-original-proof" {
+				quote.QuotedMedia = false
+			}
+			var err error
+			switch mode {
+			case "direct":
+				err = s.Incoming(native, b, quote)
+			case "unscoped":
+				err = s.AcceptInbox(b, 10, gen, 11, []model.Inbound{quote})
+			default:
+				var scan RoomWindow
+				scan, err = s.OwnerRoomWindow(b, []string{"friend"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, scan, mode != "legacy")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := s.Events(native, b, 0, 10)
+			if err != nil || len(page.Items) != 1 || bytes.Contains(page.Items[0].Data, []byte("quoted_media")) {
+				t.Fatal("quote preview should survive without its media flag", page.Items, err)
+			}
+			cannotRead(t, s, native, b, page.Items[0].EventID, model.ErrNotFound)
+		})
 	}
 }
 

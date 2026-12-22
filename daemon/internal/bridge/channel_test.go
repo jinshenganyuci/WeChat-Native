@@ -151,11 +151,13 @@ type hookResponse struct {
 	Controlled                            bool
 	LocalID                               int64  `json:"local_id"`
 	MessageID                             string `json:"message_id"`
+	QuotedMessageID                       string `json:"quoted_message_id"`
 	SenderID                              string `json:"sender_id"`
 	StartDownload                         *bool  `json:"start_download"`
 	Kind                                  string
 	Phase2                                bool
 	VoiceText                             bool                  `json:"voice_text"`
+	QuotedMedia                           bool                  `json:"quoted_media"`
 	QuoteMessageID                        string                `json:"quote_message_id"`
 	Favorites                             bool                  `json:"favorites"`
 	Typing                                bool                  `json:"typing"`

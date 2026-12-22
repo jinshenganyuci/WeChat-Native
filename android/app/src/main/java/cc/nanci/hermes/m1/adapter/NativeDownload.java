@@ -54,8 +54,11 @@ final class NativeDownload {
         return server > 0 && (("SERVERID://" + server).equals(value) || Media3240.filename(value));
     }
 
-    static boolean image(CurrentStore.Login login, NativeInbox.Header h, Object row, Object image, boolean first)
+    static boolean image(IncomingMedia.Verified media, Object image, boolean first)
             throws Exception {
+        CurrentStore.Login login = media.login;
+        NativeInbox.Header h = media.header;
+        Object row = media.row;
         ClassLoader loader = login.loader;
         Class<?> info = loader.loadClass("y71.a0");
         long imageId = info.getField("a").getLong(image);
@@ -90,7 +93,7 @@ final class NativeDownload {
                 .invoke(null, loader.loadClass("pb0.y"));
         Method downloads = loader.loadClass("ob0.e").getMethod("Yj");
 
-        if (first) IncomingMedia.recheck(login, h, "image");
+        if (first) media.recheck();
         // The download service's queue is owned by the main looper. Only query/enqueue
         // there. No IPC, database scans, waiting or streaming on the host UI thread.
         Handler main = new Handler(Looper.getMainLooper());
@@ -122,8 +125,10 @@ final class NativeDownload {
         return id.matches("[A-Za-z0-9_+.=@:-]{1,512}") ? id : null;
     }
 
-    static void document(CurrentStore.Login login, NativeInbox.Header h, Object row, Object app,
-                         String name, long size) throws Exception {
+    static void document(IncomingMedia.Verified media, Object app, String name, long size) throws Exception {
+        CurrentStore.Login login = media.login;
+        NativeInbox.Header h = media.header;
+        Object row = media.row;
         ClassLoader loader = login.loader;
         Class<?> payload = loader.loadClass("oz0.r");
         Class<?> message = loader.loadClass(MESSAGE);
@@ -146,7 +151,7 @@ final class NativeDownload {
         Object network = loader.loadClass("o61.i9").getMethod("e").invoke(null);
         // A stale row, another chat's media ID, a paused download or any other
         // pre-existing attachment must remain untouched.
-        IncomingMedia.recheck(login, h, "file");
+        media.recheck();
         if (Media3240.attachment(loader, h.chat, h.local, false) != null
                 || byMediaId(loader, id) != null || occupiedRow(loader, id) || !login.valid()) return;
         // Same native setup as k0.e, including signature checks and destination
@@ -163,7 +168,7 @@ final class NativeDownload {
         if (!Long.valueOf(h.local).equals(field(scene, "m", download))
                 || !h.chat.equals(field(scene, "n", download))
                 || !path.equals(destination(login, h, selected, id, size))) return;
-        IncomingMedia.recheck(login, h, "file");
+        media.recheck();
         enqueue.invoke(network, download);
     }
 

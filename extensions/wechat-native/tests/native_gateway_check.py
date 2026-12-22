@@ -670,6 +670,31 @@ async def exercise_media(turn, phone, calls, home, friend):
         current = "".join(p["text"] for p in current if p["type"] == "text")
     assert calls[-1][1] == "admin" and question in current and phone.media["file"].payload.decode() in current
 
+    # An original posted to the room without @ is not admitted as a turn. A
+    # later verified mention can still recover that exact referenced original.
+    for sender, key, profile, category in (("admin", "png", home, "images"),
+                                           ("alice", "file", friend, "documents")):
+        await turn("stranger", key, room=True, attachment=True, ignored=True)
+        original = phone.events[-1]
+        sample = phone.media[key]
+        ref = {"available": True, "message_id": original["data"]["message_id"], "kind": sample.kind}
+        question = "把这条引用的原件读给我"
+        fetched = len(phone.fetches)
+        await turn(sender, question, room=True, quoted=ref, ignored=True)
+        await turn(sender, question, room=True, mention=True, quoted=ref, quoted_media=True)
+        quote = phone.events[-1]
+        assert phone.quote_fetches[-1] == quote["event_id"] != original["event_id"]
+        assert phone.fetches[fetched:] == [(key, profile / "cache" / category)]
+        current = calls[-1][-1]
+        assert calls[-1][1] == sender and question in str(current)
+        if key == "png":
+            image, = [part["image_url"]["url"] for part in current if part["type"] == "image_url"]
+            assert base64.b64decode(image.partition(",")[2]) == sample.payload
+        else:
+            assert sample.payload.decode() in str(current)
+        final = [req for _, req in phone.posts if req["reply_to_event_id"] == quote["event_id"]]
+        assert final and final[0]["content"]["type"] == "quote"
+
     for sample in phone.media.values():
         sample.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         sample.path.write_bytes(sample.payload)
@@ -713,6 +738,23 @@ async def exercise_phase_two(turn, phone, calls, home, friend, runner):
     assert [r["content"]["type"] for _, r in phone.posts[before[1]:]] == ["quote", "text"]
     assert all(r["reply_to_event_id"] != quoted["message_id"] for _, r in phone.posts[before[1]:])
     assert phone.puts[-1] == ["admin", "alice"]
+
+    # The current event is freshly posted. Only its resolved original is old,
+    # and the phone supplies no mention or follow-up anchor for the turn.
+    original = {**quoted, "text": "NATIVE_QUOTE 机器人先前在群里发的说明"}
+    for sender in ("alice", "stranger"):
+        await turn(sender, "请继续解释", room=True, quoted=original,
+                   owner_bot_quote=original["message_id"], ignored=True)
+    calls_before, posts_before = len(calls), len(phone.posts)
+    assert await turn("admin", "请继续解释", room=True, quoted=original,
+                      owner_bot_quote=original["message_id"]) == CAPTION
+    current = phone.events[-1]
+    assert "owner_followup" not in current["data"] and not current["data"]["mentions_self"]
+    assert len(calls) == calls_before + 1 and calls[-1][1] == "admin"
+    assert original["text"] in str(calls[-1][-1]) and "请继续解释" in str(calls[-1][-1])
+    replies = [req for _, req in phone.posts[posts_before:]]
+    assert [req["content"]["type"] for req in replies] == ["quote", "text"]
+    assert all(req["reply_to_event_id"] == current["event_id"] for req in replies)
     # This model has native vision. Check sampled frames in the *current*
     # request, not the attachment hint or a previous conversation's images.
     await turn("admin", "video", attachment=True)
@@ -890,6 +932,7 @@ async def exercise_room_send(turn, phone, calls):
                and req["target"] == {"type": "room", "id": SOURCE_ROOM} for req in sent)
     assert_files(phone, posts, uploads, ["agi", "file"])
     assert sent[0]["content"]["type"] == "file" and sent[1]["content"] == {"type": "text", "text": ROOM_NOTE}
+    assert sent[2]["content"]["type"] == "quote"
     assert answer.count(SEND_REPLY) == 1 and answer.count(ROOM_NOTE) == 1 and "MEDIA:" not in answer, answer
     assert "微信已确认发送" in answer and len(sent) == 4, answer
 
@@ -1271,7 +1314,7 @@ async def exercise_room_routines(turn, runner, phone, service, calls, friend):
             assert routines.authorized_targets(service, job) == {SOURCE_ROOM}
             assert not routines.owner_authorized(service, {**job, "deliver": f"{PLATFORM}:{GUI_ROOM}"})
             assert (len(phone.deliveries), len(phone.uploads)) == (delivered, uploaded)
-            assert len(phone.posts) == posts + 1 and phone.posts[-1][1]["content"]["type"] in ("text", "quote")
+            assert len(phone.posts) == posts + 1 and phone.posts[-1][1]["content"]["type"] == "quote"
 
             first = len(calls)
             with patch.object(jobs, "_hermes_now", return_value=due_at):
@@ -1486,14 +1529,16 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
     async def turn(sender, text, *, room=False, mention=False, ignored=False, attachment=False, quoted=None,
-                   replay=False, expect_progress=False):
+                   quoted_media=False, owner_bot_quote=None, replay=False, expect_progress=False):
         start = len(phone.posts)
         before = len(calls), len(phone.fetches), len(phone.uploads), len(phone.transcripts)
         if quoted is not None:
-            event = phone.add(message_kind="quote", message_id=f"fixture-{len(phone.events)+1}",
+            event = phone.add(message_kind="quote", message_id=str(8000000 + len(phone.events)),
                               text=text, quoted=quoted, sender_id=sender,
                               conversation=dict(type="room", id="123@chatroom") if room else dict(type="contact", id=sender),
-                              native_mentions=["self"] if mention else [], mentions_self=mention, mentions_verified=mention)
+                              native_mentions=["self"] if mention else [], mentions_self=mention, mentions_verified=mention,
+                              **({"quoted_media": True} if quoted_media else {}),
+                              **({"owner_bot_quote": owner_bot_quote} if owner_bot_quote else {}))
         else:
             event = (phone.attachment(sender, text, replay=replay, room=room, mention=mention) if attachment
                      else phone.message(sender, text, room, mention))
@@ -1737,6 +1782,7 @@ async def run(home, state, url, key, calls, media, model_holds):
             self.media = media
             self.incoming = {}
             self.fetches = []
+            self.quote_fetches = []
             self.uploads = []
             self.transcripts = []
             self.favorite_queries = []
@@ -1855,12 +1901,25 @@ async def run(home, state, url, key, calls, media, model_holds):
                             mentions_verified=mention)
 
         def fetch_media(self, event, directory):
+            assert event["binding"] == self.binding
             key = self.incoming[event["data"]["message_id"]]
+            return self._fetch_sample(event["data"]["kind"], key, directory)
+
+        def fetch_quoted_media(self, event, directory):
+            current = self.events[event["seq"] - 1]
+            assert current == event and current["data"]["quoted_media"] is True
+            assert event["binding"] == self.binding
+            assert current["data"]["mentions_self"] and current["data"]["mentions_verified"]
+            ref = current["data"]["quoted"]
+            self.quote_fetches.append(current["event_id"])
+            return self._fetch_sample(ref["kind"], self.incoming[ref["message_id"]], directory)
+
+        def _fetch_sample(self, kind, key, directory):
             self.fetches.append((key, directory.parent))
             if key == "thumbnail":
                 raise PhoneError(0, "thumbnail_only")
             sample = self.media[key]
-            assert event["binding"] == self.binding and event["data"]["kind"] == sample.kind
+            assert kind == sample.kind
             path = directory / ("verified" + sample.path.suffix)
             path.write_bytes(sample.payload)
             path.chmod(0o600)

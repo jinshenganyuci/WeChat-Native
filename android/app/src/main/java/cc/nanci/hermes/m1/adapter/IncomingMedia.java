@@ -16,17 +16,13 @@ public final class IncomingMedia implements AutoCloseable {
     }
 
     private static final String MESSAGE = "com.tencent.mm.storage.i9";
-    private final CurrentStore.Login login;
-    private final NativeInbox.Header header;
+    private final Verified verified;
     private final DataInputStream stream;
-    private final String kind;
     public final String filename, mime;
     public final long size;
 
-    private IncomingMedia(CurrentStore.Login login, NativeInbox.Header header, String kind, Source source) {
-        this.login = login;
-        this.header = header;
-        this.kind = kind;
+    private IncomingMedia(Verified verified, Source source) {
+        this.verified = verified;
         stream = new DataInputStream(source.stream);
         filename = source.filename;
         mime = source.mime;
@@ -84,15 +80,34 @@ public final class IncomingMedia implements AutoCloseable {
         return row;
     }
 
-    private static final class Verified {
+    static final class Verified {
         final CurrentStore.Login login;
         final NativeInbox.Header header;
         final Object row;
+        private final NativeInbox.Header quote;
+        private final String kind;
 
-        Verified(CurrentStore.Login login, NativeInbox.Header header, Object row) {
+        private Verified(CurrentStore.Login login, NativeInbox.Header header, Object row,
+                         NativeInbox.Header quote, String kind) {
             this.login = login;
             this.header = header;
             this.row = row;
+            this.quote = quote;
+            this.kind = kind;
+        }
+
+        void recheck() throws Exception {
+            if (quote == null) {
+                IncomingMedia.recheck(login, header, kind);
+                return;
+            }
+            if (Thread.currentThread().isInterrupted() || !login.valid()
+                    || !NativeDirectory.friend(login.loader, login.user, quote.sender)) {
+                throw new Missing("unavailable");
+            }
+            NativeInbox.Header current = NativeQuote.quotedMedia(login.loader, login.user, quote,
+                    header.server, kind);
+            if (!sameSource(header, current) || !login.valid()) throw new Missing("unavailable");
         }
     }
 
@@ -112,6 +127,21 @@ public final class IncomingMedia implements AutoCloseable {
         }
     }
 
+    static long quotedMessageId(boolean present, Object value, String chat, long server,
+                                String kind, Object followup) throws Missing {
+        if (!present) return 0;
+        long expected = messageId(value);
+        if (!NativeTarget.room(chat) || expected == server || NativeJob.mediaLimit(kind) == 0
+                || (followup != null && !"".equals(followup))) throw new Missing("unavailable");
+        return expected;
+    }
+
+    static boolean sameSource(NativeInbox.Header previous, NativeInbox.Header current) {
+        return current != null && previous.local == current.local && previous.server == current.server
+                && previous.type == current.type && previous.created == current.created
+                && previous.chat.equals(current.chat) && previous.sender.equals(current.sender);
+    }
+
     private static Verified verify(ClassLoader loader, String self, JSONObject task, String kind) throws Exception {
         if (Process.myUid() != 99910355 || Looper.myLooper() == Looper.getMainLooper()
                 || Thread.currentThread().isInterrupted() || !(task.opt("target") instanceof String chat)
@@ -120,16 +150,26 @@ public final class IncomingMedia implements AutoCloseable {
             throw new Missing("unavailable");
         }
         long local = localId(task.opt("local_id")), server = messageId(task.opt("message_id"));
+        long quotedServer = quotedMessageId(task.has("quoted_message_id"), task.opt("quoted_message_id"),
+                chat, server, kind, task.opt("owner_followup"));
         CurrentStore.Login login = new CurrentStore.Login(loader, self);
         if (!login.valid() || !NativeDirectory.friend(loader, self, sender)) throw new Missing("unavailable");
         Object row = lookup(loader, local, server, chat, sender);
         long type = (int) loader.loadClass(MESSAGE).getMethod("getType").invoke(row);
         NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender,
                 task.optString("owner_followup", ""));
+        if (quotedServer != 0) {
+            if (type != NativeInbox.APP_QUOTE && type != 49) throw new Missing("unavailable");
+            NativeInbox.Header source = NativeQuote.quotedMedia(loader, self, h, quotedServer, kind);
+            if (source == null || !login.valid()) throw new Missing("unavailable");
+            Object original = verifiedRow(loader, source);
+            if (!login.valid()) throw new Missing("unavailable");
+            return new Verified(login, source, original, h, kind);
+        }
         if (!h.candidate(self, Collections.singleton(sender)) || NativeInbox.read(loader, self, h, kind) == null
                 || !kind.equals(h.kind() == null ? Media3240.subtype(loader, row, type) : h.kind())
                 || !login.valid()) throw new Missing("unavailable");
-        return new Verified(login, h, row);
+        return new Verified(login, h, row, null, kind);
     }
 
     private static boolean first(JSONObject task) {
@@ -143,7 +183,7 @@ public final class IncomingMedia implements AutoCloseable {
         Verified verified = verify(loader, self, task, "voice");
         String text = NativeTranscription.read(verified.login, verified.header, verified.row, first(task));
         if (text != null) {
-            recheck(verified.login, verified.header, "voice");
+            verified.recheck();
             verifiedRow(loader, verified.header);
             if (!verified.login.valid()) throw new Missing("unavailable");
         }
@@ -162,25 +202,24 @@ public final class IncomingMedia implements AutoCloseable {
             throw new Missing("unavailable");
         Verified verified = verify(loader, self, task, kind);
         CurrentStore.Login login = verified.login;
-        NativeInbox.Header h = verified.header;
-        Object row = verified.row;
         boolean first = first(task);
         Source source = switch (kind) {
-            case "image" -> Media3240.image(login, h, row, first, cache);
-            case "native_gif" -> Media3240.gif(loader, row, h.type);
-            case "file" -> Media3240.document(login, h, row, first);
-            case "video" -> NativeVideo.video(login, h, row, first);
+            case "image" -> Media3240.image(verified, first, cache);
+            case "native_gif" -> Media3240.gif(loader, verified.row, verified.header.type);
+            case "file" -> Media3240.document(verified, first);
+            case "video" -> NativeVideo.video(verified, first);
             default -> throw new Missing("unavailable");
         };
         try {
             if (source.size > NativeJob.mediaLimit(kind)) throw new Missing("too_large");
             if (source.size <= 0 || !validFormat(kind, source.mime) || !login.valid())
                 throw new Missing("unavailable");
+            if (verified.quote != null) verified.recheck();
         } catch (Exception | LinkageError changed) {
             source.stream.close();
             throw changed;
         }
-        return new IncomingMedia(login, h, kind, source);
+        return new IncomingMedia(verified, source);
     }
 
     static boolean validFormat(String kind, String mime) {
@@ -201,7 +240,7 @@ public final class IncomingMedia implements AutoCloseable {
     }
 
     public void check() throws Exception {
-        if (Thread.currentThread().isInterrupted() || !login.valid()) throw new Missing("unavailable");
+        if (Thread.currentThread().isInterrupted() || !verified.login.valid()) throw new Missing("unavailable");
     }
 
     public int read(byte[] block, int length) throws Exception {
@@ -211,10 +250,8 @@ public final class IncomingMedia implements AutoCloseable {
     }
 
     public void complete() throws Exception {
-        if (stream.read() != -1 || !NativeDirectory.friend(login.loader, login.user, header.sender)
-                || NativeInbox.read(login.loader, login.user, header, kind) == null) {
-            throw new Missing("unavailable");
-        }
+        if (stream.read() != -1) throw new Missing("unavailable");
+        verified.recheck();
         check();
     }
 
