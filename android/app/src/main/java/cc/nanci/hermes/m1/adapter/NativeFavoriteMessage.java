@@ -35,8 +35,7 @@ final class NativeFavoriteMessage {
         if (kind == 0 || (kind == 8 && !"file".equals(Media3240.subtype(loader, original.row, 49)))) {
             throw unavailable();
         }
-        NativeInbox.Header header = new NativeInbox.Header(local, server, chat, messageType, sender,
-                request.optString("owner_followup", ""));
+        NativeInbox.Header header = new NativeInbox.Header(local, server, chat, messageType, sender);
         IncomingMedia.recheck(login, header, original.kind);
 
         Class<?> eventType = loader.loadClass(EVENT);

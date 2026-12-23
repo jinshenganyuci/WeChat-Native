@@ -48,7 +48,7 @@ func (p *peer) validWork(w model.Work) bool {
 
 type inboxScan struct {
 	after, generation int64
-	window            ledger.RoomWindow
+	owner             ledger.QuoteOwner
 }
 
 func (p *peer) nextRead() (reply, error) {
@@ -58,14 +58,11 @@ func (p *peer) nextRead() (reply, error) {
 			return nil, err
 		}
 		if len(people) > 0 {
-			window, err := p.s.OwnerRoomWindow(p.b, people)
-			if err != nil {
-				return nil, err
-			}
-			p.scan = &inboxScan{after: after, generation: generation, window: window}
+			owner := p.s.InboxOwner(p.b, people)
+			p.scan = &inboxScan{after: after, generation: generation, owner: owner}
 			p.lastExtra = true
 			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.support.Phase2,
-				"owner_window": window}, nil
+				"owner_id": owner.ID}, nil
 		}
 		// No authorization means no native message query, even for a watermark.
 		p.nextScan = time.Time{}
@@ -111,7 +108,7 @@ func (p *peer) completeRead(m message) (reply, error) {
 					return nil, model.ErrUnsupported
 				}
 			}
-			err := p.s.AcceptScannedInbox(p.b, scan.after, scan.generation, *m.After, items, scan.window, p.quotedMedia)
+			err := p.s.AcceptScannedInbox(p.b, scan.after, scan.generation, *m.After, items, scan.owner, p.quotedMedia)
 			if err != nil && !errors.Is(err, model.ErrConflict) {
 				return nil, err
 			}

@@ -48,7 +48,7 @@ func TestQuotedMediaUsesOnlyTheAuthorizedOuterEvent(t *testing.T) {
 			quote.LocalID, quote.Kind, quote.Text = 11, "quote", "请看这份原件"
 			quote.Quoted = &model.Quoted{MessageID: "315", Kind: kind, Available: true}
 			quote.QuotedMedia = true
-			if err := s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, RoomWindow{}, true); err != nil {
+			if err := s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, QuoteOwner{}, true); err != nil {
 				t.Fatal(err)
 			}
 			page, err := s.Events(native, b, 0, 10)
@@ -122,11 +122,7 @@ func TestQuotedMediaProofCannotComeFromAnUnscopedImport(t *testing.T) {
 			case "unscoped":
 				err = s.AcceptInbox(b, 10, gen, 11, []model.Inbound{quote})
 			default:
-				var scan RoomWindow
-				scan, err = s.OwnerRoomWindow(b, []string{"friend"})
-				if err != nil {
-					t.Fatal(err)
-				}
+				scan := s.InboxOwner(b, []string{"friend"})
 				err = s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, scan, mode != "legacy")
 			}
 			if err != nil {

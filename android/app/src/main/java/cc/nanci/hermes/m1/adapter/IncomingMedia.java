@@ -128,11 +128,11 @@ public final class IncomingMedia implements AutoCloseable {
     }
 
     static long quotedMessageId(boolean present, Object value, String chat, long server,
-                                String kind, Object followup) throws Missing {
+                                String kind) throws Missing {
         if (!present) return 0;
         long expected = messageId(value);
-        if (!NativeTarget.room(chat) || expected == server || NativeJob.mediaLimit(kind) == 0
-                || (followup != null && !"".equals(followup))) throw new Missing("unavailable");
+        if (!NativeTarget.room(chat) || expected == server || NativeJob.mediaLimit(kind) == 0)
+            throw new Missing("unavailable");
         return expected;
     }
 
@@ -151,13 +151,12 @@ public final class IncomingMedia implements AutoCloseable {
         }
         long local = localId(task.opt("local_id")), server = messageId(task.opt("message_id"));
         long quotedServer = quotedMessageId(task.has("quoted_message_id"), task.opt("quoted_message_id"),
-                chat, server, kind, task.opt("owner_followup"));
+                chat, server, kind);
         CurrentStore.Login login = new CurrentStore.Login(loader, self);
         if (!login.valid() || !NativeDirectory.friend(loader, self, sender)) throw new Missing("unavailable");
         Object row = lookup(loader, local, server, chat, sender);
         long type = (int) loader.loadClass(MESSAGE).getMethod("getType").invoke(row);
-        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender,
-                task.optString("owner_followup", ""));
+        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender);
         if (quotedServer != 0) {
             if (type != NativeInbox.APP_QUOTE && type != 49) throw new Missing("unavailable");
             NativeInbox.Header source = NativeQuote.quotedMedia(loader, self, h, quotedServer, kind);

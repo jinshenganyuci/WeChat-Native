@@ -96,7 +96,7 @@ func inboundMedia(tx *sql.Tx, now time.Time, client string, b model.Binding, eve
 // file access. A quoted message ID is never accepted from a remote client.
 func quotedMediaKind(m model.Inbound) string {
 	if m.Kind != "quote" || m.Conversation.Type != "room" || !m.MentionsSelf || !m.MentionsVerified ||
-		m.OwnerFollowup != "" || m.OwnerBotQuote != "" || !eligible(m) || !nativeMessageID(m.MessageID) ||
+		m.OwnerBotQuote != "" || !eligible(m) || !nativeMessageID(m.MessageID) ||
 		!validQuote(m.Quoted) || !m.Quoted.Available || m.Quoted.MessageID == m.MessageID {
 		return ""
 	}

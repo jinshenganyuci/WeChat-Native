@@ -35,41 +35,37 @@ public final class IncomingMediaTest {
         assertFalse(IncomingMedia.matches(room, 4, 9, "filehelper", room, 4, 9, 0));
     }
 
-    @Test public void quotedMediaFetchRequiresASeparateNativeIDAndNoFollowupBypass() throws Exception {
+    @Test public void quotedMediaFetchRequiresASeparateNativeIDAndRoom() throws Exception {
         String room = "331@chatroom";
-        assertEquals(0, IncomingMedia.quotedMessageId(false, null, "friend", 34, "voice", null));
+        assertEquals(0, IncomingMedia.quotedMessageId(false, null, "friend", 34, "voice"));
         for (String kind : new String[]{"image", "native_gif", "file", "video"}) {
             assertEquals(Long.MAX_VALUE, IncomingMedia.quotedMessageId(true, Long.toString(Long.MAX_VALUE),
-                    room, 34, kind, null));
-            assertEquals(33, IncomingMedia.quotedMessageId(true, "33", room, 34, kind, ""));
+                    room, 34, kind));
+            assertEquals(33, IncomingMedia.quotedMessageId(true, "33", room, 34, kind));
         }
         for (Object id : new Object[]{null, 33, 33L, "", "0", "033", "34", "9223372036854775808"}) {
             assertThrows(IncomingMedia.Missing.class,
-                    () -> IncomingMedia.quotedMessageId(true, id, room, 34, "file", null));
+                    () -> IncomingMedia.quotedMessageId(true, id, room, 34, "file"));
         }
         assertThrows(IncomingMedia.Missing.class,
-                () -> IncomingMedia.quotedMessageId(true, "33", "friend", 34, "file", null));
+                () -> IncomingMedia.quotedMessageId(true, "33", "friend", 34, "file"));
         assertThrows(IncomingMedia.Missing.class,
-                () -> IncomingMedia.quotedMessageId(true, "33", room, 34, "voice", null));
-        for (Object followup : new Object[]{"50", false, 0}) {
-            assertThrows(IncomingMedia.Missing.class,
-                    () -> IncomingMedia.quotedMessageId(true, "33", room, 34, "file", followup));
-        }
+                () -> IncomingMedia.quotedMessageId(true, "33", room, 34, "voice"));
     }
 
     @Test public void quotedMediaRechecksTheExactOriginalHeader() {
         String room = "331@chatroom", author = "wxid_member";
-        NativeInbox.Header source = new NativeInbox.Header(9, 3, room, 3, author, 60, "", false);
+        NativeInbox.Header source = new NativeInbox.Header(9, 3, room, 3, author, 60, null);
         assertTrue(IncomingMedia.sameSource(source,
-                new NativeInbox.Header(9, 3, room, 3, author, 60, "", false)));
+                new NativeInbox.Header(9, 3, room, 3, author, 60, null)));
         assertFalse(IncomingMedia.sameSource(source, null));
         for (NativeInbox.Header changed : new NativeInbox.Header[]{
-                new NativeInbox.Header(10, 3, room, 3, author, 60, "", false),
-                new NativeInbox.Header(9, 4, room, 3, author, 60, "", false),
-                new NativeInbox.Header(9, 3, "332@chatroom", 3, author, 60, "", false),
-                new NativeInbox.Header(9, 3, room, 49, author, 60, "", false),
-                new NativeInbox.Header(9, 3, room, 3, "wxid_other", 60, "", false),
-                new NativeInbox.Header(9, 3, room, 3, author, 61, "", false)}) {
+                new NativeInbox.Header(10, 3, room, 3, author, 60, null),
+                new NativeInbox.Header(9, 4, room, 3, author, 60, null),
+                new NativeInbox.Header(9, 3, "332@chatroom", 3, author, 60, null),
+                new NativeInbox.Header(9, 3, room, 49, author, 60, null),
+                new NativeInbox.Header(9, 3, room, 3, "wxid_other", 60, null),
+                new NativeInbox.Header(9, 3, room, 3, author, 61, null)}) {
             assertFalse(IncomingMedia.sameSource(source, changed));
         }
     }

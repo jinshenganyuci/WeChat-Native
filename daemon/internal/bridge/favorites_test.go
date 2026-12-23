@@ -52,39 +52,38 @@ func TestSignedOwnerFavoriteIPCDirectAndRevokedInFlight(t *testing.T) {
 	if added := <-result; added.err != nil || added.receipt.ID != "7" {
 		t.Fatal("signed write failed", added.err)
 	}
-	// A native mention, a follow-up with an attachment, then "收藏上一条".
+	// The attachment and the request to save it are independently addressed.
 	after, _, gen, err := l.Inbox(l.b)
 	if err != nil || after != 11 {
 		t.Fatal("invalid IPC cursor", err)
 	}
 	room := model.Target{Type: "room", ID: "123@chatroom"}
-	created := time.Now().Add(-time.Second).UnixMilli()
 	items := []model.Inbound{
 		{LocalID: 12, MessageID: "1012", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "text",
-			Text: "@bot", CreatedMS: created, MentionsSelf: true, MentionsVerified: true, NativeMentions: []string{"bot"}},
+			Text: "@bot", MentionsSelf: true, MentionsVerified: true, NativeMentions: []string{"bot"}},
 		{LocalID: 13, MessageID: "1013", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "image",
-			CreatedMS: created + 10, OwnerFollowup: "1012"},
+			MentionsSelf: true, MentionsVerified: true, NativeMentions: []string{"bot"}},
 		{LocalID: 14, MessageID: "1014", Direction: "incoming", SenderID: "alice", Conversation: room, Kind: "text",
-			Text: "收藏上一条", CreatedMS: created + 20, OwnerFollowup: "1012"},
+			Text: "收藏上一条", MentionsSelf: true, MentionsVerified: true, NativeMentions: []string{"bot"}},
 	}
 	if err = l.AcceptInbox(l.b, after, gen, 14, items); err != nil {
 		t.Fatal(err)
 	}
 	page, err := l.Events(model.NativeClient, l.b, 1, 3)
 	if err != nil || len(page.Items) != 3 {
-		t.Fatal("owner follow-up not accepted", err)
+		t.Fatal("addressed room request not accepted", err)
 	}
 	origin, source := page.Items[2].EventID, page.Items[1].EventID
 	msg := model.FavoriteAdd{FavoriteProof: sign("add", "op2", "message", "0", "", origin, source),
 		Kind: "message", OriginEventID: origin, SourceEventID: source}
 	req, result = l.start(t, "op2", model.FavoriteQuery{}, msg)
 	if r := req.Request; r.Mode != "add" || r.Target != room.ID || r.LocalID != 13 || r.MessageID != "1013" ||
-		r.SenderID != "alice" || r.OwnerFollowup != "1012" {
-		t.Fatal("owner follow-up lost its native source")
+		r.SenderID != "alice" {
+		t.Fatal("addressed room request lost its native source")
 	}
 	l.respond(t, req.ID, `{"state":"synced","id":"8"}`, "recorded")
 	if added := <-result; added.err != nil || added.receipt.ID != "8" {
-		t.Fatal("owner follow-up write failed", added.err)
+		t.Fatal("addressed room request write failed", added.err)
 	}
 	req, result = l.start(t, "", q, model.FavoriteAdd{})
 	l.ConfigureFavorites(nil)

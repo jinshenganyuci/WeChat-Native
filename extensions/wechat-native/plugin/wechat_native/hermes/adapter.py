@@ -450,7 +450,7 @@ def register(ctx):
         return
     from ..compat.platform import register_native
     register_native(ctx, name="wechat_native", label="WeChat Native", dashboard_label="WeChat Native",
-        dashboard_description="通过已配对的微信分身收发。按好友授权，支持群内原生 @、管理员续聊和引用回复。",
+        dashboard_description="通过已配对的微信分身收发。群内仅响应已授权用户的原生 @ 或管理员对机器人消息的引用。",
         adapter_factory=NativeAdapter, check_fn=lambda: True, validate_config=activation.configured,
         is_connected=activation.configured, env_enablement_fn=lambda: {"paired": True} if activation.configured() else None,
         trusted_inbound=False, allowlist_suppresses_pairing=True, allow_update_command=False,

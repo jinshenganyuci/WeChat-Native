@@ -167,7 +167,7 @@ final class NativeQuote {
     // author, media path or payload from the original quote card is sufficient.
     static NativeInbox.Header quotedMedia(ClassLoader loader, String self, NativeInbox.Header outer,
                                            long expected, String kind) throws Exception {
-        if (!outer.room || !outer.followup.isEmpty() || !NativeDirectory.personal(outer.sender, self)
+        if (!outer.room || !NativeDirectory.personal(outer.sender, self)
                 || (outer.type != NativeInbox.APP_QUOTE && outer.type != 49)) return null;
         JSONObject event = NativeInbox.read(loader, self, outer, "quote");
         if (event == null || !event.optBoolean("mentions_self") || !event.optBoolean("mentions_verified")) return null;

@@ -11,8 +11,8 @@ PLUGIN = ROOT / 'extensions/wechat-native/plugin/wechat_native'
 
 class ReleaseVersions(unittest.TestCase):
     def test_mobile_release(self):
-        version = '0.14.0'
-        for component, code in (('app', 15), ('panel', 13)):
+        version = '0.14.1'
+        for component, code in (('app', 16), ('panel', 14)):
             with self.subTest(component=component):
                 gradle = (ROOT / 'android' / component / 'build.gradle').read_text()
                 self.assertEqual(re.findall(r'(?m)^ +versionCode +(\d+) *$', gradle), [str(code)])
@@ -21,7 +21,7 @@ class ReleaseVersions(unittest.TestCase):
         self.assertEqual(re.findall(r'\bVersion: *"([^"]+)"', daemon), [version])
 
     def test_plugin_release(self):
-        version = '0.14.0'
+        version = '0.14.1'
         plugin = (PLUGIN / 'plugin.yaml').read_text()
         dashboard = json.loads((PLUGIN / 'dashboard/manifest.json').read_text())
         self.assertEqual(re.findall(r'(?m)^version: +(\S+) *$', plugin), [version])

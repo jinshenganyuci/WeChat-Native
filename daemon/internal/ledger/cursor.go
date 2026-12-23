@@ -40,24 +40,43 @@ func (s *Store) Inbox(b model.Binding) (int64, []string, int64, error) {
 	return p.pos, p.people, p.gen, err
 }
 
+// QuoteOwner identifies the one granted sender who may quote the bot
+// without a mention. Only ID is sent to the Hook. The lease remains local.
+type QuoteOwner struct {
+	ID      string
+	pairing string
+}
+
+func (s *Store) InboxOwner(b model.Binding, people []string) QuoteOwner {
+	p := s.delivery()
+	if p.ActivePair != "" {
+		for _, id := range people {
+			if model.ValidPerson(id) && p.isOwner(b, id) {
+				return QuoteOwner{ID: id, pairing: p.ActivePair}
+			}
+		}
+	}
+	return QuoteOwner{}
+}
+
 func (s *Store) AcceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound) error {
 	return s.acceptInbox(b, after, generation, next, items, nil, false)
 }
 
-// AcceptScannedInbox additionally fences a pause, re-pair or owner change
-// while a native page was being read. The hook cannot provide the lease.
-func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan RoomWindow, quotedMedia bool) error {
-	return s.acceptInbox(b, after, generation, next, items, &scan, quotedMedia)
+// AcceptScannedInbox fences a pause, re-pair or owner change while a native
+// page was being read. The Hook cannot provide the lease.
+func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int64, items []model.Inbound, owner QuoteOwner, quotedMedia bool) error {
+	return s.acceptInbox(b, after, generation, next, items, &owner, quotedMedia)
 }
 
-func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, scan *RoomWindow, quotedMedia bool) error {
-	// The deployment policy can itself consult the store, never read it inside a transaction.
+func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, owner *QuoteOwner, quotedMedia bool) error {
+	// The policy can itself consult the store. Read it before the transaction.
 	var policy *DeliveryPolicy
 	for _, m := range items {
-		if m.OwnerFollowup != "" || m.OwnerBotQuote != "" || (m.CreatedMS > 0 && m.Conversation.Type == "room") {
+		if m.OwnerBotQuote != "" {
 			policy = s.delivery()
-			if scan != nil && (scan.pairing != policy.ActivePair || !policy.isOwner(b, scan.Owner)) {
-				policy.ActivePair = ""
+			if owner != nil && (owner.pairing != policy.ActivePair || !policy.isOwner(b, owner.ID)) {
+				policy = nil
 			}
 			break
 		}
@@ -103,23 +122,8 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 			// original-row proof are required. Older or unscoped imports cannot
 			// enable resolving the source via the outer quote event.
 			m.QuotedMedia = m.QuotedMedia && quotedMedia && quotedMediaKind(m) != ""
-			if m.OwnerFollowup != "" {
-				keep, err := policy.acceptFollowup(tx, b, now, m)
-				if err != nil {
-					return false, err
-				}
-				if !keep {
-					continue
-				}
-			}
-			added, err := appendInbound(tx, now, model.NativeClient, b, m, policy)
-			if err != nil {
+			if _, err := appendInbound(tx, now, model.NativeClient, b, m, policy); err != nil {
 				return false, err
-			}
-			if added && policy != nil && m.MentionsSelf && m.Conversation.Type == "room" && policy.isOwner(b, m.SenderID) {
-				if err := policy.startFollowup(tx, b, now, m); err != nil {
-					return false, err
-				}
 			}
 		}
 		if next != p.pos {

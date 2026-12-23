@@ -694,6 +694,13 @@ async def exercise_media(turn, phone, calls, home, friend):
             assert sample.payload.decode() in str(current)
         final = [req for _, req in phone.posts if req["reply_to_event_id"] == quote["event_id"]]
         assert final and final[0]["content"]["type"] == "quote"
+        # The very next messages are between people in the same room. They
+        # must advance the cursor without reaching storage, the model or media.
+        await turn(sender, "小李，今晚我们在哪碰面？", room=True, ignored=True)
+        await turn(sender, key, room=True, attachment=True, ignored=True)
+        await turn(sender, "voice", room=True, attachment=True, ignored=True)
+        await turn(sender, "这个文件我看过了", room=True, quoted=ref, ignored=True)
+    print("PASS ordinary room messages immediately after native mentions stay outside Hermes")
 
     for sample in phone.media.values():
         sample.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -739,8 +746,7 @@ async def exercise_phase_two(turn, phone, calls, home, friend, runner):
     assert all(r["reply_to_event_id"] != quoted["message_id"] for _, r in phone.posts[before[1]:])
     assert phone.puts[-1] == ["admin", "alice"]
 
-    # The current event is freshly posted. Only its resolved original is old,
-    # and the phone supplies no mention or follow-up anchor for the turn.
+    # The current event is freshly posted. Only its resolved original is old.
     original = {**quoted, "text": "NATIVE_QUOTE 机器人先前在群里发的说明"}
     for sender in ("alice", "stranger"):
         await turn(sender, "请继续解释", room=True, quoted=original,
@@ -749,12 +755,14 @@ async def exercise_phase_two(turn, phone, calls, home, friend, runner):
     assert await turn("admin", "请继续解释", room=True, quoted=original,
                       owner_bot_quote=original["message_id"]) == CAPTION
     current = phone.events[-1]
-    assert "owner_followup" not in current["data"] and not current["data"]["mentions_self"]
+    assert not current["data"]["mentions_self"] and not current["data"]["native_mentions"]
     assert len(calls) == calls_before + 1 and calls[-1][1] == "admin"
     assert original["text"] in str(calls[-1][-1]) and "请继续解释" in str(calls[-1][-1])
     replies = [req for _, req in phone.posts[posts_before:]]
     assert [req["content"]["type"] for req in replies] == ["quote", "text"]
     assert all(req["reply_to_event_id"] == current["event_id"] for req in replies)
+    await turn("admin", "我跟小李先走了", room=True, ignored=True)
+    await turn("admin", "file", room=True, attachment=True, ignored=True)
     # This model has native vision. Check sampled frames in the *current*
     # request, not the attachment hint or a previous conversation's images.
     await turn("admin", "video", attachment=True)

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
-    "version": "1.0.0-draft.12",
-    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+    "version": "1.0.0-draft.13",
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。0.14.1 限定群消息仅由当前原生提及或管理员本人引用同群机器人消息触发。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
     {
@@ -3996,11 +3996,6 @@
             "type": "boolean",
             "description": "分身按原生提及列表和当前登录账号核对，不能从正文推断。"
           },
-          "owner_followup": {
-            "type": "string",
-            "pattern": "^[1-9][0-9]{0,18}$",
-            "description": "仅管理员的非引用同群续聊。值为在当前配对下发起本次对话的微信原生提及消息的 message_id。"
-          },
           "owner_bot_quote": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,18}$",
@@ -4015,7 +4010,7 @@
             "$ref": "#/components/schemas/QuotedMessage"
           }
         },
-        "description": "仅投递已授权发件人的入站消息。私聊 sender_id 必须等于 conversation.id。管理员本人在群里原生 @ 后可用 owner_followup 短时续聊非引用消息，或用 owner_bot_quote 无 @ 引用同群机器人的出站消息。两者互斥，其他群引用都需原生 @ 机器人。引用原件只能用有权取件的外层事件 ID 定位。仅凭 quoted 摘要或其中的 message_id 不能取件。",
+        "description": "仅投递已授权发件人的入站消息。私聊 sender_id 必须等于 conversation.id。群聊每条消息均须原生 @ 机器人，唯一例外是管理员本人引用同群机器人出站消息且手机核实 owner_bot_quote。此前的提及不授权后续消息。引用原件只能用有权取件的外层事件 ID 定位。仅凭 quoted 摘要或其中的 message_id 不能取件。",
         "dependentSchemas": {
           "quoted_media": {
             "properties": {
@@ -4062,12 +4057,7 @@
             "then": {
               "oneOf": [
                 {
-                  "not": {
-                    "anyOf": [
-                      {"required": ["owner_followup"]},
-                      {"required": ["owner_bot_quote"]}
-                    ]
-                  },
+                  "not": {"required": ["owner_bot_quote"]},
                   "properties": {
                     "mentions_all": {
                       "const": false
@@ -4085,33 +4075,8 @@
                 },
                 {
                   "required": [
-                    "owner_followup"
-                  ],
-                  "not": {"required": ["owner_bot_quote"]},
-                  "properties": {
-                    "kind": {"not": {"const": "quote"}},
-                    "message_id": {
-                      "pattern": "^[1-9][0-9]{0,18}$"
-                    },
-                    "mentions_all": {
-                      "const": false
-                    },
-                    "mentions_self": {
-                      "const": false
-                    },
-                    "mentions_verified": {
-                      "const": false
-                    },
-                    "native_mentions": {
-                      "maxItems": 0
-                    }
-                  }
-                },
-                {
-                  "required": [
                     "owner_bot_quote"
                   ],
-                  "not": {"required": ["owner_followup"]},
                   "properties": {
                     "kind": {
                       "const": "quote"
@@ -4142,12 +4107,7 @@
               ]
             },
             "else": {
-              "not": {
-                "anyOf": [
-                  {"required": ["owner_followup"]},
-                  {"required": ["owner_bot_quote"]}
-                ]
-              },
+              "not": {"required": ["owner_bot_quote"]},
               "properties": {
                 "mentions_all": {
                   "const": false

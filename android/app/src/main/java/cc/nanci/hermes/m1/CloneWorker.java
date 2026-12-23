@@ -172,7 +172,8 @@ final class CloneWorker {
                     require(NativeTarget.person(id)&&people.add(id));
                 }
                 JSONObject page=NativeInbox.poll(loader,user,people,task.getLong("after"),
-                        phase2 && Boolean.TRUE.equals(task.opt("phase2")), voiceText, task.optJSONObject("owner_window"));
+                        phase2 && Boolean.TRUE.equals(task.opt("phase2")), voiceText,
+                        task.opt("owner_id") instanceof String owner ? owner : null);
                 answer.put("items",page.getJSONArray("items")).put("after",page.getLong("after"));
             }
         } catch(Exception|LinkageError failure) {

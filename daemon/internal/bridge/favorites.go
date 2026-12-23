@@ -39,21 +39,20 @@ type favoriteResult struct {
 }
 
 type nativeFavoriteRequest struct {
-	Mode          string `json:"mode"`
-	Q             string `json:"q,omitempty"`
-	Kind          string `json:"kind,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	After         string `json:"after,omitempty"`
-	ID            string `json:"id,omitempty"`
-	Key           string `json:"key,omitempty"`
-	Text          string `json:"text,omitempty"`
-	URL           string `json:"url,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Target        string `json:"target,omitempty"`
-	SenderID      string `json:"sender_id,omitempty"`
-	LocalID       int64  `json:"local_id,omitempty"`
-	MessageID     string `json:"message_id,omitempty"`
-	OwnerFollowup string `json:"owner_followup,omitempty"`
+	Mode      string `json:"mode"`
+	Q         string `json:"q,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	After     string `json:"after,omitempty"`
+	ID        string `json:"id,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Text      string `json:"text,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Target    string `json:"target,omitempty"`
+	SenderID  string `json:"sender_id,omitempty"`
+	LocalID   int64  `json:"local_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // Read the deployment pin separately for each authorization boundary. An
@@ -240,7 +239,6 @@ func (p *peer) requestFavorite(call *favoriteCall) reply {
 		if a.Kind == "message" {
 			source := claim.Authority.Source
 			request.Target, request.LocalID, request.MessageID = source.Conversation.ID, source.LocalID, source.MessageID
-			request.OwnerFollowup = source.OwnerFollowup
 		}
 	}
 	if call.ctx.Err() != nil {

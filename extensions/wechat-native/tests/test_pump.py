@@ -328,17 +328,34 @@ class PumpTests(unittest.TestCase):
         self.assertEqual({r["reply_to_event_id"] for _, r in self.phone.posts}, {event["event_id"]})
         self.assertFalse(self.phone.lookups)
 
-    def test_room_replies_default_to_native_quote_including_followups(self):
-        room = dict(conversation=dict(type="room", id="1@chatroom"))
+    def test_room_mention_and_owner_quote_are_independent_and_ordinary_chat_only_advances_ack(self):
+        room = dict(conversation=dict(type="room", id="1@chatroom"), sender_id="admin")
         self.reply.return_value = "字" * 1801
-        mentioned = self.phone.add(**room, native_mentions=["self"], mentions_self=True, mentions_verified=True)
-        followup = self.phone.add(**room, message_id="101", owner_followup="100")
-        for _ in range(4):
-            self.pump.step()
+        mentioned = self.phone.add(**room, message_id="100", native_mentions=["self"],
+                                   mentions_self=True, mentions_verified=True)
+        self.pump.step()
+        self.phone.add(**room, message_id="101", text="小李，下班一起走吗？")
+        self.phone.add(**room, message_id="102", message_kind="file")
+        ref = dict(available=True, kind="text", message_id="90", text="之前的说明")
+        self.phone.add(**room, message_id="103", message_kind="quote", quoted=ref)
+        self.pump.step()
+        self.assertEqual(self.phone.acks, [1, 4])
+        self.reply.assert_called_once_with(mentioned, "grant-1")
+        self.assertEqual([r[0] for r in self.pump.db.execute("SELECT seq FROM wn_inbox")], [1])
+        self.pump.close()
+        self.open()
+        quoted = self.phone.add(**room, message_id="104", message_kind="quote", quoted=ref,
+                                owner_bot_quote=ref["message_id"])
+        self.phone.add(**room, message_id="105", text="发给朋友的普通消息")
+        self.pump.step()
+        self.pump.step()
+        self.assertEqual(self.phone.acks, [1, 4, 6])
+        self.assertEqual([r[0] for r in self.pump.db.execute("SELECT seq FROM wn_inbox ORDER BY seq")], [1, 5])
+        self.assertEqual([call.args[0] for call in self.reply.call_args_list], [mentioned, quoted])
         requests = [r for _, r in self.phone.posts]
         self.assertEqual([r["content"]["type"] for r in requests], ["quote", "text"] * 2)
         self.assertEqual([r["reply_to_event_id"] for r in requests],
-                         [mentioned["event_id"]] * 2 + [followup["event_id"]] * 2)
+                         [mentioned["event_id"]] * 2 + [quoted["event_id"]] * 2)
 
     def test_room_reply_only_quotes_first_text_after_attachment_and_can_opt_out(self):
         self.phone.upload_media = Mock(side_effect=self.uploaded)

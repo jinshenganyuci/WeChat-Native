@@ -67,43 +67,47 @@ public final class NativeInboxTest {
         assertEquals(Set.of(SELF, "wxid_b"), h.recipients(SELF, mention("wxid_b," + SELF)));
     }
 
-    @Test public void fixedWindowCarriesOnlyThisOwnersUnaddressedMessages() {
-        long now = 500000;
-        NativeInbox.Followup w = new NativeInbox.Followup(FRIEND, 120000, "", "", 0);
-        NativeInbox.Header start = new NativeInbox.Header(1, 101, ROOM, 1, FRIEND, now, "", false);
-        NativeInbox.Header next = new NativeInbox.Header(2, 102, ROOM, 1, FRIEND, now + 50, "", false);
-        NativeInbox.Header ownerWithoutWindow = w.candidate(next, now);
-        assertTrue(ownerWithoutWindow.owner);
-        assertNull(ownerWithoutWindow.recipients(SELF, null));
-        w.advance(start, true, "查一下", now);
-        NativeInbox.Header h = w.candidate(next, now + 50);
-        assertEquals("101", h.followup);
-        assertTrue(h.owner);
-        assertEquals(Set.of(), h.recipients(SELF, null));
-        assertEquals(Set.of(), h.recipients(SELF, mention("")));
-        assertEquals(Set.of(SELF), h.recipients(SELF, mention(SELF)));
-        assertNull(h.recipients(SELF, mention("other")));
-        assertNull(h.recipients(SELF, mention("all")));
-        assertNull(h.recipients(SELF, mention("all," + SELF)));
-        assertNull(h.recipients(SELF, new byte[]{1, 2, 3}));
-        for (long type : new long[]{1, 3, 34, 43, 49, 0x41000031}) {
-            NativeInbox.Header owner = new NativeInbox.Header(3, 103, ROOM, type, FRIEND, now + 500, "", false);
-            NativeInbox.Header stranger = new NativeInbox.Header(4, 104, ROOM, type, "other", now + 500, "", false);
-            NativeInbox.Header otherRoom = new NativeInbox.Header(5, 105, "7@chatroom", type, FRIEND, now + 500, "", false);
-            NativeInbox.Header ownerCandidate = w.candidate(owner, now + 500);
-            assertTrue(ownerCandidate.owner);
-            assertEquals(Set.of(), ownerCandidate.recipients(SELF, null));
-            NativeInbox.Header strangerCandidate = w.candidate(stranger, now + 500);
-            assertFalse(strangerCandidate.owner);
-            assertNull(strangerCandidate.recipients(SELF, null));
-            assertNull(w.candidate(otherRoom, now + 500).recipients(SELF, null));
+    @Test public void ownerMentionOnlyAddressesThatOneMessageInTheBatch() {
+        String owner = NativeInbox.verifiedOwner(SELF, ALLOWED, FRIEND);
+        assertEquals(FRIEND, owner);
+        NativeInbox.Header start = new NativeInbox.Header(1, 101, ROOM, 1, FRIEND, 3000, owner);
+        assertTrue(start.owner);
+        assertEquals(Set.of(SELF), start.recipients(SELF, mention(SELF)));
+        for (long type : new long[]{1, 3, 34, 43, 47, 49, 62, 0x100031, 0x41000031}) {
+            NativeInbox.Header next = new NativeInbox.Header(2, 102, ROOM, type, FRIEND, 3001, owner);
+            assertTrue(next.owner);
+            assertNull(next.recipients(SELF, null));
+            assertNull(next.recipients(SELF, mention("")));
+            assertNull(next.recipients(SELF, mention("another")));
+            assertNull(next.recipients(SELF, mention("all")));
+            assertNull(next.recipients(SELF, mention("all," + SELF)));
+            assertNull(next.recipients(SELF, new byte[]{1, 2, 3}));
+            assertNull(next.recipients(SELF, null, "file"));
+            assertEquals(Set.of(SELF), next.recipients(SELF, mention(SELF)));
+            assertNull(next.recipients(SELF, null));
         }
-        w.advance(h, false, "继续发吧", now + 50);
-        assertNull(w.candidate(next, now + 120000).recipients(SELF, null));
-        w.advance(h, false, "/结束跟进", now + 100);
-        assertNull(w.candidate(next, now + 150).recipients(SELF, null));
-        assertEquals(Set.of(), new NativeInbox.Header(2, 102, ROOM, 3, FRIEND, "101").recipients(SELF, null));
-        assertNull(new NativeInbox.Header(2, 102, ROOM, 3, FRIEND, "102").recipients(SELF, null));
+        NativeInbox.Header text = new NativeInbox.Header(3, 103, ROOM, 1, FRIEND, 3002, owner);
+        assertNull(text.recipients(SELF, null, "quote"));
+        assertNull(text.recipients(SELF, null, "candidate"));
+        assertEquals(Set.of(SELF), text.recipients(SELF, mention(SELF)));
+    }
+
+    @Test public void onlyTheCurrentGrantedOwnerCanPresentAnUnaddressedQuoteForVerification() {
+        for (String owner : new String[]{null, "", SELF, "wxid_other", "all", "wxid_a\n"}) {
+            assertNull(NativeInbox.verifiedOwner(SELF, ALLOWED, owner));
+        }
+        assertNull(NativeInbox.verifiedOwner(SELF, Set.of(), FRIEND));
+        String owner = NativeInbox.verifiedOwner(SELF, Set.of(FRIEND, "wxid_other"), FRIEND);
+        NativeInbox.Header quote = new NativeInbox.Header(1, 101, ROOM, NativeInbox.APP_QUOTE, FRIEND, 0, owner);
+        assertEquals(Set.of(), quote.recipients(SELF, null));
+        NativeInbox.Header other = new NativeInbox.Header(2, 102, ROOM, NativeInbox.APP_QUOTE, "wxid_other", 0, owner);
+        assertFalse(other.owner);
+        assertNull(other.recipients(SELF, null));
+        assertEquals(Set.of(SELF), other.recipients(SELF, mention(SELF)));
+        NativeInbox.Header ordinary = new NativeInbox.Header(3, 103, ROOM, 1, FRIEND, 0, owner);
+        assertNull(ordinary.recipients(SELF, null));
+        NativeInbox.Header missing = new NativeInbox.Header(4, 104, ROOM, NativeInbox.APP_QUOTE, FRIEND, 0, null);
+        assertNull(missing.recipients(SELF, null));
     }
 
     @Test public void metadataOnlyForKnownMediaAndNoUnknownXmlForwarding() {

@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Callable, NamedTuple
 
-from .access import owner_bot_quote, owner_followup, quoted_media_attested, supported_message
+from .access import inbound_sender, quoted_media_attested
 from .outbox import OUTBOUND_MEDIA_KINDS, Upload, prepare_parts, transient
 from .phone import Phone, PhoneError
 from .splitter import split_text
@@ -51,7 +51,6 @@ CREATE INDEX IF NOT EXISTS wn_probe ON wn_outbox(scope,due) WHERE due IS NOT NUL
 CREATE INDEX IF NOT EXISTS wn_work ON wn_inbox(scope,state,seq);
 """
 _TERMINAL = {"sent", "failed", "cancelled", "expired"}
-_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 # Match the phone ledger's replyWindow. An individual pending send still has
 # a much shorter deadline and rechecks its account and authorization before POST.
 REPLY_WINDOW = 7 * 86400
@@ -70,37 +69,7 @@ def _digest(*values) -> str:
 
 def _inbound(event: dict) -> float:
     """Reject unverified group triggers and stale commands before invoking a callback."""
-    if event.get("type") != "message":
-        return 0
-    data = event.get("data")
-    if not supported_message(data):
-        return 0
-    target = data.get("conversation")
-    sender = data.get("sender_id")
-    if (data.get("direction") != "incoming" or not isinstance(target, dict)
-            or not isinstance(sender, str) or not _ID.fullmatch(sender)
-            or not isinstance(data.get("message_id"), str) or not data["message_id"]
-            or not isinstance(target.get("id"), str) or data.get("mentions_all") is not False):
-        return 0
-    mentions = data.get("native_mentions")
-    if "owner_followup" in data:
-        if not owner_followup(data):
-            return 0
-    elif "owner_bot_quote" in data:
-        if not owner_bot_quote(data):
-            return 0
-    elif target.get("type") == "contact":
-        if (target["id"] != sender or data.get("mentions_self") is not False
-                or data.get("mentions_verified") is not False or mentions != []):
-            return 0
-    elif target.get("type") == "room":
-        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", target["id"])
-                or data.get("mentions_self") is not True or data.get("mentions_verified") is not True
-                or not isinstance(mentions, list) or not 1 <= len(mentions) <= 512
-                or not all(isinstance(x, str) and _ID.fullmatch(x) and x.lower() != "all" for x in mentions)
-                or len(set(mentions)) != len(mentions) or mentions == [sender]):
-            return 0
-    else:
+    if event.get("type") != "message" or not inbound_sender(event.get("data")):
         return 0
     try:
         stamp = dt.datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))

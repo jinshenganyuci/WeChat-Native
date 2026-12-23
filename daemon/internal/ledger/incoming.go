@@ -16,21 +16,13 @@ func eligible(m model.Inbound) bool {
 		return false
 	}
 	if m.OwnerBotQuote != "" {
-		// This marker is the only no-mention room quote path. It must bind to the
-		// exact quoted native server ID and cannot be combined with a followup
-		// anchor or any mention metadata. The owner pin is checked by
-		// appendInbound with the current delivery policy.
+		// Only an owner quoting the bot's own native message can omit
+		// a mention. appendInbound checks the identity again at commit.
 		return m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
 			m.Kind == "quote" && nativeMessageID(m.OwnerBotQuote) && m.Quoted != nil && m.Quoted.Available &&
 			m.Quoted.MessageID == m.OwnerBotQuote && nativeMessageID(m.MessageID) && m.MessageID != m.OwnerBotQuote &&
 			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll &&
-			len(m.NativeMentions) == 0 && m.OwnerFollowup == ""
-	}
-	if m.OwnerFollowup != "" {
-		// Shape only. A continuation needs a live native anchor in AcceptInbox.
-		return m.Kind != "quote" && m.Conversation.Type == "room" && model.ValidRoom(m.Conversation.ID) &&
-			nativeMessageID(m.MessageID) && nativeMessageID(m.OwnerFollowup) && m.MessageID != m.OwnerFollowup &&
-			!m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll && len(m.NativeMentions) == 0
+			len(m.NativeMentions) == 0
 	}
 	switch m.Conversation.Type {
 	case "contact":
@@ -88,8 +80,7 @@ func validQuote(q *model.Quoted) bool {
 func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m model.Inbound, policy *DeliveryPolicy) (bool, error) {
 	localID := m.LocalID
 	m.LocalID = 0 // DB offsets are private to the phone.
-	m.CreatedMS = 0
-	if !eligible(m) || ((m.OwnerFollowup != "" || m.OwnerBotQuote != "") && localID <= 0) {
+	if !eligible(m) || (m.OwnerBotQuote != "" && localID <= 0) {
 		return false, nil
 	}
 	// A no-mention owner quote is a privileged native proof. Keep the owner

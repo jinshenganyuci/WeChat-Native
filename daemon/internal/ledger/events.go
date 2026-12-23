@@ -100,6 +100,14 @@ func (s *Store) Events(client string, b model.Binding, after int64, limit int) (
 			if e.Seq != p.NextAfter+1 {
 				return p, model.ErrGap
 			}
+			// Older app versions may have queued unaddressed room chatter.
+			// Preserve the stream position but never expose its body on replay.
+			if e.Type == "message" {
+				var m model.Inbound
+				if json.Unmarshal(data, &m) != nil || !eligible(m) {
+					e.Type, data = "message.revoked", []byte("{}")
+				}
+			}
 			e.OccurredAt, e.Data = time.Unix(0, ts).UTC(), data
 			p.Items = append(p.Items, e)
 			p.NextAfter = e.Seq

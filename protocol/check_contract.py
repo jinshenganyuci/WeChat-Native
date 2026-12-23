@@ -190,30 +190,26 @@ def check_m3(doc):
             and "local_id" not in msg["properties"] and not msg["additionalProperties"],
             "incoming messages only, no local row IDs")
     room_rule = next(rule for rule in msg["allOf"] if "conversation" in rule["if"]["properties"])
-    mention, followup, bot_quote = room_rule["then"]["oneOf"]
-    group, continuation, quote_props = mention["properties"], followup["properties"], bot_quote["properties"]
-    mention_not = mention["not"]
+    mention, bot_quote = room_rule["then"]["oneOf"]
+    group, quote_props = mention["properties"], bot_quote["properties"]
+    require(set(msg["properties"]) == {"message_id", "conversation", "direction", "sender_id", "kind",
+            "text", "native_mentions", "mentions_verified", "mentions_all", "mentions_self",
+            "owner_bot_quote", "quoted_media", "quoted"}, "only current message evidence belongs on the wire")
     require(room_rule["if"]["properties"]["conversation"]["properties"]["type"]["const"] == "room"
             and group["mentions_verified"]["const"] is True and group["mentions_self"]["const"] is True
             and group["mentions_all"]["const"] is False and group["native_mentions"]["minItems"] == 1
             and room_rule["else"]["properties"]["native_mentions"]["maxItems"] == 0
-            and mention_not["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
-            and room_rule["else"]["not"]["anyOf"] == [{"required": ["owner_followup"]}, {"required": ["owner_bot_quote"]}]
-            and followup["required"] == ["owner_followup"]
-            and followup["not"] == {"required": ["owner_bot_quote"]}
-            and continuation["kind"] == {"not": {"const": "quote"}}
-            and msg["properties"]["owner_followup"]["pattern"] == "^[1-9][0-9]{0,18}$"
+            and mention["not"] == {"required": ["owner_bot_quote"]}
+            and room_rule["else"]["not"] == {"required": ["owner_bot_quote"]}
             and bot_quote["required"] == ["owner_bot_quote"]
-            and bot_quote["not"] == {"required": ["owner_followup"]}
             and quote_props["kind"]["const"] == "quote"
+            and quote_props["message_id"]["pattern"] == "^[1-9][0-9]{0,18}$"
             and quote_props["quoted"]["properties"]["available"]["const"] is True
             and quote_props["quoted"]["properties"]["kind"]["not"]["const"] == "unknown"
             and msg["properties"]["owner_bot_quote"]["pattern"] == "^[1-9][0-9]{0,18}$"
-            and continuation["native_mentions"]["maxItems"] == 0
-            and all(continuation[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
             and all(quote_props[k]["const"] is False for k in ("mentions_verified", "mentions_self", "mentions_all"))
             and quote_props["native_mentions"]["maxItems"] == 0,
-            "room mentions, owner continuations and owner bot quotes are mutually exclusive")
+            "each room event requires its own native mention or a verified owner quote of a bot message")
     for path, method in (("/events", "get"), ("/events/ack", "post")):
         expired = resolve(doc, paths[path][method]["responses"]["410"])
         event_error = expired["content"]["application/json"]["schema"]
@@ -683,7 +679,7 @@ def check_admin_delivery(doc):
 
 def check_room_mention(doc):
     profile = doc["x-room-mention"]
-    require(doc["info"]["version"] == "1.0.0-draft.12" and profile["since"] == "0.10.0"
+    require(doc["info"]["version"] == "1.0.0-draft.13" and profile["since"] == "0.10.0"
             and profile["extends"] == "x-admin-delivery"
             and profile["peer-requires"] == ["m3", "m4", "phase2", "room_mention"]
             and profile["capability"] == {"name": "room_mention", "direction": "send"}

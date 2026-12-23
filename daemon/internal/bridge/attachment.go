@@ -168,8 +168,8 @@ func (p *peer) requestFetch(call *fetchCall) reply {
 	p.fetch = call
 	p.lastExtra = true
 	request := reply{"op": "fetch", "binding": p.b, "id": call.id, "kind": src.Kind,
-		"start_download": start, "owner_followup": src.OwnerFollowup,
-		"local_id": src.LocalID, "message_id": src.MessageID, "target": src.Conversation.ID, "sender_id": src.SenderID}
+		"start_download": start,
+		"local_id":       src.LocalID, "message_id": src.MessageID, "target": src.Conversation.ID, "sender_id": src.SenderID}
 	if src.QuotedMedia {
 		request["quoted_message_id"] = src.Quoted.MessageID
 	}

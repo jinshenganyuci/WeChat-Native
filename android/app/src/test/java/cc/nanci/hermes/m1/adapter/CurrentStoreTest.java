@@ -30,7 +30,10 @@ public class CurrentStoreTest {
         assertEquals("chatroom", CurrentStore.table("SELECT memberlist FROM chatroom WHERE chatroomname=?"));
         assertEquals("message", CurrentStore.table(NativeInbox.HIGH_WATER));
         assertEquals("message", CurrentStore.table(NativeInbox.HEADERS));
+        assertEquals("message", CurrentStore.table(NativeInbox.ROOM_SOURCE));
+        assertFalse(NativeInbox.ROOM_SOURCE.contains("content"));
         assertEquals("message", CurrentStore.table(NativeInbox.BODY));
+        assertEquals("message", CurrentStore.table(NativeInbox.QUOTED));
         for (String bad : new String[]{null, "", "DELETE FROM message", "SELECT x FROM secrets",
                 "SELECT 1 FROM message;DELETE FROM message", "SELECT * FROM message --no",
                 "SELECT * FROM message/*test*/", "SELECT * FROM message JOIN rcontact",

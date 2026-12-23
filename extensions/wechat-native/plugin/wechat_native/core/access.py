@@ -26,6 +26,11 @@ class AccessError(Exception):
 _SPECIAL = frozenset('all filehelper weixin fmessage newsapp notification_messages brandsessionholder '
                      'medianote floatbottle weixinreminder qqmail weibo message_fold'.split())
 _QUOTE_KINDS = ('text', 'quote', 'voice', *OUTBOUND_MEDIA_KINDS)
+_OWNER_QUOTE_FIELDS = frozenset({
+    'message_id', 'conversation', 'direction', 'sender_id', 'kind', 'text',
+    'native_mentions', 'mentions_verified', 'mentions_self', 'mentions_all',
+    'owner_bot_quote', 'quoted',
+})
 _TABLES = '''
 CREATE TABLE IF NOT EXISTS wx_claim(
     profile TEXT COLLATE NOCASE PRIMARY KEY, identity TEXT NOT NULL UNIQUE,
@@ -79,8 +84,7 @@ def supported_message(data):
     if kind == 'quote' and (not isinstance(data['quoted'], dict)
                             or not isinstance(data['quoted'].get('kind'), str)):
         return False
-    if (('owner_followup' in data and (kind == 'quote' or 'owner_bot_quote' in data))
-            or ('quoted_media' in data and not quoted_media_attested(data))):
+    if 'quoted_media' in data and not quoted_media_attested(data):
         return False
     if kind in ('text', 'quote'):
         return isinstance(data.get('text'), str) and bool(data['text'].strip())
@@ -100,24 +104,6 @@ def command_text(data):
     return text
 
 
-def owner_followup(data):
-    """A paired daemon attests to the preceding same-owner, same-room native @.
-
-    This only validates the envelope. Access._check also requires the current
-    administrator grant and signs the whole event, including the anchor ID.
-    """
-    chat = data.get("conversation")
-    anchor = data.get("owner_followup")
-    current = data.get("message_id")
-    return (data.get("kind") != "quote" and "owner_bot_quote" not in data and "quoted_media" not in data
-            and isinstance(chat, dict) and chat.get("type") == "room"
-            and isinstance(chat.get("id"), str)
-            and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}@chatroom", chat["id"]))
-            and data.get("mentions_self") is False and data.get("mentions_verified") is False
-            and data.get("mentions_all") is False and data.get("native_mentions") == []
-            and anchor != current and _native_message_id(anchor) and _native_message_id(current))
-
-
 def _native_message_id(value):
     return (isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
             and int(value) < 2**63)
@@ -132,7 +118,7 @@ def quoted_media_attested(data):
     sender = data.get("sender_id")
     mentions = data.get("native_mentions")
     return (data.get("quoted_media") is True and data.get("kind") == "quote"
-            and "owner_followup" not in data and "owner_bot_quote" not in data
+            and "owner_bot_quote" not in data
             and isinstance(chat, dict) and chat.get("type") == "room"
             and isinstance(chat.get("id"), str)
             and re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", chat["id"]) is not None
@@ -159,7 +145,9 @@ def owner_bot_quote(data):
     ref = data.get("quoted")
     marker = data.get("owner_bot_quote")
     current = data.get("message_id")
-    if (data.get("kind") != "quote" or "owner_followup" in data or "quoted_media" in data
+    # The no-mention exception accepts only the native quote envelope. No
+    # other authority marker may be combined with this proof.
+    if (data.get("kind") != "quote" or data.keys() != _OWNER_QUOTE_FIELDS
             or not isinstance(chat, dict)
             or chat.get("type") != "room"
             or not isinstance(chat.get("id"), str)
@@ -180,7 +168,11 @@ def _sender(event, binding):
     if (event.get('type') != 'message' or _encode(event.get('binding')) != binding
             or not isinstance(event.get('event_id'), str) or not event['event_id']):
         return None
-    data = event.get('data')
+    return inbound_sender(event.get('data'))
+
+
+def inbound_sender(data):
+    """Admission for the queue and the live grant check uses only this message."""
     if (not supported_message(data) or data.get('direction') != 'incoming'
             or not isinstance(data.get('message_id'), str) or not data['message_id']):
         return None
@@ -188,14 +180,14 @@ def _sender(event, binding):
     if not _person(sender) or not isinstance(chat, dict) or data.get('mentions_all') is not False:
         return None
     ids = data.get('native_mentions')
-    if 'owner_followup' in data:
-        return sender if owner_followup(data) else None
     if 'owner_bot_quote' in data:
         return sender if owner_bot_quote(data) else None
     if chat == {'type': 'contact', 'id': sender}:
-        return sender if ids == [] and data.get('mentions_self') is False else None
+        return sender if (ids == [] and data.get('mentions_self') is False
+                          and data.get('mentions_verified') is False) else None
     # Only the paired phone knows the actual login wxid. AccountID is opaque.
-    if (chat.get('type') == 'room' and re.fullmatch('[a-zA-Z0-9_-]{1,128}@chatroom', chat.get('id', ''))
+    if (chat.get('type') == 'room' and isinstance(chat.get('id'), str)
+            and re.fullmatch('[a-zA-Z0-9_-]{1,128}@chatroom', chat['id'])
             and data.get('mentions_verified') is True and data.get('mentions_self') is True
             and isinstance(ids, list) and 1 <= len(ids) <= 512 and all(_person(x) for x in ids)
             and len(set(ids)) == len(ids) and ids != [sender]):
@@ -446,7 +438,7 @@ class Access:
                 if not row or not stamp.tzinfo or stamp.timestamp() < row['since']:
                     return None
                 if not row['owner']:
-                    if 'owner_followup' in event['data'] or 'owner_bot_quote' in event['data']:
+                    if 'owner_bot_quote' in event['data']:
                         return None
                     if self.profiles.identity(row['profile'], create=False) != row['identity']:
                         return None

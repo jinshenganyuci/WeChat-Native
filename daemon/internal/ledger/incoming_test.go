@@ -419,3 +419,129 @@ func TestM2MigrationKeepsInFlightAndStreams(t *testing.T) {
 		t.Fatal("expired incoming marker retained", n, err)
 	}
 }
+
+func TestUnaddressedGroupRowsLeaveNoInboxRecordOrAuthority(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair, p.AllowProactiveExternal = "active-pair", true
+	grant(t, s, b, "friend", "second")
+	gen := beginMediaInbox(t, s, b, 0)
+	start := roomQuestion("100")
+	start.LocalID = 1
+	batch := []model.Inbound{start}
+	for i, kind := range []string{"text", "image", "video", "file", "voice", "native_gif", "quote"} {
+		m := roomQuestion(fmt.Sprint(101 + i))
+		m.LocalID, m.Kind = int64(2+i), kind
+		m.MentionsSelf, m.MentionsVerified, m.NativeMentions = false, false, nil
+		m.Text = "小李，继续发吧"
+		if kind == "quote" {
+			m.Quoted = &model.Quoted{MessageID: "80", Kind: "image", Available: true}
+			m.QuotedMedia = true
+		}
+		batch = append(batch, m)
+	}
+	other := roomQuestion("108")
+	other.LocalID, other.SenderID = 9, "second"
+	batch = append(batch, other)
+	scan := s.InboxOwner(b, []string{"second", "friend"})
+	if err := s.AcceptScannedInbox(b, 0, gen, 9, batch, scan, true); err != nil {
+		t.Fatal(err)
+	}
+	var saved int
+	if err := s.db.QueryRow("SELECT count(*) FROM incoming").Scan(&saved); err != nil || saved != 2 {
+		t.Fatal("unaddressed chatter left a locator", saved, err)
+	}
+	if r, err := s.Range(native, b); err != nil || r.Latest != 2 {
+		t.Fatal("unaddressed chatter created an inbox event", r, err)
+	}
+	if pos, _, _, err := s.Inbox(b); err != nil || pos != 9 {
+		t.Fatal("inbox did not advance past ignored messages", pos, err)
+	}
+}
+
+func TestOwnerQuoteScanRequiresTheSamePairAndPinnedOwner(t *testing.T) {
+	for _, change := range []string{"pause", "switch", "owner", "no-owner-at-scan"} {
+		t.Run(change, func(t *testing.T) {
+			s, b, _ := setup(t)
+			p := testDeliveryPolicy(s, b)
+			p.ActivePair = "active-pair"
+			grant(t, s, b, "friend", "second")
+			gen := beginMediaInbox(t, s, b, 0)
+			people := []string{"friend", "second"}
+			if change == "no-owner-at-scan" {
+				p.ActivePair = ""
+			}
+			scan := s.InboxOwner(b, people)
+			q := roomQuestion("101")
+			q.Kind, q.LocalID, q.OwnerBotQuote = "quote", 1, "7"
+			q.Quoted = &model.Quoted{MessageID: "7", Kind: "text", Text: "早先的答复", Available: true}
+			q.NativeMentions, q.MentionsVerified, q.MentionsSelf = nil, false, false
+			switch change {
+			case "pause":
+				p.ActivePair = ""
+			case "switch":
+				p.ActivePair = "another-pair"
+			case "owner":
+				p.OwnerPin, q.SenderID = FavoriteOwner(b, "second"), "second"
+			case "no-owner-at-scan":
+				if scan.ID != "" {
+					t.Fatal("inactive pair received owner identity")
+				}
+				p.ActivePair = "active-pair"
+			}
+			if err := s.AcceptScannedInbox(b, 0, gen, 1, []model.Inbound{q}, scan, true); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := s.Range(native, b); err != nil || r.Latest != 0 {
+				t.Fatal("a changed identity authorized a no-mention quote", r, err)
+			}
+		})
+	}
+}
+
+func TestPreviouslyStoredUnaddressedRoomEventCannotReplayOrAuthorizeWork(t *testing.T) {
+	s, b, _ := setup(t)
+	p := testDeliveryPolicy(s, b)
+	p.ActivePair, p.AllowProactiveExternal = "active-pair", true
+	grant(t, s, b, "friend")
+	gen := beginMediaInbox(t, s, b, 0)
+	m := roomQuestion("501")
+	m.LocalID, m.Kind, m.Text = 1, "file", ""
+	if err := s.AcceptInbox(b, 0, gen, 1, []model.Inbound{m}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Events(native, b, 0, 1)
+	if err != nil || len(page.Items) != 1 {
+		t.Fatal("missing test event", err)
+	}
+	id := page.Items[0].EventID
+	r := request(b)
+	r.Target, r.ReplyToEventID, r.Content.Type = m.Conversation, id, "quote"
+	pending := submitReply(t, s, "reply-before-upgrade", r)
+	// Simulate retained data from an older build. Its unaddressed native
+	// event must keep its sequence, but lose all access to the original.
+	m.LocalID, m.MentionsSelf, m.MentionsVerified, m.NativeMentions = 0, false, false, nil
+	payload, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE events SET data=? WHERE event_id=?", payload, id); err != nil {
+		t.Fatal(err)
+	}
+	page, err = s.Events(native, b, 0, 1)
+	if err != nil || len(page.Items) != 1 || page.NextAfter != 1 || page.Items[0].EventID != id ||
+		page.Items[0].Type != "message.revoked" || string(page.Items[0].Data) != "{}" {
+		t.Fatal("unaddressed group event replayed on upgrade", err)
+	}
+	cannotRead(t, s, native, b, id, model.ErrNotFound)
+	denied(t, s, native, r)
+	cross := deliveryRequest(b, "owner_room", "456@chatroom")
+	cross.Delivery.OriginEventID, cross.Delivery.Confirmation = id, strings.Repeat("a", 64)
+	denied(t, s, native, signDelivery("denied", cross))
+	if _, err := s.Prepare(b); !errors.Is(err, model.ErrNotFound) {
+		t.Fatal("already queued reply remained dispatchable", err)
+	}
+	if got, err := s.Get(native, b, pending.ActionID); err != nil || got.State != "cancelled" {
+		t.Fatal("already queued reply was not cancelled", err)
+	}
+}

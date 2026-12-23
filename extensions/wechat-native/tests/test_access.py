@@ -77,28 +77,26 @@ class TestAccess(unittest.TestCase):
         msg = event(sender, text, group)
         return self.access.command(msg, self.access.route(msg))
 
-    def test_owner_followup_uses_authenticated_phone_event_without_faking_a_mention(self):
+    def test_native_mention_authorizes_only_the_message_that_contains_it(self):
         from wechat_native.core.pump import _inbound
 
         self.access.owner("admin", "default")
         self.access.bind("friend", "alice")
-        fields = dict(owner_followup="100", message_id="101", mentions_self=False,
-                      mentions_verified=False, native_mentions=[])
-        for kind in ("text", "image", "file", "voice"):
-            follow = event(group=True, text="继续发吧", kind=kind, **fields)
-            self.assertGreater(_inbound(follow), 0)
-            grant = self.access.route(follow)
-            self.assertEqual(self.access.destination(follow, grant), ("default", True))
-            follow["data"]["conversation"]["id"] = "other@chatroom"
-            with self.assertRaises(AccessError):
-                self.access.destination(follow, grant)
-        self.assertIsNone(self.access.route(event("friend", group=True, **fields)))
-        for changes in ({"mentions_all": True}, {"mentions_verified": True}, {"mentions_self": True},
-                        {"owner_followup": None}, {"owner_followup": "101"}, {"owner_followup": True},
-                        {"conversation": {"type": "contact", "id": "admin"}}, {"native_mentions": ["other"]}):
-            forged = event(group=True, **{**fields, **changes})
-            self.assertEqual(_inbound(forged), 0)
-            self.assertIsNone(self.access.route(forged))
+        for person in ("admin", "friend"):
+            addressed = event(person, group=True, message_id="100")
+            grant = self.access.route(addressed)
+            self.assertTrue(grant)
+            for kind in ("text", "image", "file", "native_gif", "voice", "video", "quote"):
+                with self.subTest(sender=person, kind=kind):
+                    ref = {"quoted": {"message_id": "99", "available": True, "kind": "text",
+                                      "text": "你到了吗？"}} if kind == "quote" else {}
+                    chat = event(person, group=True, message_id="101", kind=kind, text="在路上了",
+                                 mentions_self=False, mentions_verified=False, native_mentions=[], **ref)
+                    self.assertEqual(_inbound(chat), 0)
+                    self.assertIsNone(self.access.route(chat))
+                    with self.assertRaises(AccessError):
+                        self.access.destination(chat, grant)
+            self.assertTrue(self.access.route(event(person, group=True, message_id="102")))
 
     def test_owner_bot_quote_attestation_is_only_for_owner_without_mention(self):
         from wechat_native.core.pump import _inbound
@@ -124,7 +122,7 @@ class TestAccess(unittest.TestCase):
 
         for changes in ({"owner_bot_quote": "901"},
                         {"owner_bot_quote": True},
-                        {"owner_followup": "899"},
+                        {"owner_other": "899"},
                         {"quoted": {**quoted, "kind": []}},
                         {"quoted": {**quoted, "message_id": "901"}},
                         {"mentions_self": True, "mentions_verified": False},
@@ -152,16 +150,11 @@ class TestAccess(unittest.TestCase):
             {"quoted": {**ref, "available": False}}, {"quoted": {**ref, "message_id": "101"}},
             {"quoted": {**ref, "message_id": "9223372036854775808"}}, {"quoted": None},
             {"conversation": {"type": "contact", "id": "admin"}}, {"native_mentions": ["admin"]},
-            {"owner_bot_quote": "100"}, {"owner_followup": "99"}, {"mentions_verified": False},
+            {"owner_bot_quote": "100"}, {"mentions_verified": False},
         ):
             forged = event(group=True, **{**media, **changes})
             self.assertEqual(_inbound(forged), 0, changes)
             self.assertIsNone(self.access.route(forged), changes)
-
-        followup = event(group=True, kind="quote", quoted=ref, message_id="101",
-                         owner_followup="99", mentions_self=False, mentions_verified=False, native_mentions=[])
-        self.assertEqual(_inbound(followup), 0)
-        self.assertIsNone(self.access.route(followup))
 
     def test_disabled_service_does_not_read_private_pairing_or_ledger(self):
         with (patch('wechat_native.service.enabled', return_value=False),

@@ -167,8 +167,7 @@ type hookResponse struct {
 	MemberIDs                             []string              `json:"member_ids"`
 	Active                                *bool                 `json:"active"`
 	Expires                               int64                 `json:"expires"`
-	OwnerWindow                           ledger.RoomWindow     `json:"owner_window"`
-	OwnerFollowup                         string                `json:"owner_followup"`
+	OwnerID                               string                `json:"owner_id"`
 	PreSubmitFailure                      bool                  `json:"pre_submit_failure"`
 	Request                               nativeFavoriteRequest `json:"request"`
 }
@@ -443,6 +442,89 @@ func TestIPCLostReceiptReopenQueryAndReplay(t *testing.T) {
 		var got model.Action
 		if json.Unmarshal(e.Data, &got) != nil || got.ActionID != a.ActionID || got.State != []string{"unknown", "sent"}[i] || e.Seq != cursor+int64(i+1) {
 			t.Fatal("incorrect recovery events")
+		}
+	}
+}
+
+// Simulate a native peer reporting all nearby rows, even those that a correctly
+// configured Hook would omit. A previous mention must never admit the next row.
+func TestGroupInboxDispatchesOnlyAddressedQuestionsAndOwnerBotQuotes(t *testing.T) {
+	l := startIPC(t, t.TempDir())
+	c := l.pair(t)
+	hello := message{Op: "hello", Account: strings.Repeat("a", 64), UID: 99910355,
+		Build: 3240, M3: true, M4: true, Phase2: true}
+	b := exchange(t, c, hello, "bound").Binding
+	l.ConfigureDelivery(func() ledger.DeliveryPolicy {
+		return ledger.DeliveryPolicy{OwnerPin: ledger.FavoriteOwner(b, "alice"), ActivePair: "active-pair"}
+	})
+	if err := l.ReplacePeople(model.NativeClient, b, []string{"alice", "bob"}); err != nil {
+		t.Fatal(err)
+	}
+	poll := hookCommand(b, "poll", "")
+	if scan := exchange(t, c, poll, "inbox"); scan.OwnerID != "alice" || string(scan.After) != "-1" {
+		t.Fatal("missing owner identity for native quote verification")
+	}
+	submit := func(after int64, items ...model.Inbound) {
+		t.Helper()
+		frame := hookCommand(b, "incoming", "")
+		if items == nil {
+			items = []model.Inbound{}
+		}
+		var err error
+		frame.Items, err = json.Marshal(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame.After = &after
+		exchange(t, c, frame, "recorded")
+	}
+	submit(10)
+	exchange(t, c, poll, "idle") // The bridge yields to pending work after each page.
+	if scan := exchange(t, c, poll, "inbox"); scan.OwnerID != "alice" || string(scan.After) != "10" {
+		t.Fatal("wrong owner or cursor after initial watermark")
+	}
+	room := model.Target{Type: "room", ID: "123@chatroom"}
+	question := model.Inbound{LocalID: 11, MessageID: "301", Direction: "incoming", SenderID: "alice",
+		Conversation: room, Kind: "text", Text: "@bot 现在几度", MentionsSelf: true,
+		MentionsVerified: true, NativeMentions: []string{"bot"}}
+	chat := model.Inbound{LocalID: 12, MessageID: "302", Direction: "incoming", SenderID: "alice",
+		Conversation: room, Kind: "text", Text: "小李，等我下楼"}
+	submit(12, question, chat)
+
+	// A fresh peer can immediately request the next page of the same account.
+	c = l.pair(t)
+	if again := exchange(t, c, hello, "bound"); again.Binding != b {
+		t.Fatal("connection changed binding")
+	}
+	if scan := exchange(t, c, poll, "inbox"); scan.OwnerID != "alice" || string(scan.After) != "12" {
+		t.Fatal("ignored rows did not advance the native cursor")
+	}
+	file := chat
+	file.LocalID, file.MessageID, file.Kind, file.Text = 13, "303", "file", ""
+	other := chat
+	other.LocalID, other.MessageID, other.Kind = 14, "304", "quote"
+	other.Quoted = &model.Quoted{MessageID: "290", Kind: "image", Available: true}
+	mine := other
+	mine.LocalID, mine.MessageID, mine.Text = 15, "305", "继续说明"
+	mine.Quoted = &model.Quoted{MessageID: "5", Kind: "text", Text: "上个月的说明", Available: true}
+	mine.OwnerBotQuote = mine.Quoted.MessageID
+	friend := mine
+	friend.LocalID, friend.MessageID, friend.SenderID = 16, "306", "bob"
+	addressed := other
+	addressed.LocalID, addressed.MessageID, addressed.SenderID = 17, "307", "bob"
+	addressed.MentionsSelf, addressed.MentionsVerified, addressed.NativeMentions = true, true, []string{"bot"}
+	submit(17, file, other, mine, friend, addressed)
+	page, err := l.Events(model.NativeClient, b, 0, 10)
+	if err != nil || len(page.Items) != 3 || page.NextAfter != 3 {
+		t.Fatal("unexpected number of delivered questions", len(page.Items), err)
+	}
+	for index, id := range []string{"301", "305", "307"} {
+		var got model.Inbound
+		if json.Unmarshal(page.Items[index].Data, &got) != nil || got.MessageID != id {
+			t.Fatal("unexpected native row", index)
+		}
+		if id == "305" && (got.MentionsSelf || got.OwnerBotQuote != "5" || got.Quoted == nil || got.Quoted.Text != mine.Quoted.Text) {
+			t.Fatal("lost the authenticated owner quote")
 		}
 	}
 }

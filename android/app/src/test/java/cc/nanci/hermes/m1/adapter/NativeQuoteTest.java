@@ -215,8 +215,8 @@ public final class NativeQuoteTest {
 
     private static final String ROOM = "212@chatroom", SELF = "wxid_me";
 
-    private static NativeInbox.Header question(boolean owner, boolean live, long type) {
-        return new NativeInbox.Header(28, 500, ROOM, type, CHAT, 1234, live ? "123" : "", owner);
+    private static NativeInbox.Header question(boolean owner, long type) {
+        return new NativeInbox.Header(28, 500, ROOM, type, CHAT, 1234, owner ? CHAT : null);
     }
 
     public static final class Cursor {
@@ -255,31 +255,29 @@ public final class NativeQuoteTest {
         }
     }
 
-    @Test public void onlyOwnerMayQuoteOurOlderSentRowWithoutMentionEvenDuringFollowup() throws Exception {
+    @Test public void onlyOwnerMayQuoteOurOlderSentRowWithoutMention() throws Exception {
         Row row = new Row();
         row.chat = ROOM;
         row.direction = 1;
         row.text = "输出: 完成";
         for (long type : new long[]{NativeInbox.APP_QUOTE, 49}) {
-            for (boolean live : new boolean[]{false, true}) {
-                NativeInbox.Header owner = question(true, live, type), friend = question(false, false, type);
-                assertEquals(Set.of(), owner.recipients(SELF, null, "quote"));
-                assertNull(friend.recipients(SELF, null, "quote"));
-                assertNull(owner.recipients(SELF, mentions("another"), "quote"));
-                assertNull(owner.recipients(SELF, mentions("all"), "quote"));
-                assertNull(owner.recipients(SELF, new byte[]{1}, "quote"));
-                assertEquals("输出: 完成", preview(row, owner, false).text);
-                assertNull(preview(row, friend, false));
-                assertTrue(preview(row, friend, true).outbound);
-                row.direction = 0;
-                row.text = "\n其他人";
-                assertNull(preview(row, owner, false));
-                assertEquals("其他人", preview(row, owner, true).text);
-                row.direction = 1;
-                row.text = "输出: 完成";
-            }
+            NativeInbox.Header owner = question(true, type), friend = question(false, type);
+            assertEquals(Set.of(), owner.recipients(SELF, null, "quote"));
+            assertNull(friend.recipients(SELF, null, "quote"));
+            assertNull(owner.recipients(SELF, mentions("another"), "quote"));
+            assertNull(owner.recipients(SELF, mentions("all"), "quote"));
+            assertNull(owner.recipients(SELF, new byte[]{1}, "quote"));
+            assertEquals("输出: 完成", preview(row, owner, false).text);
+            assertNull(preview(row, friend, false));
+            assertTrue(preview(row, friend, true).outbound);
+            row.direction = 0;
+            row.text = "\n其他人";
+            assertNull(preview(row, owner, false));
+            assertEquals("其他人", preview(row, owner, true).text);
+            row.direction = 1;
+            row.text = "输出: 完成";
         }
-        NativeInbox.Header generic = question(true, false, 49);
+        NativeInbox.Header generic = question(true, 49);
         assertNotNull(generic.recipients(SELF, null, "candidate"));
         assertNull(generic.recipients(SELF, null, "file"));
         row.status = 5;
@@ -303,7 +301,7 @@ public final class NativeQuoteTest {
         row.chat = ROOM;
         row.text = "\n真实原文";
         for (boolean owner : new boolean[]{true, false}) {
-            NativeInbox.Header outer = question(owner, false, NativeInbox.APP_QUOTE);
+            NativeInbox.Header outer = question(owner, NativeInbox.APP_QUOTE);
             assertEquals(Set.of(SELF), outer.recipients(SELF, mentions(SELF)));
             NativeQuote.Original result = preview(row, outer, true);
             assertEquals("真实原文", result.text);
@@ -331,7 +329,7 @@ public final class NativeQuoteTest {
         Row row = new Row();
         row.chat = ROOM;
         row.text = "\n不能信任卡片预览";
-        NativeInbox.Header outer = question(true, false, 49);
+        NativeInbox.Header outer = question(true, 49);
         cursor.count = 0;
         assertNull(preview(row, outer, true));
         cursor.count = 2;
