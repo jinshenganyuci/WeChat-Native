@@ -325,6 +325,43 @@ public final class NativeQuoteTest {
         }
     }
 
+    @Test public void publicRoomGrantDoesNotGrantTheOwnerExceptionOrAccessToOtherRooms() throws Exception {
+        Set<String> rooms = Set.of(ROOM);
+        Row source = new Row();
+        source.chat = ROOM;
+        NativeInbox.Header member = new NativeInbox.Header(28, 500, ROOM, 49, "wxid_guest", 1234, CHAT, rooms);
+        NativeInbox.Header owner = new NativeInbox.Header(29, 501, ROOM, 49, CHAT, 1235, CHAT, rooms);
+        assertTrue(member.candidate(SELF, Set.of()));
+        assertTrue(owner.roomGrant);
+        assertTrue(member.roomGrant);
+        assertNull(member.recipients(SELF, null, "quote"));
+        assertEquals(Set.of(), owner.recipients(SELF, null, "quote"));
+        source.direction = 1;
+        assertNull(preview(source, member, false));
+        assertTrue(preview(source, owner, false).outbound);
+        source.direction = 0;
+        source.text = "\n群友原文";
+        for (NativeInbox.Header question : new NativeInbox.Header[]{owner, member}) {
+            assertNull(preview(source, question, false));
+            assertEquals(Set.of(SELF), question.recipients(SELF, mentions(SELF), "quote"));
+            assertEquals("群友原文", preview(source, question, true).text);
+            for (int type : new int[]{3, 43, 62, 0x100031, 0x41000031, 49}) {
+                source.type = type;
+                source.raw = "share";
+                NativeQuote.Original result = preview(source, question, true);
+                assertTrue(result.hasMedia());
+                assertEquals(ROOM, result.source.chat);
+                assertEquals("wxid_other", result.source.sender);
+                assertFalse(result.source.roomGrant);
+                assertNull(preview(source, question, false));
+                source.chat = "other@chatroom";
+                assertNull(preview(source, question, true));
+                source.chat = ROOM;
+            }
+            source.type = 1;
+        }
+    }
+
     @Test public void missingAmbiguousOrUnauthenticatedSourceCannotSupplyContext() throws Exception {
         Row row = new Row();
         row.chat = ROOM;

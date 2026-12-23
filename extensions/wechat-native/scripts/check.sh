@@ -58,6 +58,8 @@ case $mode in
             cron/scheduler_delivery.py
             hermes_cli/web_server_cron.py
             gateway/session_recovery.py
+            gateway/run_turn.py
+            gateway/session_execution.py
             tui_gateway/methods_projects.py
         )
         for path in "${runtime_paths[@]}"; do

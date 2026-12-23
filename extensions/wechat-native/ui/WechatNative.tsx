@@ -17,24 +17,18 @@ import { $gatewayRestarting, runGatewayRestart, watchGatewayRestartOutcome } fro
 
 import { connectionTargetKey } from '../../../electron/connection-target'
 import { useSettingsOwner } from '../settings/profile-scope'
+import { type GroupState, WechatGroups } from './WechatGroups'
 
 type Friend = { wxid: string; nickname?: string; remark?: string }
-type Binding = Friend & { profile: string }
 type Contact = Omit<Friend, 'wxid'> & { target: { id: string; type: string }; is_friend: boolean }
-type Snapshot = {
+type Snapshot = GroupState & {
   owner_dm_only: boolean
   friends_enabled?: boolean
-  sync_pending?: boolean
-  online: boolean
   admin: string
   profile: string
-  profiles: string[]
-  available?: string[]
-  reserved?: Record<string, string>
-  bindings: Binding[]
 }
 type Edit = { kind: 'bind' | 'owner' | 'revoke'; friend: Friend; profile: string; previous?: string }
-type Server = { name: string; host: string; fingerprint: string; eligible: boolean; approved: boolean }
+type Server = { name: string; host: string; fingerprint: string; eligible: boolean; approved: boolean; insecure_lan?: boolean; reason?: string }
 type Permissions = { tools: string[]; mcp: Server[]; ready: boolean; message: string }
 
 const plugin = 'wechat_native'
@@ -174,6 +168,8 @@ function ProfilePermissions({ agent, onReady, onSaving }: {
                       <bdi className="font-medium">{server.name}</bdi>
                       <span className="ml-2 text-muted-foreground">{server.approved ? '已放行' : server.eligible ? '待放行' : '不可放行'}</span>
                       {server.host && <bdi className="block text-muted-foreground" dir="ltr">{server.host}</bdi>}
+                      {server.reason && <p className="text-destructive">{server.reason}</p>}
+                      {server.insecure_lan && <p className="text-destructive">此服务通过 HTTP 明文传输凭据，仅在可信内网放行。</p>}
                     </div>
                     {(server.eligible || server.approved) && confirm !== server && (
                       <Button aria-label={(server.approved ? '撤销放行 ' : '放行 ') + server.name}
@@ -548,7 +544,7 @@ function PairingPanel({ route, setup, targetKey }: { route: string | null; setup
         blocked={loading || Boolean(busy || intent) || gatewayRestarting} />
       {showManager && (
         <>
-          <Manager key={status?.account_id || 'legacy'} />
+          <Manager key={status?.account_id || 'legacy'} route={route} stillTargeted={stillTargeted} />
           {!loading && <DeliveryPanel key={JSON.stringify([status?.endpoint, status?.account_id])}
             route={route} stillTargeted={stillTargeted} />}
           {!loading && status?.paired && !unavailable && (
@@ -857,7 +853,7 @@ function DeliveryPanel({ route, stillTargeted }: { route: string | null; stillTa
               onCheckedChange={enabled => void save(enabled)} size="xs" />
           </div>
           <p className={caption}>默认智能体的一次性或周期定时任务可自动投递结果，也可在满足条件时调用微信工具或 MCP 发送给不同好友和群，无需逐次确认。</p>
-          <p className={caption}>管理员可以私聊机器人，也可以在群里 @ 机器人，给好友或其他群发消息、文件和原生提醒。其他群成员、好友和独立智能体无权代发。</p>
+          <p className={caption}>管理员可以私聊机器人，也可以在未开启群智能体的群里 @ 机器人，给好友或其他群发消息、文件和原生提醒。其他群成员、好友和独立智能体无权代发。</p>
           <p className={caption}>手机 App 的「Hermes 配对」管理当前绑定的「主动外发授权」。关闭本页的投递开关后，只能发给管理员或文件传输助手。</p>
           {snapshot?.editable === false && <p className={caption}>此设置由服务环境固定。</p>}
           {!snapshot && !error && <p className={caption} role="status">正在读取…</p>}
@@ -1218,13 +1214,14 @@ function ProgressPanel({ route, stillTargeted }: { route: string | null; stillTa
   )
 }
 
-function Manager() {
+function Manager({ route, stillTargeted }: OwnerMcpProps) {
   const [state, setState] = useState<Snapshot>()
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<Friend[]>()
   const [edit, setEdit] = useState<Edit>()
   const [inspecting, setInspecting] = useState<string>()
   const [mcpSaving, setMcpSaving] = useState(false)
+  const [groupSaving, setGroupSaving] = useState(false)
   const [ready, setReady] = useState(false)
   const [busy, setBusy] = useState<'loading' | 'saving' | 'searching'>()
   const [error, setError] = useState('')
@@ -1244,7 +1241,8 @@ function Manager() {
     try {
       const snapshot = await pluginRest<Snapshot>(plugin, '/state')
       if (current !== generation.current) return
-      if (!Array.isArray(snapshot.bindings) || !Array.isArray(snapshot.profiles)) throw new Error()
+      if (!Array.isArray(snapshot.bindings) || !Array.isArray(snapshot.profiles) ||
+          (snapshot.rooms !== undefined && !Array.isArray(snapshot.rooms))) throw new Error()
       setState(snapshot)
     } catch {
       if (current === generation.current) {
@@ -1312,14 +1310,15 @@ function Manager() {
   }
 
   const bound = new Set(state?.bindings.map(b => b.wxid))
+  const groupProfile = (p: string) => state?.reserved?.[p]?.endsWith('@chatroom') || state?.rooms?.some(r => r.profile === p)
   const reserved = new Set(['default', state?.profile, ...(state?.bindings ?? [])
     .filter(b => b.wxid !== edit?.friend.wxid).map(b => b.profile)])
   const profiles = state?.profiles.filter(p => {
-    if (!p || reserved.has(p)) return false
+    if (!p || reserved.has(p) || groupProfile(p)) return false
     return !state.available || state.available.includes(p) || edit?.previous === p ||
       (edit?.kind === 'bind' && state.reserved?.[p] === edit.friend.wxid)
   }) ?? []
-  const candidates = state?.profiles.filter(p => p !== 'default' && p !== state.profile && (
+  const candidates = state?.profiles.filter(p => p !== 'default' && p !== state.profile && !groupProfile(p) && (
     state.available?.includes(p) || state.bindings.some(b => b.profile === p) || Object.hasOwn(state.reserved ?? {}, p)
   )) ?? []
   const subject = state?.bindings.find(b => b.profile === inspecting)
@@ -1329,7 +1328,9 @@ function Manager() {
       || (edit.profile && (!profiles.includes(edit.profile) || !ready)))))
 
   return (
-    <section aria-label="微信好友授权" className="mt-5 min-w-0 rounded-xl border border-border bg-background p-4 text-sm text-foreground">
+    <>
+    <fieldset aria-label="微信好友授权" className="mt-5 min-w-0 rounded-xl border border-border bg-background p-4 text-sm text-foreground"
+      disabled={groupSaving}>
       <div className="flex flex-wrap items-center gap-2">
         <ShieldCheck aria-hidden className="size-4 text-primary" />
         <h4 className="mr-auto font-semibold">{state && !state.admin ? '选择管理员' : '好友授权'}</h4>
@@ -1353,7 +1354,7 @@ function Manager() {
           {state.sync_pending && <p role="status" className="mt-2 text-xs text-destructive">手机授权名单正在同步</p>}
           <p className={'mt-2 ' + caption}>
             {!state.admin ? '首次使用，请搜索并核对你本人的微信，设为唯一管理员。' :
-              state.friends_enabled === false ? '当前仅管理员可私聊或在群里 @ 机器人。' :
+              state.friends_enabled === false ? (state.rooms?.length ? '个人授权仅对管理员开放。已授权群独立运行。' : '当前仅管理员可私聊或在群里 @ 机器人。') :
                 state.owner_dm_only ? '当前仅回复管理员私聊。' :
                   '管理员和已授权好友可私聊，也可在共同群聊中 @ 机器人。仅管理员可主动代发。'}
           </p>
@@ -1433,7 +1434,7 @@ function Manager() {
             <div className="mt-3 grid min-w-0 gap-3 rounded-lg bg-muted/50 p-3">
               <div className="min-w-0"><Identity friend={edit.friend} /></div>
               {edit.kind === 'revoke' ? (
-                <p className={caption}>撤销后，该好友的私聊和群聊 @ 将不再触发回复。</p>
+                <p className={caption}>撤销后，该好友将无法再通过个人授权使用机器人。已授权群仍对全群开放。</p>
               ) : edit.kind === 'owner' ? (
                 <p className={caption}>管理员固定绑定主智能体 <code>default</code>。请核对微信号，确认后此绑定将锁定。</p>
               ) : (
@@ -1494,6 +1495,12 @@ function Manager() {
           )}
         </>
       )}
-    </section>
+    </fieldset>
+    {state?.admin && state.room_scope && state.rooms && (
+      <WechatGroups key={state.room_scope} route={route} stillTargeted={stillTargeted} state={state}
+        disabled={Boolean(busy || edit || mcpSaving || inspecting !== undefined)}
+        onChanging={setGroupSaving} onRefresh={refresh} />
+    )}
+    </>
   )
 }

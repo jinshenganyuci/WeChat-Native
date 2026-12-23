@@ -11,12 +11,16 @@ import (
 type point struct {
 	pos, gen int64
 	people   []string
+	rooms    []string
 	pending  bool
 }
 
 func checkpoint(tx *sql.Tx, b model.Binding) (point, error) {
 	var p point
-	err := tx.QueryRow(`SELECT position,generation, EXISTS(SELECT 1 FROM people WHERE epoch=? AND client=? AND start_after<0) FROM inbox_cursor WHERE epoch=?`, b.Epoch, model.NativeClient, b.Epoch).Scan(&p.pos, &p.gen, &p.pending)
+	err := tx.QueryRow(`SELECT position,generation,
+		EXISTS(SELECT 1 FROM people WHERE epoch=? AND client=? AND start_after<0) OR
+		EXISTS(SELECT 1 FROM room_grants WHERE epoch=? AND client=? AND start_after<0)
+		FROM inbox_cursor WHERE epoch=?`, b.Epoch, model.NativeClient, b.Epoch, model.NativeClient, b.Epoch).Scan(&p.pos, &p.gen, &p.pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return point{pos: -1}, nil
 	}
@@ -26,7 +30,18 @@ func checkpoint(tx *sql.Tx, b model.Binding) (point, error) {
 // Each new grant starts at a fresh high-water mark. Existing friends keep
 // their old offset, even when adding a friend while the clone is offline.
 func (s *Store) Inbox(b model.Binding) (int64, []string, int64, error) {
-	p, err := transact(s, &b, func(tx *sql.Tx, _ time.Time) (point, error) {
+	pos, people, _, generation, err := s.InboxGrants(b)
+	return pos, people, generation, err
+}
+
+// InboxGrants returns one consistent generation of both independent scopes.
+func (s *Store) InboxGrants(b model.Binding) (int64, []string, []string, int64, error) {
+	p, err := s.grantSnapshot(b, s.delivery())
+	return p.pos, p.people, p.rooms, p.gen, err
+}
+
+func (s *Store) grantSnapshot(b model.Binding, scan *DeliveryPolicy) (point, error) {
+	return transact(s, &b, func(tx *sql.Tx, _ time.Time) (point, error) {
 		p, err := checkpoint(tx, b)
 		if err != nil {
 			return point{}, err
@@ -34,10 +49,17 @@ func (s *Store) Inbox(b model.Binding) (int64, []string, int64, error) {
 		if p.pending {
 			p.pos = -1
 		}
+		if scan != nil {
+			if ok, err := leaseMatches(tx, model.NativeClient, b.Epoch, scan.roomLease()); err != nil || !ok {
+				return point{}, err
+			}
+		}
 		p.people, err = peopleFor(tx, model.NativeClient, b.Epoch)
+		if err == nil {
+			p.rooms, err = roomsFor(tx, model.NativeClient, b.Epoch)
+		}
 		return p, err
 	})
-	return p.pos, p.people, p.gen, err
 }
 
 // QuoteOwner identifies the one granted sender who may quote the bot
@@ -71,15 +93,10 @@ func (s *Store) AcceptScannedInbox(b model.Binding, after, generation, next int6
 
 func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, items []model.Inbound, owner *QuoteOwner, quotedMedia bool) error {
 	// The policy can itself consult the store. Read it before the transaction.
-	var policy *DeliveryPolicy
-	for _, m := range items {
-		if m.OwnerBotQuote != "" {
-			policy = s.delivery()
-			if owner != nil && (owner.pairing != policy.ActivePair || !policy.isOwner(b, owner.ID)) {
-				policy = nil
-			}
-			break
-		}
+	policy := s.delivery()
+	lease := policy.roomLease()
+	if owner != nil && (owner.pairing != policy.ActivePair || !policy.isOwner(b, owner.ID)) {
+		policy = nil
 	}
 	_, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (bool, error) {
 		p, err := checkpoint(tx, b)
@@ -87,6 +104,11 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 			return false, err
 		}
 		if p.gen != generation || generation <= 0 || p.pending != (after == -1) || (!p.pending && after != p.pos) {
+			return false, model.ErrConflict
+		}
+		if ok, err := leaseMatches(tx, model.NativeClient, b.Epoch, lease); err != nil {
+			return false, err
+		} else if !ok {
 			return false, model.ErrConflict
 		}
 		if next < 0 || next < after || len(items) > 32 {
@@ -100,6 +122,9 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 			if err != nil {
 				return false, err
 			}
+			if _, err = tx.Exec("UPDATE room_grants SET start_after=? WHERE client=? AND epoch=? AND start_after<0", next, model.NativeClient, b.Epoch); err != nil {
+				return false, err
+			}
 			if p.pos >= 0 {
 				next = p.pos
 			}
@@ -110,14 +135,6 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 				return false, model.ErrInvalid
 			}
 			prev = m.LocalID
-			var allowed bool
-			err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM people WHERE client=? AND epoch=? AND person=? AND start_after>=0 AND start_after<?)", model.NativeClient, b.Epoch, m.SenderID, m.LocalID).Scan(&allowed)
-			if err != nil {
-				return false, err
-			}
-			if !allowed {
-				continue
-			}
 			// Both the negotiated peer capability and the current event's native
 			// original-row proof are required. Older or unscoped imports cannot
 			// enable resolving the source via the outer quote event.
@@ -128,6 +145,10 @@ func (s *Store) acceptInbox(b model.Binding, after, generation, next int64, item
 		}
 		if next != p.pos {
 			_, err = tx.Exec("UPDATE inbox_cursor SET position=? WHERE epoch=?", next, b.Epoch)
+		}
+		if err == nil && (p.pending || next != p.pos) {
+			_, err = tx.Exec(`DELETE FROM room_grants WHERE client=? AND epoch=? AND active=0
+				AND start_after>=0 AND start_after<=?`, model.NativeClient, b.Epoch, next)
 		}
 		return true, err
 	})

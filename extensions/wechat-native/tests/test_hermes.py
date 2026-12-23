@@ -134,6 +134,80 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.adapter.service.profiles.path.return_value = Path("/tmp/wn-check/default")
         return ticket, source
 
+    def group_event(self):
+        from wechat_native.hermes.adapter import Delivery
+
+        event = Synthetic().message("alice", "请说明", room=True, mention=True)
+        event["data"]["room_grant"] = True
+        ticket = Delivery(event, "room-token", "group-1", False, "room-" + "a" * 24)
+        source = SimpleNamespace(**{**vars(self.source), "profile": ticket.profile, "chat_id": ticket.chat,
+                                    "chat_type": "group", "thread_id": ticket.thread})
+        self.adapter._tickets["e1"] = ticket
+        return ticket, SimpleNamespace(source=source, message_id="e1")
+
+    async def test_group_model_output_cannot_attach_host_paths_and_quotes_current_room(self):
+        from wechat_native.hermes.adapter import BasePlatformAdapter
+
+        ticket, event = self.group_event()
+        response = "结果\nMEDIA:/etc/secret\nhttps://example.invalid/report.txt"
+        with (patch.object(BasePlatformAdapter, "_extract_response_content", AsyncMock()) as base_extract,
+              patch.object(BasePlatformAdapter, "_deliver_attachments", AsyncMock()) as base_deliver):
+            result = await self.adapter._extract_response_content(
+                response, event, "session", is_ephemeral_response=False)
+            self.assertEqual(result.text_content, response.replace("MEDIA:", "MEDIA："))
+            self.assertFalse(result.images or result.media_files or result.local_files)
+            marker = self.final.set((ticket, event))
+            try:
+                rejected = await self.adapter.send("other@chatroom", "no", reply_to="e1")
+                self.assertFalse(rejected.success)
+                rejected = await self.adapter.send_video(ticket.chat, "/etc/secret", reply_to="e1")
+                self.assertFalse(rejected.success)
+                self.adapter.service.pump.stage_parts.assert_not_called()
+                sent = await self.adapter.send(ticket.chat, result.text_content, reply_to="e1",
+                                               metadata={"quote": False})
+                self.assertTrue(sent.success)
+                self.adapter.service.pump.stage_parts.assert_called_once_with(
+                    ticket.event, ticket.token, [{"type": "quote", "text": result.text_content}])
+            finally:
+                self.final.reset(marker)
+            event.source.profile = "default"
+            for active in (True, False):
+                if not active:
+                    self.adapter._tickets.clear()
+                result = await self.adapter._extract_response_content(
+                    response, event, "session", is_ephemeral_response=False)
+                self.assertFalse(result.text_content)
+                await self.adapter._deliver_attachments(
+                    event, result, None, anything_sent=False, record_delivery=Mock())
+        base_extract.assert_not_awaited()
+        base_deliver.assert_not_awaited()
+
+    async def test_empty_group_reply_can_deliver_broker_batch_without_retrying_cancelled_or_attempted(self):
+        from wechat_native.hermes.adapter import group_resources
+
+        ticket, event = self.group_event()
+        self.adapter._pending_messages = {}
+        self.adapter._event_session_key = Mock(return_value="session")
+        self.adapter._stage_attachments = AsyncMock(return_value=True)
+        with patch.object(group_resources, "has_parts", return_value=True) as parts:
+            await self.adapter.on_processing_complete(event, SimpleNamespace(value="failure"))
+            await self.adapter.on_processing_complete(event, SimpleNamespace(value="cancelled"))
+            self.adapter._stage_attachments.assert_not_awaited()
+            self.adapter._pending_messages["session"] = object()
+            await self.adapter.on_processing_complete(event, SimpleNamespace(value="success"))
+            self.adapter._stage_attachments.assert_not_awaited()
+            self.adapter._pending_messages.clear()
+            await self.adapter.on_processing_complete(event, SimpleNamespace(value="success"))
+            self.adapter._stage_attachments.assert_awaited_once()
+            args = self.adapter._stage_attachments.await_args
+            self.assertEqual(args.args[:2], (event, ticket))
+            self.assertEqual(args.args[2].text_content, "请查收附件。")
+            self.assertEqual(args.kwargs, {"quote": True})
+            parts.assert_called_with(ticket)
+            event._wn_group_extract_started = True
+            await self.adapter.on_processing_complete(event, SimpleNamespace(value="success"))
+            self.adapter._stage_attachments.assert_awaited_once()
+
     def test_admin_keeps_native_tools_and_mcp_independent_of_message_text(self):
         native = {"memory", "web", "cronjob", "office", "tts", "stt", "synth-alias"}
         extended = {"wechat_send"}

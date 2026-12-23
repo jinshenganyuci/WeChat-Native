@@ -12,7 +12,7 @@ import (
 // Trust mention evidence only from the paired local executor. A display name,
 // @ in the text, or the room ID alone can never establish who was mentioned.
 func eligible(m model.Inbound) bool {
-	if m.Direction != "incoming" || !model.ValidPerson(m.SenderID) {
+	if m.Direction != "incoming" || !model.ValidPerson(m.SenderID) || (m.RoomGrant && m.Conversation.Type != "room") {
 		return false
 	}
 	if m.OwnerBotQuote != "" {
@@ -78,9 +78,13 @@ func validQuote(q *model.Quoted) bool {
 }
 
 func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m model.Inbound, policy *DeliveryPolicy) (bool, error) {
+	ok, err := admitInbox(tx, client, b.Epoch, &m)
+	if err != nil || !ok {
+		return false, err
+	}
 	localID := m.LocalID
 	m.LocalID = 0 // DB offsets are private to the phone.
-	if !eligible(m) || (m.OwnerBotQuote != "" && localID <= 0) {
+	if m.OwnerBotQuote != "" && localID <= 0 {
 		return false, nil
 	}
 	// A no-mention owner quote is a privileged native proof. Keep the owner
@@ -88,10 +92,6 @@ func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m 
 	// ordinary granted friend.
 	if m.OwnerBotQuote != "" && (policy == nil || policy.ActivePair == "" || !policy.isOwner(b, m.SenderID)) {
 		return false, nil
-	}
-	ok, err := allowed(tx, client, b.Epoch, m.SenderID)
-	if err != nil || !ok {
-		return false, err
 	}
 	if m.Kind == "voice" {
 		// Voice events carry only the original message identity. Native text
@@ -133,5 +133,8 @@ func appendInbound(tx *sql.Tx, now time.Time, client string, b model.Binding, m 
 	}
 	_, err = tx.Exec(`INSERT INTO incoming(client,epoch,message_id,event_id,sender,local_id)
 			VALUES(?,?,?,?,?,?)`, client, b.Epoch, m.MessageID, id, m.SenderID, locator)
+	if err == nil && m.Conversation.Type == "room" {
+		_, err = tx.Exec("INSERT INTO room_sources(event_id,room,via_room,owner_quote) VALUES(?,?,?,?)", id, m.Conversation.ID, m.RoomGrant, m.OwnerBotQuote != "")
+	}
 	return true, err
 }

@@ -68,6 +68,18 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/gateway/run_turn.py
+        target: /opt/hermes/gateway/run_turn.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/gateway/session_execution.py
+        target: /opt/hermes/gateway/session_execution.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ./wechat-native-private/releases/${WN_RELEASE:?specify a prepared release}/runtime/tui_gateway/methods_projects.py
         target: /opt/hermes/tui_gateway/methods_projects.py
         read_only: true

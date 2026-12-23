@@ -143,7 +143,7 @@ def _check_image(path, kind, mime):
                            else "微信图片无法解码，请重新发送 JPEG 或 PNG 原图。") from None
 
 
-def _document(path, media):
+def _document(path, media, *, group=False):
     from ..compat.native import inert_references
 
     # A document never gets promoted to vision, STT or video based on its name.
@@ -161,6 +161,11 @@ def _document(path, media):
             # The gateway expands @file, @url and plugin references in event.text.
             # Only authored chat messages can request such expansions.
             return f"{text}\n\n{inert_references(body)}", "text/plain", True
+    if group:
+        from .group_document import preview
+
+        body = preview(path, media["filename"], media["bytes"])
+        return text + "\n\n" + inert_references(body).replace("MEDIA:", "MEDIA："), mime, True
     return text, mime, False
 
 
@@ -180,7 +185,7 @@ def _private_file(path, stage):
     return info.st_size
 
 
-def _attachment(phone, event, home, kind, allowed, *, via_quote=False):
+def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=False):
     from ..compat.native import MessageType, clean_attachment_filename
 
     cache = _cache(home, kind)
@@ -205,7 +210,15 @@ def _attachment(phone, event, home, kind, allowed, *, via_quote=False):
             raise PhoneError(0, "invalid_media")
         if kind == "file":
             message_type = MessageType.DOCUMENT
-            text, mime, inlined = _document(path, media)
+            text, mime, inlined = _document(path, media, group=group)
+            if group:
+                # Hermes' generic document note includes the cache path and
+                # instructs the model to run a terminal extractor. This turn
+                # has already consumed the verified original in its private
+                # staging directory. Publish only its inert inline result.
+                if allowed is not None and not allowed():
+                    raise PhoneError(0, "cancelled")
+                return dict(text=text.replace("MEDIA:", "MEDIA："), message_type=MessageType.TEXT)
         elif kind == "video":
             with path.open("rb") as clip:
                 mime = _mime(kind, clip.read(_PROBE))
@@ -275,7 +288,8 @@ def _quoted_attachment(phone, event, home, allowed, resolve_quote):
             fields["reply_to_text"] += " 没有找到同一会话中仍可访问的原件。"
             return fields
         attachment = _attachment(phone, original.event, home, ref["kind"],
-                                 lambda: allowed() and original.allowed(), via_quote=original.via_quote)
+                                 lambda: allowed() and original.allowed(), via_quote=original.via_quote,
+                                 group=data.get("room_grant") is True)
     except PhoneError as exc:
         if exc.code in ("binding_mismatch", "ledger_mismatch", "disabled") or (
                 exc.code == "cancelled" and not allowed()):
@@ -293,7 +307,8 @@ def _quoted_attachment(phone, event, home, allowed, resolve_quote):
         return fields
     # Keep the actual question instead of replacing it with an automatic
     # image-description request. Quoted text files stay inert just like previews.
-    if attachment["media_text_inlined"][0]:
+    if (data.get("room_grant") is True and ref["kind"] == "file"
+            or attachment["media_text_inlined"][0]):
         fields["text"] += "\n\n" + attachment["text"].replace("MEDIA:", "MEDIA：")
     attachment.pop("text")
     return {**fields, **attachment}
@@ -323,7 +338,14 @@ def prepare_inbound(phone, event: dict, home: Path, *, allowed=None, resolve_quo
 
     data = event["data"]
     if data["kind"] == "text":
-        return dict(text=data["text"], message_type=MessageType.TEXT)
+        text = data["text"]
+        if data.get("room_grant") is True:
+            from ..compat.native import inert_references
+
+            # Group members may paste share links but must not cause Hermes
+            # to resolve arbitrary @file, @url or plugin context references.
+            text = inert_references(text).replace("MEDIA:", "MEDIA：")
+        return dict(text=text, message_type=MessageType.TEXT)
     if data["kind"] == "voice":
         return _voice_text(phone, event, allowed)
     try:
@@ -341,7 +363,7 @@ def prepare_inbound(phone, event: dict, home: Path, *, allowed=None, resolve_quo
             return _quoted_attachment(phone, event, home, allowed, resolve_quote)
         if data["kind"] not in _CACHE:
             raise InboundError("暂不支持这种微信附件。")
-        return _attachment(phone, event, home, data["kind"], allowed)
+        return _attachment(phone, event, home, data["kind"], allowed, group=data.get("room_grant") is True)
     except PhoneError as exc:
         if exc.code == "thumbnail_only" and data["kind"] == "video":
             raise InboundError("微信目前只有视频封面，无法读取视频内容。请重新发送原视频。") from None

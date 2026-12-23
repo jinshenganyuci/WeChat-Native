@@ -72,6 +72,7 @@ func (s *Store) Range(client string, b model.Binding) (model.CursorRange, error)
 }
 
 func (s *Store) Events(client string, b model.Binding, after int64, limit int) (model.EventPage, error) {
+	policy := s.delivery()
 	return transact(s, &b, func(tx *sql.Tx, _ time.Time) (model.EventPage, error) {
 		p := model.EventPage{Binding: b, Items: []model.Event{}, NextAfter: after}
 		if limit < 1 || limit > 200 {
@@ -84,8 +85,11 @@ func (s *Store) Events(client string, b model.Binding, after int64, limit int) (
 		if err := st.check(after); err != nil {
 			return p, err
 		}
-		rows, err := tx.Query(`SELECT seq,event_id,occurred,kind,data FROM events
-			WHERE client=? AND epoch=? AND seq>? ORDER BY seq LIMIT ?`, client, b.Epoch, after, limit)
+		rows, err := tx.Query(`SELECT seq,e.event_id,occurred,kind,data,COALESCE(rs.via_room,0),
+			COALESCE(rs.room,''),COALESCE(g.pair_digest,'')
+			FROM events e LEFT JOIN room_sources rs ON e.event_id=rs.event_id
+			LEFT JOIN room_grants g ON e.client=g.client AND e.epoch=g.epoch AND rs.room=g.room AND g.active=1
+			WHERE e.client=? AND e.epoch=? AND seq>? ORDER BY seq LIMIT ?`, client, b.Epoch, after, limit)
 		if err != nil {
 			return p, err
 		}
@@ -93,8 +97,10 @@ func (s *Store) Events(client string, b model.Binding, after int64, limit int) (
 		for rows.Next() {
 			var ts int64
 			var data []byte
+			var viaRoom bool
+			var room, lease string
 			e := model.Event{Binding: b}
-			if err := rows.Scan(&e.Seq, &e.EventID, &ts, &e.Type, &data); err != nil {
+			if err := rows.Scan(&e.Seq, &e.EventID, &ts, &e.Type, &data, &viaRoom, &room, &lease); err != nil {
 				return p, err
 			}
 			if e.Seq != p.NextAfter+1 {
@@ -104,7 +110,9 @@ func (s *Store) Events(client string, b model.Binding, after int64, limit int) (
 			// Preserve the stream position but never expose its body on replay.
 			if e.Type == "message" {
 				var m model.Inbound
-				if json.Unmarshal(data, &m) != nil || !eligible(m) {
+				if json.Unmarshal(data, &m) != nil || !eligible(m) || m.RoomGrant != viaRoom ||
+					(m.Conversation.Type == "room" && room != m.Conversation.ID) ||
+					(viaRoom && (lease == "" || lease != policy.roomLease() || m.OwnerBotQuote != "" && !policy.isOwner(b, m.SenderID))) {
 					e.Type, data = "message.revoked", []byte("{}")
 				}
 			}

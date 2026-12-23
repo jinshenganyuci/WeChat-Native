@@ -15,8 +15,9 @@ import cc.nanci.hermes.m1.adapter.NativeTyping;
 import cc.nanci.hermes.m1.adapter.NativeFavorites;
 import cc.nanci.hermes.m1.adapter.IncomingMedia;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import org.json.JSONArray;
 import java.io.File;
 import java.io.FileInputStream;
@@ -37,7 +38,7 @@ final class CloneWorker {
     private final byte[] pin, secret;
     private String user, account, stage="startup";
     private JSONObject binding;
-    private boolean phase2, quotedMedia, voiceText, favorites, preSubmitFailure, typing, roomMention, roomMentionBatch;
+    private boolean phase2, quotedMedia, roomGrants, voiceText, favorites, preSubmitFailure, typing, roomMention, roomMentionBatch;
     private final NativeTyping typingState = new NativeTyping();
     private HookChannel link;
 
@@ -69,10 +70,12 @@ final class CloneWorker {
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
                                 .put("favorites",true).put("typing",typingAvailable).put("room_mention",roomMentionAvailable)
                                 .put("room_mention_batch",roomMentionAvailable).put("quoted_media",true)
+                                .put("room_grants",true)
                                 .put("build",3240).put("account",account));
                         require("bound".equals(result.getString("op")));
                         phase2=Boolean.TRUE.equals(result.opt("phase2"));
                         quotedMedia=phase2 && Boolean.TRUE.equals(result.opt("quoted_media"));
+                        roomGrants=phase2 && Boolean.TRUE.equals(result.opt("room_grants"));
                         voiceText=phase2 && Boolean.TRUE.equals(result.opt("voice_text"));
                         favorites=Boolean.TRUE.equals(result.opt("favorites"));
                         preSubmitFailure=Boolean.TRUE.equals(result.opt("pre_submit_failure"));
@@ -165,13 +168,15 @@ final class CloneWorker {
                 answer.put("items",page.getJSONArray("items")).put("next_cursor",page.getString("next_cursor"));
             } else {
                 JSONArray ids=task.getJSONArray("people");
-                require(ids.length()>0 && ids.length()<=500);
-                HashSet<String> people=new HashSet<>();
-                for(int i=0;i<ids.length();i++) {
-                    String id=ids.getString(i);
-                    require(NativeTarget.person(id)&&people.add(id));
+                Set<String> people=NativeInbox.grants(ids.length(),ids::opt,false);
+                Set<String> rooms=Collections.emptySet();
+                if(task.has("rooms")) {
+                    JSONArray groups=task.getJSONArray("rooms");
+                    rooms=NativeInbox.grants(groups.length(),groups::opt,true);
+                    require(roomGrants || rooms.isEmpty());
                 }
-                JSONObject page=NativeInbox.poll(loader,user,people,task.getLong("after"),
+                require(!people.isEmpty() || !rooms.isEmpty());
+                JSONObject page=NativeInbox.poll(loader,user,people,rooms,task.getLong("after"),
                         phase2 && Boolean.TRUE.equals(task.opt("phase2")), voiceText,
                         task.opt("owner_id") instanceof String owner ? owner : null);
                 answer.put("items",page.getJSONArray("items")).put("after",page.getLong("after"));
@@ -213,6 +218,7 @@ final class CloneWorker {
         String id=task.getString("id");
         String kind=task.getString("kind");
         require(quotedMedia || !task.has("quoted_message_id"));
+        require(roomGrants || !task.has("room_grant"));
         require(id.matches("[a-f0-9]{32}"));
         if ("voice".equals(kind)) {
             require(voiceText);

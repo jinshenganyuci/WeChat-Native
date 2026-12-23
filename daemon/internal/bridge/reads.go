@@ -53,16 +53,18 @@ type inboxScan struct {
 
 func (p *peer) nextRead() (reply, error) {
 	if !time.Now().Before(p.nextScan) {
-		after, people, generation, err := p.s.Inbox(p.b)
+		after, people, rooms, generation, err := p.s.InboxGrants(p.b)
 		if err != nil {
 			return nil, err
 		}
-		if len(people) > 0 {
+		// An old Hook cannot filter the scoped rooms safely. Keep the cursor
+		// intact until it reconnects with support or the rooms are revoked.
+		if (len(people) > 0 || len(rooms) > 0) && (len(rooms) == 0 || p.roomGrants) {
 			owner := p.s.InboxOwner(p.b, people)
 			p.scan = &inboxScan{after: after, generation: generation, owner: owner}
 			p.lastExtra = true
 			return reply{"op": "inbox", "binding": p.b, "after": after, "people": people, "phase2": p.support.Phase2,
-				"owner_id": owner.ID}, nil
+				"rooms": rooms, "owner_id": owner.ID}, nil
 		}
 		// No authorization means no native message query, even for a watermark.
 		p.nextScan = time.Time{}

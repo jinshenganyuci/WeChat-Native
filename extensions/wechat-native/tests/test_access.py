@@ -49,8 +49,9 @@ class Phone:
         return dict(items=[dict(target={'type': 'contact', 'id': q}, is_friend=q != 'stranger',
                                 nickname='Alice', remark='测试\n备注')] if q != 'missing' else [])
 
-    def replace_people(self, people):
+    def replace_people(self, people, *, rooms=None):
         self.puts.append(list(people))
+        self.rooms = list(rooms or [])
         if self.lose_ack:
             raise OSError('private context')
 

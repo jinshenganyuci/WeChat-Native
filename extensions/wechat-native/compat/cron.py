@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage digest-pinned Hermes scheduler and project overlays without editing the input tree."""
+"""Stage digest-pinned Hermes runtime overlays without editing the input tree."""
 from __future__ import annotations
 
 import argparse
@@ -398,6 +398,89 @@ _PROJECT_EDITS = {
 }
 
 
+_GROUP_TOOLSETS = '''        from tools.toolsets import _get_platform_tools, resolve_toolset
+        group_turn = _wn_group_turn(source)
+        try:
+            adapter = self._delivery_adapter_for(source)
+            override = adapter.toolsets_for_source(source) if adapter is not None else None
+        except Exception:
+            override = None
+        if group_turn:
+            # A room turn must never inherit the platform or launch profile's
+            # default tools. The adapter validates its live grant and scope.
+            import re
+            profile = getattr(source, "profile", None)
+            broker = "wechat_group_resources"
+            if (platform_key != "wechat_native" or not isinstance(profile, str)
+                    or not profile.strip() or profile.strip().casefold() == "default"
+                    or not re.fullmatch(r"room-[0-9a-f]{24}", source.thread_id)
+                    or override != [broker, "no_mcp"]):
+                return []
+            try:
+                pts = dict(user_config.get("platform_toolsets") or {})
+                pts[platform_key] = override
+                scoped_config = {**user_config, "platform_toolsets": pts}
+                if (broker in _get_platform_tools(scoped_config, platform_key)
+                        and set(resolve_toolset(broker)) == {broker}):
+                    return [broker]
+            except Exception:
+                pass
+            return []
+        if isinstance(override, list):
+'''
+_GROUP_TOOLSETS_BEFORE = '''        from tools.toolsets import _get_platform_tools
+        try:
+            adapter = self._delivery_adapter_for(source)
+            override = adapter.toolsets_for_source(source) if adapter is not None else None
+        except Exception:
+            override = None
+        if isinstance(override, list):
+'''
+_GROUP_PREDICATE = '''def _wn_group_turn(source):
+    if getattr(getattr(source, "platform", None), "value", None) != "wechat_native":
+        return False
+    thread = getattr(source, "thread_id", None)
+    return getattr(source, "chat_type", None) == "group" and isinstance(thread, str) and thread.startswith("room-")
+
+
+'''
+_GROUP_EDITS = {
+    "gateway/run_turn.py": (
+        _insert("def _tool_call_logger() -> logging.Logger:\n", _GROUP_PREDICATE),
+        (_GROUP_TOOLSETS_BEFORE, _GROUP_TOOLSETS),
+        ('        if policy:\n            enabled_toolsets = policy_turn_toolsets(active_authority(self),',
+         '        if policy and not _wn_group_turn(source):\n'
+         '            enabled_toolsets = policy_turn_toolsets(active_authority(self),'),
+    ),
+    "gateway/session_execution.py": (
+        _insert('        from gateway.session_policy import policy_for_source\n'
+                '        policy = policy_for_source(self._runner, self._ctx.source)',
+                '''        from gateway.run_turn import _wn_group_turn
+        if _wn_group_turn(self._ctx.source):
+            # Public groups use their profile SOUL.md without discovering
+            # project rules from the gateway's launch working directory.
+            return True
+'''),
+        _insert('        agent = ctx.AIAgent(\n',
+                '''        from gateway.run_turn import _wn_group_turn
+        group_turn = _wn_group_turn(src)
+        if group_turn:
+            # The gateway's startup prefill belongs to its launch profile.
+            prefill = None
+        elif policy:
+            prefill = session_prefill(active_authority(runner), policy, src.chat_id)
+        else:
+            prefill = runner._prefill_messages
+'''),
+        ('            prefill_messages=(session_prefill(active_authority(runner), policy, src.chat_id) if policy\n'
+         '                              else runner._prefill_messages) or None,',
+         '            prefill_messages=prefill or None,'),
+        ('            skip_memory=bool(policy and policy.ignore_rules),',
+         '            skip_memory=group_turn or bool(policy and policy.ignore_rules),'),
+    ),
+}
+
+
 _CREATE = "    with _jobs_lock():\n        save_jobs(load_jobs() + [job])"
 _CLAIM_RETURN = '''    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
 
@@ -507,6 +590,14 @@ _FILES = {
         "37d1dcdc2879d8c02035efd33df20a85fe5d514b4d36a5cea2ed8344071e13da",
         (_PROJECT_EDITS["gateway/session_recovery.py"],),
     ),
+    "gateway/run_turn.py": (
+        "b4eafcecc8088930e056635144a10dadf65acb15c7bae6f32c8934c28a481105",
+        _GROUP_EDITS["gateway/run_turn.py"],
+    ),
+    "gateway/session_execution.py": (
+        "e0f7d9eb3f9f6299282aa2c32447d694349d1bbfc52eee50f350644f565118e0",
+        _GROUP_EDITS["gateway/session_execution.py"],
+    ),
     "tui_gateway/methods_projects.py": (
         "6b4590cb9c09e478fb5faba77f193309a66e41862bf0f7e242cec833deace183",
         (_PROJECT_EDITS["tui_gateway/methods_projects.py"],),
@@ -531,10 +622,14 @@ _OLDER_EDITS = {
 def _read_source(source: Path, name: str) -> bytes:
     path = source / name
     reversible = {**_PROJECT_EDITS, **_SCHEDULER_EDITS}
-    if source == Path("/opt/wn-upstream") and name in reversible and not path.exists():
+    if source == Path("/opt/wn-upstream") and name in (reversible.keys() | _GROUP_EDITS.keys()) and not path.exists():
         # Undo only an exact known change. The pristine digest check still
         # runs before anything can be staged, even with partial backups.
         data = (Path("/opt/hermes") / name).read_bytes()
+        if name in _GROUP_EDITS:
+            for before, after in reversed(_GROUP_EDITS[name]):
+                data = data.replace(after.encode(), before.encode(), 1)
+            return data
         if name == "cron/scheduler.py":
             data = data.replace(_DIRECT[1].encode(), _DIRECT[0].encode(), 1)
         before, after = reversible[name]
@@ -569,10 +664,10 @@ def stage(source: Path, output: Path, *, only: str = "all") -> None:
     if only not in ("all", "cron", "projects"):
         raise ValueError("Unknown overlay group")
     # Docker-Hermes mounts exactly four files for the isolated cron check
-    # and two for projects. Only a full build installs the two scheduler edits.
+    # and two for projects. Only a full build installs the scheduler and group edits.
     names = [name for name in _FILES if only == "all"
              or (only == "projects" and name in _PROJECT_EDITS)
-             or (only == "cron" and name not in _PROJECT_EDITS and name not in _SCHEDULER_EDITS)]
+             or (only == "cron" and name not in (_PROJECT_EDITS.keys() | _SCHEDULER_EDITS.keys() | _GROUP_EDITS.keys()))]
     source, output = source.resolve(strict=True), output.resolve()
     if source == output or source in output.parents:
         raise ValueError("A separate output directory is required")

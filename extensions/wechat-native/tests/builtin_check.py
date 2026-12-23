@@ -16,7 +16,8 @@ BACKED_UP_CRON_FILES = {
 }
 SCHEDULER_FILES = {'cron/scheduler.py', 'cron/scheduler_prompt.py'}
 PROJECT_FILES = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
-RUNTIME_FILES = BACKED_UP_CRON_FILES | SCHEDULER_FILES | PROJECT_FILES
+GROUP_FILES = {'gateway/run_turn.py', 'gateway/session_execution.py'}
+RUNTIME_FILES = BACKED_UP_CRON_FILES | SCHEDULER_FILES | PROJECT_FILES | GROUP_FILES
 
 
 def installed_file(path):
@@ -32,7 +33,7 @@ def check_plugin():
     source = EXTENSION / 'plugin/wechat_native'
     expected = {path.relative_to(source) for path in source.rglob('*')
                 if path.is_file() and '__pycache__' not in path.parts
-                and (path.suffix == '.py' or path.name in {'plugin.yaml', 'manifest.json'})}
+                and (path.suffix == '.py' or path.name in {'plugin.yaml', 'manifest.json', 'compatibility.json'})}
     installed = set()
     for path in plugin.rglob('*'):
         if '__pycache__' in path.relative_to(plugin).parts or path.suffix == '.pyc':
@@ -54,12 +55,12 @@ def check_plugin():
 
 def check_runtime():
     upstream = Path('/opt/wn-upstream')
-    # The image backs up six originals. For the two scheduler edits the
-    # patcher also accepts a byte-exact reversal matching its pinned digest.
+    # Earlier images back up six originals. The patcher can recover other
+    # originals by byte-exact reversal followed by its pinned digest check.
     # Always verify the regenerated files against the installed runtime.
     for name in BACKED_UP_CRON_FILES | PROJECT_FILES:
         installed_file(upstream / name)
-    for name in SCHEDULER_FILES:
+    for name in SCHEDULER_FILES | GROUP_FILES:
         if (upstream / name).exists():
             installed_file(upstream / name)
     with tempfile.TemporaryDirectory(prefix='wn-builtin-runtime-') as tmp:
@@ -93,7 +94,7 @@ def check_webapp():
         assert not ref.scheme and not ref.netloc and '..' not in Path(ref.path).parts, src
         assert installed_file(dist / ref.path.lstrip('/')), src
     # Check the management panel, routine recipient picker and sidebar group names.
-    required = {b'/api/plugins/wechat_native/updates/', b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/mcp?profile=default', b'/api/plugins/wechat_native/delivery/targets?profile=default',
+    required = {b'/api/plugins/wechat_native/rooms/', b'/api/plugins/wechat_native/updates/', b'/permissions/mcp', b'/api/plugins/wechat_native/delivery/mcp?profile=default', b'/api/plugins/wechat_native/delivery/targets?profile=default',
                 b'/api/plugins/wechat_native/session-room?profile=default', b'wechat_native'}
     for script in dist.rglob('*.js'):
         data = installed_file(script)

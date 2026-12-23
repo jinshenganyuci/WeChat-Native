@@ -167,6 +167,37 @@ class InboundTests(unittest.TestCase):
         self.phone.fetch_quoted_media.assert_called_once()
         self.assertGreaterEqual(guards.call_count, 2)
 
+    def test_public_room_quote_reads_original_gif_and_video_only_via_attested_origin(self):
+        from gateway.platforms.event import MessageType
+
+        for kind, name, mime, raw, msg_type in (
+                ("native_gif", "photo.gif", "image/gif", picture("GIF", True), MessageType.PHOTO),
+                ("video", "video.mp4", "video/mp4", MP4_FTYP, MessageType.VIDEO)):
+            with self.subTest(kind=kind):
+                request = "请解释 @file:/private 和 @url:https://example.invalid/"
+                original = dict(message_id="200", kind=kind, available=True)
+                self.event["data"].update(kind="quote", message_id="201", quoted=original, quoted_media=True,
+                                          text=request, room_grant=True, mentions_self=True)
+
+                def download(event, directory):
+                    self.assertIs(event, self.event)
+                    path = directory / name
+                    path.write_bytes(raw)
+                    path.chmod(0o600)
+                    return dict(kind=kind, path=path, filename=name, mime_type=mime,
+                                bytes=len(raw), quality="original")
+
+                self.phone.fetch_quoted_media.side_effect = download
+                resolved = QuotedMedia(self.event, lambda: True, via_quote=True)
+                msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: resolved)
+                self.assertEqual(msg.text, request.replace("@", "＠"))
+                self.assertEqual(msg.reply_to_message_id, "200")
+                self.assertEqual(msg.message_type, msg_type)
+                self.assertEqual(msg.media_filenames, [name])
+                self.assertEqual(Path(msg.media_urls[0]).read_bytes(), raw)
+        self.assertEqual(self.phone.fetch_quoted_media.call_count, 2)
+        self.phone.fetch_media.assert_not_called()
+
     def test_revocation_during_download_never_publishes_attachment(self):
         with self.assertRaisesRegex(InboundError, "停止"):
             self.prepare(allowed=Mock(side_effect=[True, False]))

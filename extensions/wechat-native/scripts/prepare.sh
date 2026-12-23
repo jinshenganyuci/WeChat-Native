@@ -62,7 +62,7 @@ fi
     cp -r apps/desktop/dist-webapp /output/webapp
     chown -R "$OUTPUT_OWNER" /output'
 cp -R "$extension/plugin/wechat_native" "$stage/output/plugin"
-find "$stage/output/plugin" -type f ! -name '*.py' ! -name plugin.yaml ! -name manifest.json -delete
+find "$stage/output/plugin" -type f ! -name '*.py' ! -name plugin.yaml ! -name manifest.json ! -name compatibility.json -delete
 if find "$stage/output" -type l -print -quit | grep -q .; then echo 'Unexpected symbolic link in release' >&2; exit 1; fi
 printf '%s\n' "$image" >"$stage/output/image"
 chmod -R a+rX,go-w "$stage/output"

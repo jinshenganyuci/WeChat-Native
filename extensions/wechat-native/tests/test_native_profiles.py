@@ -445,6 +445,7 @@ class HermesFriendTests(unittest.TestCase):
         import uvicorn
         from mcp.server.mcpserver import MCPServer
         from agent.runtime_scope import bind_profile_scope
+        from tools.mcp import transport
         from tools.mcp.manager import discover_mcp_tools, shutdown_all_managers
         from tools.registry import registry
         from tools.toolsets import _select_tool_names
@@ -468,7 +469,20 @@ class HermesFriendTests(unittest.TestCase):
                                               log_level="error", access_log=False))
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            origin = "http://127.0.0.1:" + str(sock.getsockname()[1]) + "/mcp"
+            # Exercise the production LAN policy, then map this one fixture
+            # to the real isolated SDK server. Its Host header is loopback
+            # only, so rewriting just the TCP destination would not suffice.
+            origin = "http://192.168.222.222:8766/mcp"
+            endpoint = transport._http_endpoint
+
+            def fixture_endpoint(name, config):
+                url, headers = endpoint(name, config)
+                self.assertEqual((name, url), ("wxknowledge", origin))
+                return f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", headers
+
+            routing = patch.object(transport, "_http_endpoint", fixture_endpoint)
+            routing.start()
+            self.addCleanup(routing.stop)
             worker = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
             worker.start()
             try:

@@ -42,6 +42,10 @@ def _commit(service, pump, ticket, parts, owned, quote):
 
 async def stage_response(service, ticket, event, extracted, content, *, quote=None):
     """Snapshot media before Hermes releases tool artifacts. Enqueue one batch even for captions."""
+    if ticket.event.get("data", {}).get("room_grant") is True:
+        # Never resolve any model-provided path or URL in a public room.
+        from . import group_resources
+        return await asyncio.to_thread(group_resources.commit, service, ticket, content)
     from ..compat.native import cache_image_from_url
 
     pump = service.pump

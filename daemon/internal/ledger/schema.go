@@ -124,3 +124,26 @@ CREATE TABLE IF NOT EXISTS favorite_claims (
 ) WITHOUT ROWID;
 PRAGMA user_version=6;
 `
+
+// A removed room retains a temporary watermark until the shared cursor has
+// passed it. Otherwise an owner's unscanned questions could be replayed into
+// their private profile immediately after switching off the room profile.
+const roomSchema = `
+CREATE TABLE IF NOT EXISTS room_grants (
+    client TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK(epoch>0),
+    room TEXT NOT NULL,
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    pair_digest TEXT NOT NULL,
+    start_after INTEGER NOT NULL DEFAULT -1,
+    PRIMARY KEY(client,epoch,room)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS room_sources (
+    event_id TEXT PRIMARY KEY REFERENCES incoming(event_id) ON DELETE CASCADE,
+    room TEXT NOT NULL,
+    via_room INTEGER NOT NULL CHECK(via_room IN (0,1)),
+    owner_quote INTEGER NOT NULL DEFAULT 0 CHECK(owner_quote IN (0,1))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS room_source_lookup ON room_sources(room);
+PRAGMA user_version=7;
+`

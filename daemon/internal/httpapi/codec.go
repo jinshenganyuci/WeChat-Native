@@ -24,6 +24,10 @@ var fieldName = regexp.MustCompile("^[a-z][a-z0-9_]*$")
 // target struct's types, the first rejects ambiguous keys that encoding/json
 // would otherwise accept case-insensitively or merge, including nested keys.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	return decodeLimitedJSON(w, r, dst, maxJSONBytes)
+}
+
+func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
 	mediaType, params, err := mime.ParseMediaType(single(r.Header, "Content-Type"))
 	if err != nil || mediaType != "application/json" || len(r.Header.Values("Content-Encoding")) != 0 {
 		return model.ErrInvalid
@@ -33,7 +37,7 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 			return model.ErrInvalid
 		}
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		return err
 	}

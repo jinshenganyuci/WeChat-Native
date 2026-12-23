@@ -56,6 +56,30 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(self.db.is_active_project_id(friend, owner_id))
         self.assertFalse(self.db.is_active_project_id(self.home, friend_id))
 
+    def test_public_room_sidebar_project_separates_same_names_profiles_and_personal_swimlanes(self):
+        first = self.home / "profiles" / "room-one"
+        second = self.home / "profiles" / "room-two"
+        first.mkdir(parents=True)
+        second.mkdir(parents=True)
+        original = self.projects._project_id(self.home)
+        a = self.projects.ensure_group_project(first, "1@chatroom", "洪流")
+        alias = self.projects.ensure_group_project(first, "1@chatroom", "改名了")
+        b = self.projects.ensure_group_project(second, "2@chatroom", "洪流")
+        self.assertEqual(a, alias)
+        self.assertEqual(len({original, a, b}), 3)
+        for home, visible, hidden in ((first, a, b), (second, b, a)):
+            self.assertTrue(self.db.is_active_project_id(home, visible))
+            self.assertFalse(self.db.is_active_project_id(home, hidden))
+            self.assertFalse(self.db.is_active_project_id(home, original))
+        self.assertFalse(self.db.is_active_project_id(self.home, a))
+        if self.scope:
+            root, profile = self.db.shared_projects_root(first)
+            with self.db.connect_closing(root / "projects.db", profile=profile) as conn:
+                row, = self.db.list_projects(conn, profile=profile)
+                self.assertEqual(row.agents, ["room-one"])
+                self.assertTrue(row.name.startswith("微信 · 洪流 · "))
+                self.assertFalse(row.primary_path or row.folders)
+
     def test_never_overwrite_sidebar_changes(self):
         store = Mock()
         for project_id, revision in [("", 0), ("p_other", 0), (None, 1)]:

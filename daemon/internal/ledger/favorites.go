@@ -133,7 +133,7 @@ func (p *DeliveryPolicy) favoriteAuthority(tx *sql.Tx, now time.Time, client str
 		if err != nil {
 			return FavoriteAuthority{}, err
 		}
-		if m.SenderID != proof.OwnerID || (chat.ID != "" && m.Conversation != chat) {
+		if m.RoomGrant || m.SenderID != proof.OwnerID || (chat.ID != "" && m.Conversation != chat) {
 			return FavoriteAuthority{}, model.ErrForbidden
 		}
 		chat = m.Conversation

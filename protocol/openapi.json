@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
-    "version": "1.0.0-draft.13",
-    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。0.14.1 限定群消息仅由当前原生提及或管理员本人引用同群机器人消息触发。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
+    "version": "1.0.0-draft.14",
+    "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。0.14.1 限定群消息仅由当前原生提及或管理员本人引用同群机器人消息触发。0.15.0 在现有接口增加独立群授权和同群回复，见 x-room-grants。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
     {
@@ -145,7 +145,7 @@
         "x-m3": "handler",
         "x-m4": "handler",
         "x-m5": "handler",
-        "description": "按当前绑定逐项核对 name、direction、enabled。完成 M3、M4 和 Phase 2 协商后公布 video 和 quote 的收发能力。voice 仅入站转文字，还要求 Hook 确认 voice_text。缺项或禁用均不可使用。"
+        "description": "按当前绑定逐项核对 name、direction、enabled。完成 M3、M4 和 Phase 2 协商后公布 video 和 quote 的收发能力。voice 仅入站转文字，还要求 Hook 确认 voice_text。授权整个群还须协商 room_grants/receive。缺项或禁用均不可使用。"
       }
     },
     "/contacts": {
@@ -213,7 +213,7 @@
           }
         ],
         "x-m2": "reserved",
-        "description": "仅 wechat-native 客户端。查询不增加人员授权。",
+        "description": "仅 wechat-native 客户端。查询不会授予个人或群权限。",
         "x-m3": "handler",
         "x-m4": "handler",
         "x-m5": "handler"
@@ -358,7 +358,7 @@
             }
           }
         },
-        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话七天内经手机核实的有效入站事件。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。mention 要求已签名的管理员群投递，并按 x-room-mention 协商相应的单人、多人或定时提及能力，禁用离线排队及普通文本回落。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
+        "description": "绑定只放正文。wechat-native 普通回复须携带同一会话七天内经手机核实的有效入站事件。群专属档案只能回复原群事件，不能指定其他目标或使用 delivery。管理员主动发送和例行任务使用 delivery，禁用 reply_to_event_id 和原生引用。mention 要求已签名的管理员群投递，并按 x-room-mention 协商相应的单人、多人或定时提及能力，禁用离线排队及普通文本回落。旧调试证书只能向文件传输助手发送普通内容。每段独立签名、单独受理。媒体须来自同一客户端和绑定。",
         "x-m2": "handler",
         "x-m3": "handler",
         "x-controlled-target-scope": "people.manage",
@@ -633,6 +633,9 @@
           "410": {
             "$ref": "#/components/responses/EventExpired"
           },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
           "503": {
             "$ref": "#/components/responses/Error503"
           }
@@ -656,6 +659,9 @@
           },
           {
             "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/RoomGrants"
           }
         ],
         "description": "M2 产生 action.changed。M3 的独立客户端还可收到 message 和 message.revoked。事件按客户端和当前绑定隔离，从 after=0 或本地持久位置恢复。GET 和 SSE 均不确认消费。",
@@ -1728,7 +1734,8 @@
     "/people": {
       "get": {
         "operationId": "getPeople",
-        "summary": "查询当前绑定的授权人",
+        "summary": "查询当前绑定的个人和群授权",
+        "x-required-client": "wechat-native",
         "x-required-scope": "people.manage",
         "x-m2": "absent",
         "parameters": [
@@ -1745,7 +1752,7 @@
             "$ref": "#/components/parameters/Epoch"
           }
         ],
-        "description": "仅限独立配对的 wechat-native 客户端。名单按人管理，群 ID 不可加入。",
+        "description": "返回当前绑定、个人名单 people 和群名单 rooms。两者分别使用稳定好友 ID 和完整的原生群 ID。授权群的成员不会自动加入个人名单。",
         "responses": {
           "200": {
             "description": "当前绑定的完整授权名单",
@@ -1779,10 +1786,15 @@
       },
       "put": {
         "operationId": "replacePeople",
-        "summary": "完整替换当前绑定的授权人",
+        "summary": "完整替换当前绑定的个人和群授权",
+        "x-required-client": "wechat-native",
+        "x-max-json-bytes": 196608,
         "x-required-scope": "people.manage",
         "x-m2": "absent",
         "parameters": [
+          {
+            "$ref": "#/components/parameters/RoomGrants"
+          },
           {
             "$ref": "#/components/parameters/Ledger"
           },
@@ -1796,7 +1808,7 @@
             "$ref": "#/components/parameters/Epoch"
           }
         ],
-        "description": "仅限独立配对的 wechat-native 客户端。名单按人管理，群 ID 不可加入。须包含完整数组。撤销会取消未许可的发送，并将本人的已保留入站事件改为 message.revoked。已许可的原任务只能继续查回执。",
+        "description": "一次原子替换两个名单。people 必填。已启用群授权时省略 rooms 会返回 422，清空群授权须明确传 rooms=[]。每个数组最多 500 个不同 ID。不得传 null。当前或新名单有群时必须带 X-Wechat-Room-Grants: 1，详见 x-room-grants。授权切换会撤销旧来源事件及其尚未取得发送许可的动作。已许可的原任务只能继续查回执。",
         "requestBody": {
           "required": true,
           "content": {
@@ -1832,6 +1844,9 @@
           },
           "413": {
             "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
           },
           "503": {
             "$ref": "#/components/responses/Error503"
@@ -2288,6 +2303,13 @@
       }
     },
     "parameters": {
+      "RoomGrants": {
+        "name": "X-Wechat-Room-Grants",
+        "in": "header",
+        "required": false,
+        "schema": {"type": "string", "const": "1"},
+        "description": "客户端支持群专属档案的声明。读取含 room_grant 的事件页、替换已有或新启用的群授权时必须提供，缺少时返回 422 unsupported_capability。该请求头不授予任何权限。"
+      },
       "Id": {
         "name": "id",
         "in": "path",
@@ -3094,7 +3116,7 @@
             "disabled_reason"
           ]
         },
-        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。room_mention、room_mention_batch 和 room_mention_cron 仅在在线分身协商后启用 send。owner_dm_direct 和 owner_room_direct 分别表示手机支持核验管理员私聊、群聊来源并主动发送。favorites_owner 的 read 和 send 分别表示支持经管理员签名的收藏查询和写入。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
+        "description": "按名称和方向分别协商。voice 只表示接收入站语音的转写能力，无媒体 MIME 或字节上限。video 和 quote 支持 send 或 receive。room_grants 仅有 receive 方向，表示支持按群接收消息和按原事件回复。room_mention、room_mention_batch 和 room_mention_cron 仅在在线分身协商后启用 send。owner_dm_direct 和 owner_room_direct 分别表示手机支持核验管理员私聊、群聊来源并主动发送。favorites_owner 的 read 和 send 分别表示支持经管理员签名的收藏查询和写入。max_bytes 是对应能力的长度上限，暂存可用容量另行判断。",
         "allOf": [
           {
             "if": {
@@ -3188,6 +3210,24 @@
               "properties": {
                 "direction": {
                   "const": "send"
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "room_grants"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "const": "receive"
                 },
                 "max_bytes": false,
                 "mime_types": false
@@ -3996,6 +4036,11 @@
             "type": "boolean",
             "description": "分身按原生提及列表和当前登录账号核对，不能从正文推断。"
           },
+          "room_grant": {
+            "type": "boolean",
+            "const": true,
+            "description": "守护进程在授权群入账时添加。该群消息仅供群专属档案按成员处理，管理员本人也不例外。不能作为管理员主动发送、收藏或定时任务的来源。"
+          },
           "owner_bot_quote": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,18}$",
@@ -4010,8 +4055,14 @@
             "$ref": "#/components/schemas/QuotedMessage"
           }
         },
-        "description": "仅投递已授权发件人的入站消息。私聊 sender_id 必须等于 conversation.id。群聊每条消息均须原生 @ 机器人，唯一例外是管理员本人引用同群机器人出站消息且手机核实 owner_bot_quote。此前的提及不授权后续消息。引用原件只能用有权取件的外层事件 ID 定位。仅凭 quoted 摘要或其中的 message_id 不能取件。",
+        "description": "仅投递个人或群授权范围内的消息。授权群必须带 room_grant=true，私聊不得携带。私聊 sender_id 必须等于 conversation.id。群聊每条消息均须原生 @ 机器人，唯一例外是管理员本人引用同群机器人出站消息且手机核实 owner_bot_quote。此前的提及不授权后续消息。引用原件只能用有权取件的外层事件 ID 定位。仅凭 quoted 摘要或其中的 message_id 不能取件。",
         "dependentSchemas": {
+          "room_grant": {
+            "properties": {
+              "message_id": {"pattern": "^[1-9][0-9]{0,18}$"},
+              "conversation": {"properties": {"type": {"const": "room"}}}
+            }
+          },
           "quoted_media": {
             "properties": {
               "kind": {"const": "quote"},
@@ -4655,7 +4706,16 @@
         "items": {
           "$ref": "#/components/schemas/PersonId"
         },
-        "description": "当前绑定的全部授权人（含管理员）。空数组清空名单。手机端不存智能体权限。"
+        "description": "当前绑定的全部个人授权（含管理员）。空数组清空个人名单。手机端不存智能体配置。"
+      },
+      "RoomGrantList": {
+        "type": "array",
+        "maxItems": 500,
+        "uniqueItems": true,
+        "items": {
+          "$ref": "#/components/schemas/RoomId"
+        },
+        "description": "当前绑定中所有启用专属档案的群。仅接受完整群 ID，空数组清空群授权。"
       },
       "PeopleUpdate": {
         "type": "object",
@@ -4666,6 +4726,10 @@
         "properties": {
           "people": {
             "$ref": "#/components/schemas/PeopleList"
+          },
+          "rooms": {
+            "$ref": "#/components/schemas/RoomGrantList",
+            "description": "仅当前没有群授权时允许旧客户端省略。新版客户端应始终明确提供完整列表。"
           }
         }
       },
@@ -4674,7 +4738,8 @@
         "additionalProperties": false,
         "required": [
           "binding",
-          "people"
+          "people",
+          "rooms"
         ],
         "properties": {
           "binding": {
@@ -4682,6 +4747,9 @@
           },
           "people": {
             "$ref": "#/components/schemas/PeopleList"
+          },
+          "rooms": {
+            "$ref": "#/components/schemas/RoomGrantList"
           }
         }
       },
@@ -5065,7 +5133,7 @@
         "minLength": 48,
         "maxLength": 48,
         "pattern": "^[a-f0-9]{48}$",
-        "description": "当前绑定、授权和有效期内的管理员私聊或群聊入站事件的外层 event_id。"
+        "description": "当前绑定、授权和有效期内的管理员私聊或未启用专属档案的群聊入站事件的外层 event_id。群专属档案事件不能用作收藏凭据。"
       },
       "FavoriteId": {
         "type": "string",
@@ -5473,7 +5541,7 @@
               "webui",
               "cron"
             ],
-            "description": "webui 表示已认证的 Hermes 默认智能体或持本人专属凭据的标准 MCP。cron 表示由管理员创建并验证执行身份的任务。owner_dm 表示管理员本人的微信私聊。owner_room 表示手机已核验发送者为管理员本人的微信群消息。"
+            "description": "webui 表示已认证的 Hermes 默认智能体或持本人专属凭据的标准 MCP。cron 表示由管理员创建并验证执行身份的任务。owner_dm 表示管理员本人的微信私聊。owner_room 仅限在未启用群专属档案的群内核实为管理员本人的消息。"
           },
           "owner_id": {
             "$ref": "#/components/schemas/PersonId",
@@ -5556,7 +5624,7 @@
             }
           }
         },
-        "description": "仅限 wechat-native 的管理员微信指令、已认证默认智能体及其签名例行任务。只有 owner_dm 和 webui 发给本人或文件传输助手时可省略 confirmation。手机按实际绑定判定是否本人，复核微信群事件的实际发送者并允许目标与来源会话不同。"
+        "description": "仅限 wechat-native 的管理员微信指令、已认证默认智能体及其签名例行任务。只有 owner_dm 和 webui 发给本人或文件传输助手时可省略 confirmation。手机按实际绑定和消息来源复核管理员身份。带 room_grant 的事件不能用于管理员主动投递。"
       },
       "FavoriteAuthority": {
         "oneOf": [
@@ -5864,6 +5932,22 @@
       "window-seconds": 604800,
       "proof": "^[0-9a-f]{64}$"
     }
+  },
+  "x-room-grants": {
+    "since": "0.15.0",
+    "paired-client": "wechat-native",
+    "peer-requires": ["m3", "m4", "phase2", "room_grants"],
+    "capability": {"name": "room_grants", "direction": "receive"},
+    "require-explicit-rooms-when-active": true,
+    "client-header": "X-Wechat-Room-Grants",
+    "event-flag": "data.room_grant",
+    "session-scope": ["binding", "room", "sender"],
+    "triggers": ["verified_native_mention", "owner_bot_quote"],
+    "reply-to": "same_room_event",
+    "requires-friend": false,
+    "allow-personal-fallback": false,
+    "allow-admin-origin": false,
+    "backfill-history": false
   },
   "x-room-mention": {
     "since": "0.10.0",

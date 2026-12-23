@@ -107,6 +107,9 @@ func (s *Service) Capabilities() []model.Capability {
 		if s.current.voiceText {
 			list = append(list, model.Capability{Name: "voice", Direction: "receive"})
 		}
+		if s.current.roomGrants {
+			list = append(list, model.Capability{Name: "room_grants", Direction: "receive"})
+		}
 		if s.current.typings != nil {
 			list = append(list, model.Capability{Name: "typing", Direction: "send"})
 		}
@@ -136,9 +139,32 @@ func (s *Service) signal() {
 
 // Wake an idle worker when a grant starts or an outstanding scan is revoked.
 func (s *Service) ReplacePeople(client string, b model.Binding, people []string) error {
+	return s.ReplaceGrants(client, b, people, nil)
+}
+
+func (s *Service) ReplaceGrants(client string, b model.Binding, people, rooms []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.Store.ReplacePeople(client, b, people); err != nil {
+	if len(rooms) != 0 && (s.current == nil || !s.current.roomGrants || time.Since(s.last) >= 14*time.Second) {
+		// Never block revocation (including a subset) on the Hook being online.
+		_, current, err := s.Store.Grants(client, b)
+		if err != nil {
+			return err
+		}
+		kept := make(map[string]bool, len(current))
+		for _, room := range current {
+			kept[room] = true
+		}
+		for _, room := range rooms {
+			if !kept[room] {
+				if s.current == nil || time.Since(s.last) >= 14*time.Second {
+					return model.ErrOffline
+				}
+				return model.ErrUnsupported
+			}
+		}
+	}
+	if err := s.Store.ReplaceGrants(client, b, people, rooms); err != nil {
 		return err
 	}
 	s.signal()

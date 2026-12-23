@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -61,6 +62,15 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request, client string, 
 		if event.Binding != b {
 			fail(w, 409, "binding_mismatch")
 			return
+		}
+		// A pre-room client would interpret the owner's public @ as a
+		// default-profile command. Reject the page before exposing any data.
+		if event.Type == "message" && !roomAware(r) {
+			var m model.Inbound
+			if json.Unmarshal(event.Data, &m) != nil || m.RoomGrant {
+				backendError(w, model.ErrUnsupported)
+				return
+			}
 		}
 	}
 	if page.Items == nil {

@@ -186,6 +186,11 @@ func (s *Store) initialize() error {
 			}
 			fallthrough
 		case 6:
+			if err := migrateRooms(tx); err != nil {
+				return false, err
+			}
+			fallthrough
+		case 7:
 			if _, err := binding(tx); err != nil {
 				return false, err
 			}
@@ -234,6 +239,9 @@ func (s *Store) bind(installationID, accountID string, force bool) (model.Bindin
 			return b, err
 		}
 		if _, err := tx.Exec("DELETE FROM people WHERE epoch=?", b.Epoch); err != nil {
+			return b, err
+		}
+		if _, err := tx.Exec("DELETE FROM room_grants WHERE epoch=?", b.Epoch); err != nil {
 			return b, err
 		}
 		if _, err := tx.Exec("UPDATE incoming SET local_id=NULL WHERE epoch=? AND local_id IS NOT NULL", b.Epoch); err != nil {

@@ -408,9 +408,45 @@ def _execute(service, actor, body, records):
 
 _FIELDS = {
     "search": {"target"}, "members": {"target", "member"},
+    "room_model": {"target", "model"},
     "send": {"target", "targets", "text", "media", "member", "members", "request_id"},
     "schedule": {"target", "targets", "schedule", "prompt", "name", "request_id"},
 }
+
+
+def _room_model(service, actor, args):
+    """Only a live, private WeChat owner turn can inspect or edit group models."""
+    def guard():
+        if actor.source != "owner_dm" or not favorites._SCOPE.get():
+            raise AccessError("请在管理员微信私聊中管理群模型。")
+        current, live = _context()
+        if (current is not service or live.source != "owner_dm" or live.scope != actor.scope
+                or live.turn != actor.turn):
+            raise AccessError(_DENIED)
+        live.guard(current)
+
+    guard()
+    target = _value(args.get("target", ""), 256, optional=True)
+    if "model" in args and not target:
+        raise Invalid("修改模型需要指定已授权群。")
+    rooms = service.access.room_profiles()
+    guard()
+    if target:
+        if _ROOM_ID.fullmatch(target):
+            rooms = [row for row in rooms if row["room"] == target]
+        else:
+            rooms = [row for row in rooms if target in (row["profile"], row["nickname"])]
+        if not rooms:
+            raise Invalid("未找到对应的已授权群。可不传参数查看已授权群及模型。")
+    if "model" not in args:
+        return {"state": "room_models", "items": rooms, "message": f"查到 {len(rooms)} 个已授权群。"}
+    if len(rooms) != 1:
+        return {"state": "choose", "items": rooms, "message": "存在同名群，请使用完整群 ID 指定目标。"}
+    row = rooms[0]
+    model = service.access.room_model(row["room"], _value(args["model"], 256),
+                                      expected_profile=row["profile"], guard=guard)
+    return {"state": "updated", "room": row["room"], "profile": row["profile"], "model": model,
+            "message": f"已将群智能体 {row['profile']} 的默认模型改为 {model}。"}
 
 
 def _request(service, actor, args, *, preview_only=False, records=None):
@@ -418,6 +454,10 @@ def _request(service, actor, args, *, preview_only=False, records=None):
     action = args.get("action") if isinstance(args, dict) else None
     if not isinstance(action, str) or action not in _FIELDS or set(args) - {"action"} - _FIELDS[action]:
         raise Invalid("不支持的微信操作或参数。")
+    if action == "room_model":
+        if preview_only:
+            raise AccessError(_DENIED)
+        return _room_model(service, actor, args)
     if action in ("search", "members"):
         if action == "search":
             query = _value(args.get("target", ""), 256, optional=True)
@@ -530,7 +570,9 @@ def register_tool(ctx):
                    "AList、UC 等先用相应工具准备本地文件，media 传绝对路径。不同内容可连续调用。"
                    "schedule 按 Hermes 时间表达式创建任务，in 1m 表示一分钟后执行一次，every 1m 表示每分钟执行。"
                    "微信私聊或群聊中省略目标默认投递回原会话。传 targets=[] 仅在运行中按条件选人推送，不自动投递报告。"
-                   "管理员在群里原生 @ 机器人后也可直接发送、跨群发送、原生 @ 和创建任务。本群用 target=current_room。"
+                   "管理员在未开启群智能体的群里也可直接发送、跨群发送、原生 @ 和创建任务。本群用 target=current_room。"
+                   "仅管理员微信私聊中可用 room_model 查看已授权群的档案和模型。要切换模型时传 target 指定群 ID、"
+                   "完整群名或档案名，model 传该群当前供应商的模型 ID。"
                    "重试沿用 request_id，主动再发相同内容可用不同编号。按每个目标的回执报告结果，unknown 不代表成功。")
     string = {"type": "string"}
     strings = {"type": "array", "items": string}
@@ -542,4 +584,4 @@ def register_tool(ctx):
             "properties": {"action": {"type": "string", "enum": list(_FIELDS)},
                            "target": one_or_more, "targets": strings, "member": one_or_more, "members": strings,
                            "text": string, "media": strings, "name": string, "prompt": string, "schedule": string,
-                           "request_id": string}}})
+                           "request_id": string, "model": string}}})

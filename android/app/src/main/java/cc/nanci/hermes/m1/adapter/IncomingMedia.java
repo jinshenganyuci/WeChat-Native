@@ -6,6 +6,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Collections;
+import java.util.Set;
 import org.json.JSONObject;
 
 /** Per-event read lease. The only input to a native lookup is a verified message identity. */
@@ -102,7 +103,7 @@ public final class IncomingMedia implements AutoCloseable {
                 return;
             }
             if (Thread.currentThread().isInterrupted() || !login.valid()
-                    || !NativeDirectory.friend(login.loader, login.user, quote.sender)) {
+                    || !senderAllowed(login.loader, login.user, quote)) {
                 throw new Missing("unavailable");
             }
             NativeInbox.Header current = NativeQuote.quotedMedia(login.loader, login.user, quote,
@@ -142,6 +143,19 @@ public final class IncomingMedia implements AutoCloseable {
                 && previous.chat.equals(current.chat) && previous.sender.equals(current.sender);
     }
 
+    // A fetch is bound to one event in the daemon. The negotiated grant only
+    // applies to that exact outer row, never to a source named by a quote card.
+    static Set<String> fetchRooms(Object grant, String chat) throws Missing {
+        if (grant == null || Boolean.FALSE.equals(grant)) return Collections.emptySet();
+        if (!Boolean.TRUE.equals(grant) || !NativeTarget.room(chat)) throw new Missing("unavailable");
+        return Collections.singleton(chat);
+    }
+
+    static boolean senderAllowed(ClassLoader loader, String self, NativeInbox.Header h) throws Exception {
+        return h.roomGrant ? NativeDirectory.personal(h.sender, self)
+                : NativeDirectory.friend(loader, self, h.sender);
+    }
+
     private static Verified verify(ClassLoader loader, String self, JSONObject task, String kind) throws Exception {
         if (Process.myUid() != 99910355 || Looper.myLooper() == Looper.getMainLooper()
                 || Thread.currentThread().isInterrupted() || !(task.opt("target") instanceof String chat)
@@ -152,11 +166,13 @@ public final class IncomingMedia implements AutoCloseable {
         long local = localId(task.opt("local_id")), server = messageId(task.opt("message_id"));
         long quotedServer = quotedMessageId(task.has("quoted_message_id"), task.opt("quoted_message_id"),
                 chat, server, kind);
+        Set<String> rooms = fetchRooms(task.opt("room_grant"), chat);
         CurrentStore.Login login = new CurrentStore.Login(loader, self);
-        if (!login.valid() || !NativeDirectory.friend(loader, self, sender)) throw new Missing("unavailable");
+        if (!login.valid() || (rooms.isEmpty() && !NativeDirectory.friend(loader, self, sender)))
+            throw new Missing("unavailable");
         Object row = lookup(loader, local, server, chat, sender);
         long type = (int) loader.loadClass(MESSAGE).getMethod("getType").invoke(row);
-        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender);
+        NativeInbox.Header h = new NativeInbox.Header(local, server, chat, type, sender, 0, null, rooms);
         if (quotedServer != 0) {
             if (type != NativeInbox.APP_QUOTE && type != 49) throw new Missing("unavailable");
             NativeInbox.Header source = NativeQuote.quotedMedia(loader, self, h, quotedServer, kind);
@@ -233,7 +249,7 @@ public final class IncomingMedia implements AutoCloseable {
 
     static void recheck(CurrentStore.Login login, NativeInbox.Header h, String kind) throws Exception {
         if (Thread.currentThread().isInterrupted() || !login.valid()
-                || !NativeDirectory.friend(login.loader, login.user, h.sender)
+                || !senderAllowed(login.loader, login.user, h)
                 || NativeInbox.read(login.loader, login.user, h, kind) == null
                 || !login.valid()) throw new Missing("unavailable");
     }

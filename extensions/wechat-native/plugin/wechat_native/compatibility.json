@@ -1,5 +1,5 @@
 {
-  "epoch": 2,
+  "epoch": 3,
   "backward_compatible": true,
-  "migration": "Use the 0.14.0 image and phone build for owner_bot_quote and quoted_media. Existing pairing, SQLite and JSON state stay in place. Older phones retain ordinary mentions and ledger-backed media. Further changes to this contract require an image update."
+  "migration": "Use the 0.15.0 image and matching phone components for room grants. Existing profile claims, account bindings and personal grants stay in place. Revoke room grants before downgrading the image. The phone ledger requires a pre-upgrade backup to downgrade."
 }

@@ -209,6 +209,14 @@ class WebTurnTests(unittest.TestCase):
         paired = self.wechat_history(group=False)
         self.assertEqual(webctx.current(paired), ("local-test", "admission-test", ""))
 
+    def test_pre_group_history_cannot_authorize_native_delivery_after_room_rebinding(self):
+        paired = self.wechat_history()
+        verifier = paired.access.room_session_identity
+        self.assertEqual(webctx.current(paired), ("local-test", "admission-test", self.source.chat_id))
+        verifier.assert_called_once_with("default", self.source.user_id, self.source.chat_id)
+        verifier.return_value = None
+        self.assertIsNone(webctx.current(paired))
+
     def test_wechat_viewer_cannot_borrow_someone_elses_conversation_or_operator_context(self):
         paired = self.wechat_history()
         self.assertIsNone(webctx.current(paired, for_source=SimpleNamespace(**vars(self.source))))

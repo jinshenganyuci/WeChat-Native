@@ -10,10 +10,10 @@ import threading
 from types import SimpleNamespace
 
 from ..compat.native import Platform
-from ..compat.native import BasePlatformAdapter, MessageEvent, SendResult
+from ..compat.native import BasePlatformAdapter, MessageEvent, SendResult, _ExtractedResponse
 from ..compat.native import ProfileRoute
 
-from . import activation, favorites, owner_room, proactive, progress_signals, projects, routines, webctx
+from . import activation, favorites, group_resources, owner_room, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from ..core.progress import ProgressTurn
@@ -21,6 +21,8 @@ from .service import Service, AccessError
 
 log = logging.getLogger("wechat_native")
 _final = ContextVar("wechat_native_final", default=None)
+_GROUP_TOOL = "wechat_group_resources"
+_GROUP_THREAD = "room-"
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,11 @@ class Delivery:
     @property
     def chat(self):
         return self.event["data"]["conversation"]["id"]
+
+    @property
+    def group(self):
+        """Set by the paired daemon and verified by Access, never inferred from a profile name."""
+        return self.event["data"].get("room_grant") is True
 
     def matches(self, source):
         data = self.event["data"]
@@ -110,7 +117,8 @@ class NativeAdapter(BasePlatformAdapter):
         data = ticket.event["data"]
         sender = data["sender_id"]
         profile = ticket.profile
-        if (profile == "default") != ticket.owner:
+        if ((profile == "default") != ticket.owner or ticket.group and (
+                ticket.owner or data["conversation"]["type"] != "room" or not ticket.thread.startswith(_GROUP_THREAD))):
             raise AccessError("智能体归属校验失败")
         async with self._routing:
             multiplexed = bool(runner.config.multiplex_profiles)
@@ -129,7 +137,16 @@ class NativeAdapter(BasePlatformAdapter):
                     raise AccessError("智能体归属校验失败")
             if authority_for_home(runner, home) is None:
                 raise AccessError("智能体尚未就绪")
-            if multiplexed:
+            # Native authority revalidates routes when it receives and
+            # restores an event. Keep this exact route through that turn.
+            # It is scoped to a room, speaker and grant, independent of DMs.
+            route = None
+            if ticket.group:
+                route = ProfileRoute(name=_group_route_name(ticket), platform=self.platform.value,
+                                     user_id=sender, chat_id=ticket.chat, thread_id=ticket.thread,
+                                     profile=profile)
+                runner.config.profile_routes = [route, *runner.config.profile_routes]
+            elif multiplexed:
                 # Only replace the route this adapter owns. Native admission
                 # checks the route again before executing the turn.
                 route_name = "wechat_native:" + hashlib.sha256(sender.encode()).hexdigest()
@@ -138,17 +155,22 @@ class NativeAdapter(BasePlatformAdapter):
                     routes.append(ProfileRoute(name=route_name, platform=self.platform.value,
                                                user_id=sender, profile=profile))
                 runner.config.profile_routes = sorted(routes, key=lambda r: r.specificity, reverse=True)
-            source = self.build_source(chat_id=ticket.chat, user_id=sender,
-                chat_type="dm" if data["conversation"]["type"] == "contact" else "group",
-                message_id=ticket.event["event_id"], thread_id=ticket.thread, role_authorized=True)
-            identity = self._canonicalize(source)
-            if (not identity or identity.multiplexed != multiplexed or identity.runtime_home != home
-                    or identity.runtime_profile != profile or not ticket.matches(source)
-                    or (not multiplexed and (identity.authorization_home != home
-                                             or identity.transport_profile != "default"
-                                             or source.profile is not None))):
-                raise AccessError("智能体归属校验失败")
-            return source
+            try:
+                source = self.build_source(chat_id=ticket.chat, user_id=sender,
+                    chat_type="dm" if data["conversation"]["type"] == "contact" else "group",
+                    message_id=ticket.event["event_id"], thread_id=ticket.thread, role_authorized=True)
+                identity = self._canonicalize(source)
+                if (not identity or identity.multiplexed != multiplexed or identity.runtime_home != home
+                        or identity.runtime_profile != profile or not ticket.matches(source)
+                        or (not multiplexed and (identity.authorization_home != home
+                                                 or identity.transport_profile != "default"
+                                                 or source.profile is not None))):
+                    raise AccessError("智能体归属校验失败")
+                return source
+            except BaseException:
+                if route is not None:
+                    runner.config.profile_routes = [entry for entry in runner.config.profile_routes if entry is not route]
+                raise
 
     async def _dispatch(self, event, token, service, stop):
         # Queue consecutive attachments in the same chat. Hermes' text
@@ -176,18 +198,25 @@ class NativeAdapter(BasePlatformAdapter):
         if stop.is_set() or self.service is not service:
             return
         key = event["event_id"]
+        group_route = None
         try:
             profile, owner = await asyncio.to_thread(service.access.destination, event, token)
             # A new grant gets a new native session even if the same person
             # later reuses the same profile. No credential goes in the event.
             thread = hashlib.sha256(token.partition(".")[0].encode()).hexdigest()[:24]
+            if event["data"].get("room_grant") is True:
+                if owner or profile == "default":
+                    raise AccessError("群授权不能使用管理员身份")
+                # The grant component includes the sender. Keep it in the
+                # thread even if Hermes is configured to share room sessions.
+                thread = _GROUP_THREAD + thread
             ticket = Delivery(event, token, profile, owner, thread, progress=progress)
             progress.set_stage("processing")
 
             def allowed():
                 return not stop.is_set() and self.service is service and service.route(event) == token
 
-            if favorites.is_command(event):
+            if not ticket.group and favorites.is_command(event):
                 if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
                     async with self._fetches:
                         reply = await asyncio.to_thread(favorites.command, service, event, token, live=allowed)
@@ -196,6 +225,8 @@ class NativeAdapter(BasePlatformAdapter):
                         await asyncio.to_thread(service.pump.stage, event, token, reply)
                 return
             source = await self._source(ticket)
+            if ticket.group:
+                group_route = _group_route_name(ticket)
             if not await asyncio.to_thread(allowed):
                 return
 
@@ -231,6 +262,7 @@ class NativeAdapter(BasePlatformAdapter):
             marker = favorites.begin_turn(self, ticket, fields.get('text'))
             room_marker = owner_room.begin(self, ticket)
             observer = progress_signals.begin(self, ticket, progress.set_stage)
+            resources_token = group_resources.begin(self, ticket)
             try:
                 session = self._event_session_key(msg)
                 # The normal platform entry invokes auth, slash commands, the
@@ -246,9 +278,18 @@ class NativeAdapter(BasePlatformAdapter):
                     favorites.end_turn(marker)
                 self._tickets.pop(key, None)
                 proactive.clear_card(ticket)
+                await group_resources.end(resources_token)
         except Exception as exc:
             log.warning("gateway dispatch failed (%s)", type(exc).__name__)
             raise
+        finally:
+            if group_route is not None:
+                async with self._routing:
+                    # Preserve other live rooms, personal routes, and any
+                    # configuration update installed during this turn.
+                    runner.config.profile_routes = [
+                        route for route in runner.config.profile_routes if route.name != group_route
+                    ]
 
     async def on_processing_start(self, event):
         ticket = self._tickets.get(event.message_id)
@@ -257,8 +298,19 @@ class NativeAdapter(BasePlatformAdapter):
 
     async def on_processing_complete(self, event, outcome):
         ticket = self._tickets.get(event.message_id)
-        if ticket and ticket.progress and ticket.matches(event.source):
-            if outcome.value == "failure" and not ticket.progress.final:
+        if ticket and ticket.matches(event.source):
+            succeeded = outcome.value == "success"
+            if (succeeded and ticket.group and not getattr(event, "_wn_group_extract_started", False)
+                    and not getattr(event, "voice_reply_consumed", False) and group_resources.has_parts(ticket)
+                    and self._event_session_key(event) not in self._pending_messages):
+                # A provider may end its turn after a successful resource
+                # call without emitting final text. There is still a reply
+                # to deliver. Do not replay an interrupted or completed send.
+                reply = _group_response("请查收附件。")
+                succeeded = await self._stage_attachments(event, ticket, reply, reply.text_content, quote=True)
+            if not ticket.progress:
+                return
+            if (outcome.value == "failure" or outcome.value == "success" and not succeeded) and not ticket.progress.final:
                 await ticket.progress.failed()
             ticket.progress.sending()
 
@@ -289,9 +341,9 @@ class NativeAdapter(BasePlatformAdapter):
         primary = _get_platform_tools(cfg, "cli")
         if isinstance(configured, list) and "no_mcp" in configured:
             primary = primary - servers
-        excluded = {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL}
+        excluded = {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL, _GROUP_TOOL}
         selected = {name for name in native | primary
-                    if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL)
+                    if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL, _GROUP_TOOL)
                     and not excluded.intersection(resolve_toolset(name))}
         selected.add(proactive.TOOL)
         if not selected & servers:
@@ -299,6 +351,37 @@ class NativeAdapter(BasePlatformAdapter):
             # silently expand to every configured server.
             selected.add("no_mcp")
         return sorted(selected)
+
+    def _group_tools(self, ticket):
+        """Register only the broker, and only inside this live group's registry."""
+        from ..compat.native import hermes_home_key, registry
+
+        profiles = self.service.profiles
+        scope = hermes_home_key(profiles.path(ticket.profile))
+        if (ticket.owner or ticket.profile == "default" or scope != registry.current_scope_key()
+                or scope == hermes_home_key(profiles.path("default"))):
+            return []
+
+        def scoped_register(**spec):
+            if (spec["name"] != _GROUP_TOOL or spec["toolset"] != _GROUP_TOOL
+                    or spec["handler"] is not group_resources._tool or spec.get("override")):
+                raise AccessError("群资源工具注册不匹配")
+            # A nonempty default-platform list excludes real platforms.
+            # Hermes still honors the exact toolset when explicitly selected
+            # for this room and turn.
+            spec["default_platforms"] = ("wechat_native_group_explicit",)
+            registry.register(scope=scope, **spec)
+
+        # Never override an unrelated tool, including a global or per-session
+        # alias. The group pin also checks the final expanded toolset.
+        if registry.get_entry(_GROUP_TOOL) is None:
+            if not profiles.group_mcp(ticket.profile):
+                return []
+            group_resources.register_tool(SimpleNamespace(register_tool=scoped_register))
+        broker = registry.snapshot_registration(_GROUP_TOOL, scope=scope)
+        if broker is None or broker.handler is not group_resources._tool or registry.get_entry(_GROUP_TOOL) is not broker:
+            return []
+        return profiles.group_toolsets(ticket.profile)
 
     def toolsets_for_source(self, source):
         # Gateway treats an exception as "use defaults". A revoked or
@@ -309,6 +392,8 @@ class NativeAdapter(BasePlatformAdapter):
             ticket = self._tickets.get(source.message_id)
             if ticket and ticket.matches(source):
                 if self.service.route(ticket.event) == ticket.token:
+                    if ticket.group:
+                        return self._group_tools(ticket)
                     if not ticket.owner:
                         return self.service.profiles.friend_toolsets(ticket.profile)
                     if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
@@ -386,6 +471,13 @@ class NativeAdapter(BasePlatformAdapter):
             # attachments, so any generated explanation follows that default.
             quote = True if data["conversation"]["type"] == "room" or data["kind"] == "quote" else None
         extracted = getattr(event, "_wn_attachments", None)
+        if ticket.group:
+            # Only private results of this ticket's resource broker can carry
+            # files. Never open a path or fetch a URL emitted by the model.
+            if media or ticket.owner or ticket.profile == "default":
+                return self._refuse()
+            quote = True
+            extracted = _group_response(content) if group_resources.has_parts(ticket) else None
         if media:
             extracted = SimpleNamespace(media_files=[media] + list(getattr(extracted, "media_files", [])),
                                         images=getattr(extracted, "images", []),
@@ -403,9 +495,20 @@ class NativeAdapter(BasePlatformAdapter):
         return SendResult(success=True, message_id=reply_to, raw_response={"queued": True})
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, **kwargs):
+        ticket = self._tickets.get(event.message_id)
+        if _group_event(event, ticket):
+            # The base extractor resolves paths and can stage Docker files
+            # before outbound validation. Bypass it for every group turn.
+            event._wn_attachments = None
+            event._wn_group_extract_started = True
+            if not ticket or not ticket.group or not ticket.matches(event.source):
+                return _group_response("")
+            result = _group_response(response)
+            if not result.text_content and group_resources.has_parts(ticket):
+                result.text_content = "请查收附件。"
+            return result
         result = await super()._extract_response_content(
             response, event, session_key, is_ephemeral_response=is_ephemeral_response, **kwargs)
-        ticket = self._tickets.get(event.message_id)
         event._wn_delivered_files = frozenset()
         if ticket and ticket.matches(event.source) and (favorites.owner_ticket(ticket) or owner_room.eligible(ticket)):
             card = proactive.card(ticket)
@@ -430,6 +533,9 @@ class NativeAdapter(BasePlatformAdapter):
             return await stage_response(self.service, ticket, event, extracted, content, quote=quote)
 
     async def _deliver_attachments(self, event, extracted, metadata, *, anything_sent, record_delivery):
+        ticket = self._tickets.get(event.message_id)
+        if _group_event(event, ticket):
+            return  # Group resource batches are committed with their caption.
         # A caption's send() already staged the entire batch. Never send a
         # second time, including when the first attempt returned an error.
         if not has_media(extracted):
@@ -445,12 +551,28 @@ class NativeAdapter(BasePlatformAdapter):
         return {"name": "WeChat Native", "type": "group" if chat_id.endswith("@chatroom") else "dm"}
 
 
+def _group_event(event, ticket):
+    thread = getattr(event.source, "thread_id", None)
+    return bool(ticket and ticket.group or isinstance(thread, str) and thread.startswith(_GROUP_THREAD))
+
+
+def _group_route_name(ticket):
+    return f"wechat_native:live:{ticket.event['event_id']}"
+
+
+def _group_response(response):
+    """Plain text only. Preserve direct download links as text, with no remote reads."""
+    text = response.replace("MEDIA:", "MEDIA：").strip()
+    return _ExtractedResponse(text_content=text, images=[], media_files=[], local_files=[],
+                              force_document_attachments=False, pre_extract=text)
+
+
 def register(ctx):
     if not activation.configured():
         return
     from ..compat.platform import register_native
     register_native(ctx, name="wechat_native", label="WeChat Native", dashboard_label="WeChat Native",
-        dashboard_description="通过已配对的微信分身收发。群内仅响应已授权用户的原生 @ 或管理员对机器人消息的引用。",
+        dashboard_description="通过已配对的微信分身收发。授权群的成员可原生 @ 机器人，管理员也可引用机器人消息。",
         adapter_factory=NativeAdapter, check_fn=lambda: True, validate_config=activation.configured,
         is_connected=activation.configured, env_enablement_fn=lambda: {"paired": True} if activation.configured() else None,
         trusted_inbound=False, allowlist_suppresses_pairing=True, allow_update_command=False,

@@ -33,6 +33,7 @@ type message struct {
 	After                                          *int64
 	VoiceText                                      bool            `json:"voice_text"`
 	QuotedMedia                                    bool            `json:"quoted_media"`
+	RoomGrants                                     bool            `json:"room_grants"`
 	Text                                           *string         `json:"text"`
 	NextCursor                                     string          `json:"next_cursor"`
 	Favorites                                      bool            `json:"favorites"`
@@ -55,6 +56,7 @@ type peer struct {
 	support     model.HookSupport
 	voiceText   bool
 	quotedMedia bool
+	roomGrants  bool
 	directory   chan *directoryCall
 	fetches     chan *fetchCall
 	fetch       *fetchCall
@@ -209,6 +211,7 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 			p.support.Phase2 = m.Phase2
 			p.voiceText = p.support.Phase2 && m.VoiceText
 			p.quotedMedia = p.support.Phase2 && m.QuotedMedia
+			p.roomGrants = p.support.Phase2 && m.RoomGrants
 			p.support.RoomMention = p.support.Phase2 && m.RoomMention
 			p.support.RoomMentionBatch = p.support.RoomMention && m.RoomMentionBatch
 			if m.Favorites {
@@ -219,8 +222,8 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	s.power = "unverified"
 	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
 	return reply{"op": "bound", "binding": b, "phase2": p.support.Phase2, "voice_text": p.voiceText,
-		"quoted_media": p.quotedMedia,
-		"favorites":    p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
+		"quoted_media": p.quotedMedia, "room_grants": p.roomGrants,
+		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
 		"room_mention": p.support.RoomMention, "room_mention_batch": p.support.RoomMentionBatch}, nil
 }
 

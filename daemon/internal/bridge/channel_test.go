@@ -146,6 +146,7 @@ type hookResponse struct {
 	Content                               model.Content
 	After                                 json.RawMessage
 	People                                []string
+	Rooms                                 []string
 	Room, Q                               string
 	Limit                                 int
 	Controlled                            bool
@@ -158,6 +159,8 @@ type hookResponse struct {
 	Phase2                                bool
 	VoiceText                             bool                  `json:"voice_text"`
 	QuotedMedia                           bool                  `json:"quoted_media"`
+	RoomGrant                             bool                  `json:"room_grant"`
+	RoomGrants                            bool                  `json:"room_grants"`
 	QuoteMessageID                        string                `json:"quote_message_id"`
 	Favorites                             bool                  `json:"favorites"`
 	Typing                                bool                  `json:"typing"`

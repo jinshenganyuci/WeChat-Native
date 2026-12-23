@@ -67,7 +67,10 @@ def _wechat_origin(source, service):
     if service is None:
         from .service import Service
         service = Service()
-    identity = service.access.room_session_identity("default")
+    # A formerly private owner session cannot recover its native privileges
+    # after the room has switched to a dedicated public profile.
+    identity = (service.access.room_session_identity("default", source.user_id, source.chat_id)
+                if source.chat_type == "group" else service.access.room_session_identity("default"))
     if not identity or (source.user_id, source.thread_id) != identity:
         return None
     if source.chat_type == "dm" and source.chat_id == source.user_id:

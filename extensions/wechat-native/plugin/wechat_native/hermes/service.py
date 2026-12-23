@@ -41,12 +41,20 @@ class Service:
         self.pump = None
 
     def route(self, event):
-        return self.access.route(event, owner_only=not self.friends_enabled)
+        # A room grant is an independent admission, not a personal exception.
+        # Access verifies this phone marker against the live room binding.
+        data = event.get("data")
+        group = isinstance(data, dict) and data.get("room_grant") is True
+        return self.access.route(event, owner_only=not self.friends_enabled and not group)
 
     def receive(self, event, token, dispatch):
         if not token or self.route(event) != token:
             return None
         data = event["data"]
+        if data.get("room_grant") is True:
+            # Including the owner. No operator slash, favorite or provisioning
+            # command may execute in a public group's context.
+            return dispatch(event, token)
         if (data["kind"] == "text"
                 and _VOICE_COMMAND.match(_COMMAND_REFERENCES.sub("", data["text"].lstrip()).lstrip())):
             return _VOICE_REPLY

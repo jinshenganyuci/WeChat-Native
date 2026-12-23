@@ -19,8 +19,12 @@ type directoryReader interface {
 }
 
 type peopleManager interface {
-	People(client string, b model.Binding) ([]string, error)
-	ReplacePeople(client string, b model.Binding, people []string) error
+	Grants(client string, b model.Binding) ([]string, []string, error)
+	ReplaceGrants(client string, b model.Binding, people, rooms []string) error
+}
+
+func roomAware(r *http.Request) bool {
+	return single(r.Header, "X-Wechat-Room-Grants") == "1"
 }
 
 func validSearchValue(s string) bool {
@@ -98,14 +102,17 @@ func (h *handler) people(w http.ResponseWriter, r *http.Request, client string, 
 	if r.Method == http.MethodPut {
 		var body struct {
 			People []string `json:"people"`
+			Rooms  []string `json:"rooms"`
 		}
-		if err := DecodeJSON(w, r, &body); err != nil {
+		// Two independent lists of up to 500 IDs exceed the ordinary 64 KiB
+		// control limit when IDs use their full supported length.
+		if err := decodeLimitedJSON(w, r, &body, 192<<10); err != nil {
 			decodeError(w, err)
 			return
 		}
 		// Only an explicit empty array clears every grant. Never treat a
 		// missing field, null or partially decoded list as a revocation.
-		if body.People == nil || len(body.People) > 500 {
+		if body.People == nil || len(body.People) > 500 || len(body.Rooms) > 500 {
 			fail(w, 400, "invalid_request")
 			return
 		}
@@ -117,12 +124,28 @@ func (h *handler) people(w http.ResponseWriter, r *http.Request, client string, 
 			}
 			seen[id] = true
 		}
-		if err := manager.ReplacePeople(client, b, body.People); err != nil {
+		for _, room := range body.Rooms {
+			if !model.ValidRoom(room) || seen[room] {
+				fail(w, 400, "invalid_request")
+				return
+			}
+			seen[room] = true
+		}
+		if !roomAware(r) {
+			if len(body.Rooms) != 0 {
+				backendError(w, model.ErrUnsupported)
+				return
+			}
+			// A legacy PUT must never revoke room isolation. The ledger
+			// checks this inside the same transaction as the write.
+			body.Rooms = nil
+		}
+		if err := manager.ReplaceGrants(client, b, body.People, body.Rooms); err != nil {
 			backendError(w, err)
 			return
 		}
 	}
-	people, err := manager.People(client, b)
+	people, rooms, err := manager.Grants(client, b)
 	if err != nil {
 		backendError(w, err)
 		return
@@ -130,5 +153,8 @@ func (h *handler) people(w http.ResponseWriter, r *http.Request, client string, 
 	if people == nil {
 		people = []string{}
 	}
-	writeJSON(w, 200, map[string]any{"binding": b, "people": people})
+	if rooms == nil {
+		rooms = []string{}
+	}
+	writeJSON(w, 200, map[string]any{"binding": b, "people": people, "rooms": rooms})
 }

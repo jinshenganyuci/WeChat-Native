@@ -15,7 +15,7 @@ type directoryBackend struct {
 	page            model.DirectoryPage
 	room, q, cursor string
 	limit           int
-	people          []string
+	people, rooms   []string
 }
 
 func (d *directoryBackend) Directory(ctx context.Context, client string, b model.Binding, room, q, cursor string, limit int) (model.DirectoryPage, error) {
@@ -27,21 +27,24 @@ func (d *directoryBackend) Directory(ctx context.Context, client string, b model
 	return d.page, d.err
 }
 
-func (d *directoryBackend) People(client string, b model.Binding) ([]string, error) {
+func (d *directoryBackend) Grants(client string, b model.Binding) ([]string, []string, error) {
 	if b != binding || client != model.NativeClient {
-		return nil, model.ErrBinding
+		return nil, nil, model.ErrBinding
 	}
 	d.calls = append(d.calls, "get")
-	return d.people, d.err
+	return d.people, d.rooms, d.err
 }
 
-func (d *directoryBackend) ReplacePeople(client string, b model.Binding, ids []string) error {
+func (d *directoryBackend) ReplaceGrants(client string, b model.Binding, ids, rooms []string) error {
 	if b != binding || client != model.NativeClient {
 		return model.ErrBinding
 	}
 	d.calls = append(d.calls, "replace")
+	if rooms == nil && len(d.rooms) != 0 {
+		return model.ErrUnsupported
+	}
 	if d.err == nil {
-		d.people = ids
+		d.people, d.rooms = ids, rooms
 	}
 	return d.err
 }

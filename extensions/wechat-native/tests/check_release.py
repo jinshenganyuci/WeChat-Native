@@ -46,7 +46,8 @@ assert set(mounts) == {
     '/opt/hermes/cron/jobs.py', '/opt/hermes/cron/job_definition.py',
     '/opt/hermes/cron/scheduler.py', '/opt/hermes/cron/scheduler_prompt.py',
     '/opt/hermes/cron/scheduler_delivery.py', '/opt/hermes/hermes_cli/web_server_cron.py',
-    '/opt/hermes/gateway/session_recovery.py', '/opt/hermes/tui_gateway/methods_projects.py',
+    '/opt/hermes/gateway/session_recovery.py', '/opt/hermes/gateway/run_turn.py', '/opt/hermes/gateway/session_execution.py',
+    '/opt/hermes/tui_gateway/methods_projects.py',
 }
 for path in (extension / 'plugin/wechat_native').rglob('*'):
     if path.is_file() and '__pycache__' not in path.parts:

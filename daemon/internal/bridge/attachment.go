@@ -88,7 +88,7 @@ func (s *Service) fetch(ctx context.Context, client string, b model.Binding, eve
 	if p.fetches == nil {
 		return empty, model.ErrOffline
 	}
-	if src.QuotedMedia && !p.quotedMedia {
+	if (src.QuotedMedia && !p.quotedMedia) || (src.RoomGrant && !p.roomGrants) {
 		return empty, model.ErrUnsupported
 	}
 	if !p.support.Phase2 && model.RequiresPhase2(src.Kind) {
@@ -172,6 +172,9 @@ func (p *peer) requestFetch(call *fetchCall) reply {
 		"local_id":       src.LocalID, "message_id": src.MessageID, "target": src.Conversation.ID, "sender_id": src.SenderID}
 	if src.QuotedMedia {
 		request["quoted_message_id"] = src.Quoted.MessageID
+	}
+	if src.RoomGrant {
+		request["room_grant"] = true
 	}
 	return request
 }

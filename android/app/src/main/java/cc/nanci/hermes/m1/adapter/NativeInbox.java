@@ -6,9 +6,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -47,6 +49,19 @@ public final class NativeInbox {
 
     private NativeInbox() {}
 
+    // The two namespaces stay disjoint. In particular, never turn a room
+    // membership into a private sender grant or coerce JSON numbers to IDs.
+    public static Set<String> grants(int count, IntFunction<Object> value, boolean room) throws IOException {
+        if (count < 0 || count > 500) throw new IOException("inbox_grants");
+        Set<String> ids = new HashSet<>();
+        for (int i = 0; i < count; ++i) {
+            if (!(value.apply(i) instanceof String id)
+                    || !(room ? NativeTarget.room(id) : NativeTarget.person(id)) || !ids.add(id))
+                throw new IOException("inbox_grants");
+        }
+        return Collections.unmodifiableSet(ids);
+    }
+
     /** -1 means establish a baseline. 0 is a valid checkpoint for an initially empty inbox. */
     public static JSONObject poll(ClassLoader loader, String self, Set<String> people, long after)
             throws Exception {
@@ -60,11 +75,17 @@ public final class NativeInbox {
 
     public static JSONObject poll(ClassLoader loader, String self, Set<String> people, long after,
                                   boolean phase2, boolean voiceText, String ownerId) throws Exception {
-        if (after < -1 || !NativeTarget.person(self) || people == null || people.size() > 500)
+        return poll(loader, self, people, Collections.emptySet(), after, phase2, voiceText, ownerId);
+    }
+
+    public static JSONObject poll(ClassLoader loader, String self, Set<String> people, Set<String> rooms,
+                                  long after, boolean phase2, boolean voiceText, String ownerId) throws Exception {
+        if (after < -1 || !NativeTarget.person(self) || people == null || people.size() > 500
+                || rooms == null || rooms.size() > 500)
             throw new IOException("inbox_arguments");
         JSONArray items = new JSONArray();
         long checkpoint = after;
-        if (baselineOnly(after, people)) {
+        if (baselineOnly(after, people, rooms)) {
             long high = CurrentStore.read(loader, self, HIGH_WATER, new String[0], rows -> {
                 if (!rows.next()) throw new IOException("inbox_watermark");
                 return rows.number(0);
@@ -77,7 +98,7 @@ public final class NativeInbox {
                         List<Header> batch = new ArrayList<>();
                         while (rows.next()) {
                             batch.add(new Header(rows.number(0), rows.number(1), rows.text(2),
-                                    rows.number(3), rows.text(4), rows.number(5), owner));
+                                    rows.number(3), rows.text(4), rows.number(5), owner, rooms));
                         }
                         return batch;
                     });
@@ -85,22 +106,17 @@ public final class NativeInbox {
             int used = 0;
             for (Header h : headers) {
                 if (h.local <= checkpoint) throw new IOException("inbox_order");
-                if (h.candidate(self, people)) {
-                    if (!friends.containsKey(h.sender)) {
-                        friends.put(h.sender, NativeDirectory.friend(loader, self, h.sender));
-                    }
-                    if (Boolean.TRUE.equals(friends.get(h.sender))) {
-                        String kind = h.kind();
-                        if (kind == null) kind = IncomingMedia.classify(loader, self, h);
-                        JSONObject event = supported(kind, phase2, voiceText) ? read(loader, self, h, kind) : null;
-                        if (event != null && "quote".equals(kind)) event = quote(loader, self, h, event);
-                        if (event != null) {
-                            int length = event.toString().getBytes(StandardCharsets.UTF_8).length + 1;
-                            if (length > MAX_BYTES) throw new IOException("inbox_size");
-                            if (used + length > MAX_BYTES) break; // Retry this row in the next batch.
-                            used += length;
-                            items.put(event);
-                        }
+                if (h.admitted(loader, self, people, friends)) {
+                    String kind = h.kind();
+                    if (kind == null) kind = IncomingMedia.classify(loader, self, h);
+                    JSONObject event = supported(kind, phase2, voiceText) ? read(loader, self, h, kind) : null;
+                    if (event != null && "quote".equals(kind)) event = quote(loader, self, h, event);
+                    if (event != null) {
+                        int length = event.toString().getBytes(StandardCharsets.UTF_8).length + 1;
+                        if (length > MAX_BYTES) throw new IOException("inbox_size");
+                        if (used + length > MAX_BYTES) break; // Retry this row in the next batch.
+                        used += length;
+                        items.put(event);
                     }
                 }
                 checkpoint = h.local;
@@ -116,7 +132,11 @@ public final class NativeInbox {
     }
 
     static boolean baselineOnly(long after, Set<String> people) {
-        return after == -1 || people.isEmpty();
+        return baselineOnly(after, people, Collections.emptySet());
+    }
+
+    static boolean baselineOnly(long after, Set<String> people, Set<String> rooms) {
+        return after == -1 || (people.isEmpty() && rooms.isEmpty());
     }
 
     static long baseline(long after, long high) {
@@ -215,7 +235,7 @@ public final class NativeInbox {
         final String chat, sender;
         final boolean room;
         final long created;
-        final boolean owner;
+        final boolean owner, roomGrant;
 
         Header(long local, long server, String chat, long incomingType, String prefix) {
             this(local, server, chat, incomingType, prefix, 0, null);
@@ -223,6 +243,11 @@ public final class NativeInbox {
 
         Header(long local, long server, String chat, long incomingType, String prefix, long created,
                String ownerId) {
+            this(local, server, chat, incomingType, prefix, created, ownerId, Collections.emptySet());
+        }
+
+        Header(long local, long server, String chat, long incomingType, String prefix, long created,
+               String ownerId, Set<String> rooms) {
             this.local = local;
             this.server = server;
             this.chat = chat;
@@ -231,6 +256,7 @@ public final class NativeInbox {
             sender = room ? prefix : chat;
             this.created = created;
             owner = room && ownerId != null && ownerId.equals(sender);
+            roomGrant = room && rooms.contains(chat);
         }
 
         boolean allowed(String self, Set<String> people) {
@@ -239,7 +265,18 @@ public final class NativeInbox {
 
         boolean candidate(String self, Set<String> people) {
             return local > 0 && server > 0 && (kind() != null || type == 47 || type == 49)
-                    && NativeDirectory.personal(sender, self) && people.contains(sender);
+                    && NativeDirectory.personal(sender, self) && (roomGrant || people.contains(sender));
+        }
+
+        // The native incoming row identifies this sender in this room. Do not
+        // look up or cache friendship for a room grant, even for the owner.
+        // read() still verifies the exact row, prefix and current native @.
+        boolean admitted(ClassLoader loader, String self, Set<String> people, Map<String, Boolean> friends)
+                throws Exception {
+            if (!candidate(self, people)) return false;
+            if (roomGrant) return true;
+            if (!friends.containsKey(sender)) friends.put(sender, NativeDirectory.friend(loader, self, sender));
+            return Boolean.TRUE.equals(friends.get(sender));
         }
 
         String kind() {

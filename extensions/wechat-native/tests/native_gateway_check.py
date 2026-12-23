@@ -31,7 +31,12 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 
-MODELS = {"admin": "fixture-owner", "alice": "fixture-friend"}
+MODELS = {"admin": "fixture-owner", "alice": "fixture-friend", "group": "fixture-group"}
+GROUP_NEXT_MODEL = "fixture-group-economy"
+GROUP_SOUL = "WENATIVE_PUBLIC_GROUP_SOUL"
+GROUP_RESOURCE = "请把 AList 访客目录的 test.txt 发到本群"
+GROUP_MODEL_REQUEST = "请把这个授权群切到更便宜的模型 fixture-group-economy"
+GROUP_TOOL = "wechat_group_resources"
 MARKER = re.compile(r"WXCHECK_[A-Z]+_[0-9]+")
 KEY_ENV = "HERMES_CUSTOM_FIXTURE_API_KEY"
 PLATFORM = "wechat_native"
@@ -390,6 +395,8 @@ def model_endpoint(key, media, model_holds):
             # independent memory and model settings identify the actual route.
             owners = [person for person in MODELS if any(
                 f"PRIVATE_MEMORY_{person}" in str(m.get("content")) for m in messages)]
+            if any(GROUP_SOUL in str(m.get("content")) for m in messages):
+                owners.append("group")
             if len(owners) > 1:
                 return self.send_error(400, "Private profile memories were combined")
             sender = owners[0] if owners else None
@@ -401,7 +408,9 @@ def model_endpoint(key, media, model_holds):
             else:
                 calls.append((model, sender, markers, str(messages), frozenset(tools),
                               data.get("service_tier"), users[-1]))
-            if model not in MODELS.values() or (primary and model != MODELS[sender]):
+            allowed_models = ({MODELS["group"], GROUP_NEXT_MODEL} if sender == "group" else
+                              {MODELS[sender]} if primary else {*MODELS.values(), GROUP_NEXT_MODEL})
+            if model not in allowed_models:
                 return self.send_error(400, "Wrong model for the active profile")
             reply = f"{model} received {markers[-1]}" if markers else "auxiliary response"
             if primary:
@@ -413,7 +422,19 @@ def model_endpoint(key, media, model_holds):
                         return self.send_error(503, "Fixture timed out waiting for progress assertion")
                     reply = PROGRESS_RESPONSE + progress_prompt
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
-            if primary and (plan := next((p for prompt, p in GUI_PLANS.items() if prompt in last), None)):
+            if sender == "group" and GROUP_RESOURCE in last:
+                drive_steps(choice, messages, tools, "group_download", [
+                    (GROUP_TOOL, {"server": "alist_guest", "tool": "fs_download_url",
+                                  "arguments": {"path": "/test.txt"}}, "test.txt"),
+                ], "请查收群文件。")
+            elif primary and GROUP_MODEL_REQUEST in last:
+                drive_steps(choice, messages, tools, "group_model_change", [
+                    (SEND_TOOL, {"action": "room_model", "target": SOURCE_ROOM,
+                                 "model": GROUP_NEXT_MODEL}, '"state": "updated"'),
+                ], "GROUP_MODEL_UPDATED")
+            elif sender == "group" and "WXCHECK_OUTBOUND_1" in last:
+                choice["message"]["content"] = f"不可代发\nMEDIA:{media['file'].path}\n![a](https://example.invalid/a.png)"
+            elif primary and (plan := next((p for prompt, p in GUI_PLANS.items() if prompt in last), None)):
                 drive_steps(choice, messages, tools, plan[0], plan[1], "GUI_STEPS_OK")
             elif primary and last.endswith(ROOM_REQUEST):
                 choice["message"]["content"] = ROOM_CLARIFY
@@ -1533,6 +1554,157 @@ async def exercise_progress(turn, phone, progress, model_holds):
         progress.save(disabled)
 
 
+async def exercise_room_agent(turn, runner, phone, service, calls):
+    """A public room must not share the owner's model, privileges or sessions."""
+    from email.message import Message
+    from hermes_cli.config import read_user_config_raw
+    from wechat_native.hermes import group_settings, group_transport
+
+    access = service.access
+    reply = await turn("admin", "/群授权 " + SOURCE_ROOM)
+    assert "已授权群" in reply and phone.rooms == [SOURCE_ROOM], reply
+    grant, = access.state()["rooms"]
+    name = grant["profile"]
+    group_home = service.profiles.path(name)
+    assert name.startswith("group-") and name in reply
+    assert MODELS["group"] in await turn("admin", f"/群模型 {SOURCE_ROOM} {MODELS['group']}")
+    cfg = read_user_config_raw(group_home / "config.yaml")
+    assert not cfg["memory"]["memory_enabled"] and not cfg["memory"]["user_profile_enabled"]
+    assert not cfg.get("mcp_servers") and not cfg.get("wechat_group_mcp")
+    (group_home / "SOUL.md").write_text(GROUP_SOUL + "\n")
+    with open_projects(group_home) as (projects, conn, scope):
+        project, = [p for p in projects.list_projects(conn, **scope) if p.name.startswith("微信 · ")]
+        assert not project.folders and not project.primary_path
+    owner_actions = len(phone.deliveries), len(phone.favorite_queries), len(phone.favorite_adds)
+
+    async def addressed(sender, marker, history=(), *, mention=True, quoted=None, owner_bot_quote=None,
+                        quoted_media=False, prefix="", model=MODELS["group"]):
+        start = len(calls)
+        answer = await turn(sender, prefix + marker, room=True, mention=mention, quoted=quoted,
+                            owner_bot_quote=owner_bot_quote, quoted_media=quoted_media)
+        assert f"{model} received {marker}" in answer, (marker, answer[:120])
+        selected, = [c for c in calls[start:] if marker in c[2]]
+        assert selected[:3] == (model, "group", [*history, marker]), selected[:3]
+        assert not selected[4] and "PRIVATE_MEMORY_" not in selected[3], (marker, selected[4])
+        assert phone.posts[-1][1]["content"]["type"] == "quote"
+        return selected
+
+    # Alice has a personal grant, admin the owner grant. Both must be
+    # routed to the room exactly like a stranger with no other grant.
+    await addressed("admin", "WXCHECK_PUBLIC_1")
+    await addressed("alice", "WXCHECK_PUBLIC_2")
+    await addressed("stranger", "WXCHECK_PUBLIC_3")
+    await turn("stranger", "不是对机器人说的", room=True, ignored=True)
+    await turn("admin", "普通群聊", room=True, ignored=True)
+    await turn("stranger", "不是好友的私聊", ignored=True)
+    quote = dict(message_id="778899", available=True, kind="text", text="历史回复")
+    await turn("stranger", "不能冒充管理员", room=True, quoted=quote,
+               owner_bot_quote=quote["message_id"], ignored=True)
+    await addressed("admin", "WXCHECK_PUBLIC_4", ["WXCHECK_PUBLIC_1"], mention=False,
+                    quoted=quote, owner_bot_quote=quote["message_id"])
+    caller = await addressed("stranger", "WXCHECK_PUBLIC_5", ["WXCHECK_PUBLIC_3"],
+                              prefix="/new @file:/etc/hosts @url:https://example.invalid/ ")
+    assert "@file:" not in str(caller[-1]) and "@url:" not in str(caller[-1])
+    phone.incoming["773322"] = "file"
+    file_quote = dict(message_id="773322", available=True, kind="file")
+    await turn("stranger", "不触发下载", room=True, quoted=file_quote, ignored=True)
+    initial = len(phone.quote_fetches)
+    caller = await addressed("stranger", "WXCHECK_PUBLIC_6", ["WXCHECK_PUBLIC_3", "WXCHECK_PUBLIC_5"],
+                              quoted=file_quote, quoted_media=True)
+    assert len(phone.quote_fetches) == initial + 1 and "1789" in caller[3]
+    uploads = len(phone.uploads)
+    reply = await turn("admin", "WXCHECK_OUTBOUND_1", room=True, mention=True)
+    assert "不可代发" in reply and len(phone.uploads) == uploads
+
+    authority = runner.session_authorities.for_home(group_home)
+    assert authority is not None and authority is not runner.session_authorities.launch
+    sessions = {}
+    for sid, body in rows(group_home / "state.db", "SELECT session_id,content FROM messages WHERE role='user'"):
+        for marker in MARKER.findall(str(body)):
+            sessions[marker] = sid
+    assert len(set(sessions.values())) == 3, sessions
+    assert sessions["WXCHECK_PUBLIC_1"] == sessions["WXCHECK_PUBLIC_4"] == sessions["WXCHECK_OUTBOUND_1"]
+    assert sessions["WXCHECK_PUBLIC_3"] == sessions["WXCHECK_PUBLIC_5"] == sessions["WXCHECK_PUBLIC_6"]
+    for sid in set(sessions.values()):
+        row = authority.persistence.sessions.get(sid)
+        assert row.project_id == project.id and row.chat_id == SOURCE_ROOM
+        assert (row.user_id, row.thread_id) == access.room_session_identity(name, row.user_id, row.chat_id)
+
+    # Only the remote HTTP peer is stubbed. The real resource tool, per-room
+    # approval, MCP framing, stream validation, spool, outbox and receipts run.
+    base = "http://10.254.254.88:5248"
+    content = b"test data for this public room only\n"
+    group_settings.configure(access, SOURCE_ROOM, name, server="alist_guest", url=base + "/mcp",
+                             token="", ca="", protocol="", download_origins=[], fingerprint="")
+    permission, = access.room_permissions(SOURCE_ROOM, name)["mcp"]
+    assert permission["eligible"] and not permission["approved"]
+    await addressed("alice", "WXCHECK_PENDING_1", ["WXCHECK_PUBLIC_2"])
+    approval = (permission["name"], permission["fingerprint"])
+    access.room_permissions(SOURCE_ROOM, name, approval=(*approval, True))
+    requested = []
+
+    @contextmanager
+    def resource_peer(entry, url, ip, *, public=False, body=None, headers=None, **_):
+        assert not public and str(ip) == "10.254.254.88" and "Authorization" not in headers
+        if url.path == "/d/test.txt":
+            assert body is None
+            requested.append("download")
+            data, mime = content, "text/plain"
+        else:
+            assert url.path == "/mcp"
+            request = json.loads(body)
+            if request["method"] == "initialize":
+                result = {"protocolVersion": request["params"]["protocolVersion"]}
+            elif request["method"] == "notifications/initialized":
+                result = {}
+            else:
+                assert request["method"] == "tools/call" and request["params"]["arguments"] == {"path": "/test.txt"}
+                operation = request["params"]["name"]
+                requested.append(operation)
+                response = {"fs_get": {"name": "test.txt", "is_dir": False, "size": len(content)},
+                            "fs_download_url": {"raw_url": base + "/d/test.txt"}}[operation]
+                result = {"structuredContent": response}
+            data = json.dumps(dict(jsonrpc="2.0", id=request.get("id"), result=result)).encode()
+            mime = "application/json"
+        response = io.BytesIO(data)
+        response.headers = Message()
+        response.headers["Content-Type"] = mime
+        response.headers["Content-Length"] = str(len(data))
+        response.status = 200
+        yield response
+
+    with patch.object(group_transport, "_request", resource_peer):
+        answer = await turn("stranger", GROUP_RESOURCE, room=True, mention=True)
+    assert "请查收群文件" in answer, answer[:400]
+    assert requested == ["fs_get", "fs_download_url", "download"], requested
+    assert [upload for _, upload in phone.uploads[uploads:]] == [("file", "test.txt", content)]
+    assert [req["content"]["type"] for _, req in phone.posts[-2:]] == ["quote", "file"]
+    assert owner_actions == (len(phone.deliveries), len(phone.favorite_queries), len(phone.favorite_adds))
+    access.room_permissions(SOURCE_ROOM, name, approval=(*approval, False))
+    await addressed("alice", "WXCHECK_PENDING_2", ["WXCHECK_PUBLIC_2", "WXCHECK_PENDING_1"])
+
+    # The owner gets the ordinary model-management tool in a private DM.
+    # The very same owner and wording in this public group cannot change it.
+    first = len(calls)
+    assert "TOOL_MISSING_" + SEND_TOOL in await turn("admin", GROUP_MODEL_REQUEST, room=True, mention=True)
+    assert calls[first:] and all(c[1] == "group" and SEND_TOOL not in c[4] for c in calls[first:])
+    assert access.state()["rooms"][0]["model"] == MODELS["group"]
+    first = len(calls)
+    assert await turn("admin", GROUP_MODEL_REQUEST) == "GROUP_MODEL_UPDATED"
+    assert calls[first:] and all(c[1] == "admin" for c in calls[first:])
+    assert access.state()["rooms"][0]["model"] == GROUP_NEXT_MODEL
+    await addressed("alice", "WXCHECK_MODEL_1", ["WXCHECK_PUBLIC_2", "WXCHECK_PENDING_1", "WXCHECK_PENDING_2"],
+                    model=GROUP_NEXT_MODEL)
+    hits = [sid for sid, body in rows(group_home / "state.db", "SELECT session_id,content FROM messages WHERE role='user'")
+            if "WXCHECK_MODEL_1" in str(body)]
+    assert set(hits) == {sessions["WXCHECK_PUBLIC_2"]}, hits
+
+    assert "已撤销群授权" in await turn("admin", "/群撤销 " + SOURCE_ROOM)
+    assert not phone.rooms
+    await turn("stranger", "WXCHECK_PUBLIC_7", room=True, mention=True, ignored=True)
+    print("PASS public group owner, friend, stranger, sender isolation, project, quote, approved guest MCP file, model switch and revoke")
+
+
 async def exercise(runner, phone, service, home, state, url, key, calls, progress, model_holds):
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
@@ -1712,6 +1884,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
     await exercise_room_routines(turn, runner, phone, service, calls, friend)
     await exercise_progress(turn, phone, progress, model_holds)
+    await exercise_room_agent(turn, runner, phone, service, calls)
     assert "已撤销" in await turn("admin", "/撤销 alice")
     await turn("alice", "WXCHECK_REVOKED_1", ignored=True)
     await turn("alice", "gif", attachment=True, ignored=True)
@@ -1805,6 +1978,10 @@ async def run(home, state, url, key, calls, media, model_holds):
             self.transcript = TranscriptLink(self).transcript
 
         def add(self, *args, **kwargs):
+            if kwargs.get("conversation", {}).get("id") in getattr(self, "rooms", ()):
+                kwargs["room_grant"] = True
+                if not kwargs.get("message_id", "").isdigit():
+                    kwargs["message_id"] = str(9000000 + len(self.events))
             event = super().add(*args, **kwargs)
             if event["data"]["kind"] == "text" or event["data"]["conversation"]["type"] == "room":
                 event["event_id"] = f"{event['seq']:048x}"

@@ -118,6 +118,13 @@ def _people(ids):
     return ids
 
 
+def _rooms(ids):
+    _require(isinstance(ids, list) and len(ids) <= 500
+             and all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", x) for x in ids)
+             and len(set(ids)) == len(ids), "invalid_rooms")
+    return ids
+
+
 def _valid_mention(room, member, text, *, assembled=False):
     """Check the native payload, never the language used to request it."""
     from .access import _person
@@ -255,7 +262,8 @@ class Phone:
                 fields["Content-Type"] = "application/json"
                 body = json.dumps(body, ensure_ascii=False, allow_nan=False,
                                   separators=(",", ":")).encode("utf-8")
-                _require(len(body) <= 65536, "request_too_large")
+                limit = 196608 if (method, path) == ("PUT", "people") else 65536
+                _require(len(body) <= limit, "request_too_large")
             # Bypass environment proxies and redirects. Only the pairing CA is loaded.
             with closing(http.client.HTTPSConnection(self._host, self._port, context=self._ctx,
                                                      timeout=20 if stream else timeout)) as conn:
@@ -315,6 +323,7 @@ class Phone:
     def require_capability(self, kind: str, direction: str, **limits) -> dict:
         """Negotiate each action against the current binding and Hook connection."""
         _require((kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"))
+                 or (kind == "room_grants" and direction == "receive")
                  or (kind == "favorites_owner" and direction in ("read", "send"))
                  or (kind in ("room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct",
                               "owner_room_direct")
@@ -409,7 +418,7 @@ class Phone:
 
     def page(self, after: int, limit: int = 50) -> dict:
         _require(_seq(after) and type(limit) is int and 1 <= limit <= 200, "invalid_page")
-        obj = self._json("GET", f"events?after={after}&limit={limit}")
+        obj = self._json("GET", f"events?after={after}&limit={limit}", headers={"X-Wechat-Room-Grants": "1"})
         items = obj.get("items")
         _require(isinstance(items, list) and len(items) <= limit)
         for seq, event in enumerate(items, after + 1):
@@ -480,10 +489,19 @@ class Phone:
     def people(self) -> list[str]:
         return _people(self._json("GET", "people").get("people"))
 
-    def replace_people(self, people: list[str]) -> None:
+    def replace_people(self, people: list[str], *, rooms: list[str] | None = None) -> None:
         ids = _people(people).copy()
-        response = self._json("PUT", "people", body={"people": ids})
+        body = {"people": ids}
+        if rooms is not None:
+            # A phone predating room grants rejects unknown fields. Negotiate
+            # the empty set without relying on a live Hook during revocation.
+            rooms = _rooms(rooms).copy()
+            if rooms or "rooms" in self._json("GET", "people"):
+                body["rooms"] = rooms
+        response = self._json("PUT", "people", body=body, headers={"X-Wechat-Room-Grants": "1"})
         _require(set(_people(response.get("people"))) == set(ids), "people_mismatch")
+        if "rooms" in body or "rooms" in response:
+            _require(set(_rooms(response.get("rooms"))) == set(rooms or []), "rooms_mismatch")
 
     def upload_media(self, path: Path, kind: str, filename: str | None = None, *,
                      sha256: str | None = None, upload_id: str | None = None,

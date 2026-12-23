@@ -1,4 +1,4 @@
-"""Per-account friendship grants shared by the gateway and the authenticated UI."""
+"""Per-account contact and room grants shared by the gateway and authenticated UI."""
 from __future__ import annotations
 
 import datetime as dt
@@ -26,6 +26,8 @@ class AccessError(Exception):
 _SPECIAL = frozenset('all filehelper weixin fmessage newsapp notification_messages brandsessionholder '
                      'medianote floatbottle weixinreminder qqmail weibo message_fold'.split())
 _QUOTE_KINDS = ('text', 'quote', 'voice', *OUTBOUND_MEDIA_KINDS)
+_ROOM = re.compile(r'[A-Za-z0-9_-]{1,128}@chatroom')
+_ROOM_COMMANDS = {'/群授权', '/群撤销', '/群授权列表', '/群模型'}
 _OWNER_QUOTE_FIELDS = frozenset({
     'message_id', 'conversation', 'direction', 'sender_id', 'kind', 'text',
     'native_mentions', 'mentions_verified', 'mentions_self', 'mentions_all',
@@ -40,6 +42,11 @@ CREATE TABLE IF NOT EXISTS wx_grant(
     nickname TEXT NOT NULL, remark TEXT NOT NULL, secret BLOB NOT NULL, since REAL NOT NULL,
     PRIMARY KEY(scope,wxid));
 CREATE UNIQUE INDEX IF NOT EXISTS wx_one_owner ON wx_grant(scope) WHERE owner=1;
+CREATE TABLE IF NOT EXISTS wx_room(
+    scope TEXT NOT NULL, room TEXT NOT NULL, profile TEXT UNIQUE, nickname TEXT NOT NULL,
+    secret BLOB, since REAL, PRIMARY KEY(scope,room),
+    CHECK ((profile IS NULL AND secret IS NULL) OR
+           (profile IS NOT NULL AND secret IS NOT NULL AND since IS NOT NULL)));
 CREATE TABLE IF NOT EXISTS wx_pending(scope TEXT PRIMARY KEY);
 '''
 
@@ -59,8 +66,9 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
 
 
-def _session_component(secret):
-    return hmac.digest(secret, b'session', 'sha256').hex()
+def _session_component(secret, speaker=None):
+    tag = b'session' if speaker is None else b'room-session\0' + speaker.encode('ascii')
+    return hmac.digest(secret, tag, 'sha256').hex()
 
 
 def _private(path):
@@ -147,7 +155,8 @@ def owner_bot_quote(data):
     current = data.get("message_id")
     # The no-mention exception accepts only the native quote envelope. No
     # other authority marker may be combined with this proof.
-    if (data.get("kind") != "quote" or data.keys() != _OWNER_QUOTE_FIELDS
+    if (data.get("kind") != "quote" or data.keys() - {"room_grant"} != _OWNER_QUOTE_FIELDS
+            or ("room_grant" in data and data["room_grant"] is not True)
             or not isinstance(chat, dict)
             or chat.get("type") != "room"
             or not isinstance(chat.get("id"), str)
@@ -179,6 +188,8 @@ def inbound_sender(data):
     sender, chat = data.get('sender_id'), data.get('conversation')
     if not _person(sender) or not isinstance(chat, dict) or data.get('mentions_all') is not False:
         return None
+    if 'room_grant' in data and (data['room_grant'] is not True or chat.get('type') != 'room'):
+        return None
     ids = data.get('native_mentions')
     if 'owner_bot_quote' in data:
         return sender if owner_bot_quote(data) else None
@@ -187,7 +198,7 @@ def inbound_sender(data):
                           and data.get('mentions_verified') is False) else None
     # Only the paired phone knows the actual login wxid. AccountID is opaque.
     if (chat.get('type') == 'room' and isinstance(chat.get('id'), str)
-            and re.fullmatch('[a-zA-Z0-9_-]{1,128}@chatroom', chat['id'])
+            and _ROOM.fullmatch(chat['id'])
             and data.get('mentions_verified') is True and data.get('mentions_self') is True
             and isinstance(ids, list) and 1 <= len(ids) <= 512 and all(_person(x) for x in ids)
             and len(set(ids)) == len(ids) and ids != [sender]):
@@ -260,19 +271,27 @@ class Access:
         return [row[0] for row in db.execute('SELECT wxid FROM wx_grant WHERE scope=? ORDER BY wxid',
                                               (self.scope,))]
 
+    def _rooms(self, db):
+        return [row[0] for row in db.execute('''SELECT room FROM wx_room
+            WHERE scope=? AND profile IS NOT NULL ORDER BY room''', (self.scope,))]
+
     def _pending(self, db):
         return db.execute('SELECT 1 FROM wx_pending WHERE scope=?', (self.scope,)).fetchone() is not None
 
-    def _replace(self, people):
+    def _replace(self, people, rooms):
         try:
-            self.phone.replace_people(people)
+            self.phone.replace_people(people, rooms=rooms)
         except Exception:
-            raise AccessError('本地未放行，手机白名单待同步') from None
+            raise AccessError('本地未放行，手机授权名单待同步') from None
 
     def _sync(self, db):
         if self._pending(db):
-            self._replace(self._people(db))
+            self._replace(self._people(db), self._rooms(db))
             with db:
+                # A retired room can't become a personal route until the
+                # phone confirms removal. Drop any earlier inbox work too.
+                db.execute('UPDATE wx_room SET since=? WHERE scope=? AND since IS NULL',
+                           (time.time(), self.scope))
                 db.execute('DELETE FROM wx_pending WHERE scope=?', (self.scope,))
 
     def restore_people(self):
@@ -312,16 +331,21 @@ class Access:
             raise AccessError('无法核实智能体身份')
         return identity
 
-    def _candidate(self, db, wxid, profile, owner):
+    def _candidate(self, db, wxid, profile, owner, *, group=False, model=''):
         names = self.profiles.list()
         if not profile and not owner:
-            profile = 'wx-' + secrets.token_hex(8)
+            profile = ('group-' if group else 'wx-') + secrets.token_hex(8)
             if profile in names:
                 raise AccessError('新智能体名称冲突，请重试')
-            self.profiles.create(profile)
+            if group:
+                self.profiles.create_group(profile, model=model)
+            else:
+                self.profiles.create(profile)
         elif profile not in names or profile in {'.', '..'} or '/' in profile or '\\' in profile:
             raise AccessError('请选择现有智能体')
-        if not owner:
+        if group:
+            self.profiles.check_group(profile)
+        elif not owner:
             self.profiles.check_friend(profile)
         identity = self._identity(profile)
         if not owner and (profile.lower() == 'default' or identity == self._identity('default')):
@@ -329,7 +353,7 @@ class Access:
         expected = (profile, identity, self.scope, wxid, int(owner))
         rows = db.execute('SELECT * FROM wx_claim WHERE profile=? OR identity=?', expected[:2]).fetchall()
         if rows and (len(rows) != 1 or tuple(rows[0]) != expected):
-            raise AccessError('该智能体已保留给其他人，或原智能体身份已变化')
+            raise AccessError('该智能体已保留给其他人或群，或原智能体身份已变化')
         return expected
 
     def _grant(self, wxid, profile, owner):
@@ -363,7 +387,7 @@ class Access:
                 return profile
             with db:
                 db.execute('INSERT INTO wx_pending VALUES (?)', (self.scope,))
-            self._replace(sorted(self._people(db) + [wxid]))
+            self._replace(sorted(self._people(db) + [wxid]), self._rooms(db))
             if self._identity(profile) != identity:
                 raise AccessError('智能体已变化，手机白名单待同步')
             with db:
@@ -389,6 +413,158 @@ class Access:
             self._remove(db, wxid)
             return row['profile']
 
+    def _room(self, db, room):
+        # Keep the room row even for a missing/mismatched identity. A broken
+        # room binding must never fall through to its speaker's personal one.
+        return db.execute('''SELECT g.*, c.identity, 0 AS owner FROM wx_room g
+            LEFT JOIN wx_claim c ON c.scope=g.scope AND c.wxid=g.room
+                AND c.profile=g.profile AND c.owner=0
+            WHERE g.scope=? AND g.room=?''', (self.scope, room)).fetchone()
+
+    def _room_change(self, db, room, expected):
+        if not isinstance(room, str) or not _ROOM.fullmatch(room):
+            raise AccessError('请使用完整的微信群 ID（如 123@chatroom）')
+        if not self._admin(db):
+            raise AccessError('请先核实管理员智能体')
+        row = self._room(db, room)
+        current = row['profile'] if row and row['profile'] else ''
+        if expected is not None and expected != current:
+            raise AccessError('群授权已变化，请刷新后再操作')
+        return row if current else None
+
+    def require_room_profile(self, db, room, profile):
+        """Verify a live room registration inside the caller's grants lock."""
+        if not isinstance(profile, str) or not profile:
+            raise AccessError('请选择群专属智能体')
+        row = self._room_change(db, room, profile)
+        if (not row or not row['identity'] or row['profile'].lower() == 'default'
+                or self.profiles.identity(row['profile'], create=False) != row['identity']):
+            raise AccessError('未找到对应的群智能体，或档案身份已变化')
+        return row['identity']
+
+    def is_group(self, profile):
+        with self._db() as db:
+            return db.execute('SELECT 1 FROM wx_room WHERE scope=? AND profile=?',
+                              (self.scope, profile)).fetchone() is not None
+
+    def _room_name(self, room):
+        from .phone import PhoneError
+        try:
+            self.phone.require_capability('room_grants', 'receive')
+        except PhoneError as exc:
+            if exc.code == 'unsupported_capability':
+                raise AccessError('手机暂不支持群授权，请更新分身 Hook 和守护进程') from None
+            raise AccessError('手机或微信分身未就绪，请检查连接') from None
+        seen, cursor = set(), ''
+        while cursor not in seen:
+            seen.add(cursor)
+            page = self.phone.contacts(q=room, cursor=cursor, limit=200)
+            for entry in page['items']:
+                if entry.get('target') == {'type': 'room', 'id': room}:
+                    return _label(entry.get('remark')) or _label(entry.get('nickname'))
+            cursor = page.get('next_cursor')
+            if not cursor:
+                break
+        # A live group need not be saved in WeChat contacts. The phone also
+        # verifies its own membership when answering an exact roster query.
+        try:
+            if self.phone.members(room, limit=1)['items']:
+                return ''
+        except PhoneError:
+            pass
+        raise AccessError('请核对完整群 ID，并确认微信分身仍在该群')
+
+    def _pause_room(self, db, room):
+        # NULL since is a fail-closed barrier across a crash or a lost ACK.
+        with db:
+            db.execute('''INSERT OR REPLACE INTO wx_room(scope,room,nickname)
+                VALUES (?,?,'')''', (self.scope, room))
+            db.execute('INSERT OR IGNORE INTO wx_pending VALUES (?)', (self.scope,))
+
+    def bind_room(self, room, profile='', model='', *, expected_profile=None):
+        if (not isinstance(profile, str) or (profile and not re.fullmatch('[a-z0-9][a-z0-9_-]{0,63}', profile))
+                or profile == 'default' or not isinstance(model, str)):
+            raise AccessError('请核对群专属智能体及模型名称')
+        with self._db(write=True) as db:
+            old = self._room_change(db, room, expected_profile)
+            self._sync(db)
+            if not old and len(self._rooms(db)) >= 500:
+                raise AccessError('手机授权群数已达上限')
+            label = self._room_name(room)
+            selected = profile or (old['profile'] if old else '')
+            claim = self._candidate(db, room, selected, False, group=True, model=model)
+            profile, identity = claim[:2]
+            # Reserve before persisting any group-specific state. A failed
+            # provisioning or PUT cannot expose that profile to another room.
+            with db:
+                db.execute('INSERT OR IGNORE INTO wx_claim VALUES (?,?,?,?,?)', claim)
+            if selected and model:
+                self.profiles.set_group_model(profile, model)
+            self.profiles.ensure_group_project(profile, room, label)
+            if old and old['profile'] == profile:
+                with db:
+                    db.execute('UPDATE wx_room SET nickname=? WHERE scope=? AND room=?',
+                               (label, self.scope, room))
+                return profile
+            self._pause_room(db, room)
+            people, rooms = self._people(db), self._rooms(db)
+            if old:
+                # Reassignment requires a fresh native high-water mark and
+                # cancellation of old unpermitted work before re-enrollment.
+                self._replace(people, rooms)
+            self._replace(people, sorted(rooms + [room]))
+            if self.profiles.identity(profile, create=False) != identity:
+                raise AccessError('群智能体身份已变化，手机授权名单待同步')
+            with db:
+                db.execute('''UPDATE wx_room SET profile=?,nickname=?,secret=?,since=?
+                    WHERE scope=? AND room=?''',
+                           (profile, label, secrets.token_bytes(32), time.time(), self.scope, room))
+                db.execute('DELETE FROM wx_pending WHERE scope=?', (self.scope,))
+            return profile
+
+    def revoke_room(self, room, *, expected_profile=None):
+        with self._db(write=True) as db:
+            row = self._room_change(db, room, expected_profile)
+            if not row:
+                raise AccessError('该群尚未授权')
+            self._pause_room(db, room)
+            self._sync(db)
+            return row['profile']
+
+    def room_model(self, room, model, *, expected_profile=None, guard=None):
+        if not isinstance(model, str) or not model.strip():
+            raise AccessError('请输入模型名称')
+        with self._db(write=True) as db:
+            row = self._room_change(db, room, expected_profile)
+            if not row:
+                raise AccessError('该群尚未授权')
+            profile = row['profile']
+            self.require_room_profile(db, room, profile)
+            if guard is not None:
+                guard()
+            self.profiles.set_group_model(profile, model)
+            return self.profiles.group_model(profile)
+
+    def room_profiles(self):
+        """Only currently bound rooms. No personal grants or unbound profiles."""
+        with self._db() as db:
+            if not self._admin(db):
+                raise AccessError('请先核实管理员智能体')
+            return self._room_list(db)
+
+    def _room_list(self, db):
+        result = []
+        for room in self._rooms(db):
+            row, model = self._room(db, room), ''
+            try:
+                if row['identity'] and self.profiles.identity(row['profile'], create=False) == row['identity']:
+                    model = self.profiles.group_model(row['profile'])
+            except (AccessError, OSError, ValueError, KeyError):
+                # A broken profile must remain visible for revocation.
+                pass
+            result.append(dict(room=room, profile=row['profile'], nickname=row['nickname'], model=model))
+        return result
+
     def state(self):
         with self._db() as db:
             admin = self._admin(db)
@@ -398,28 +574,43 @@ class Access:
             claims = db.execute('SELECT scope,wxid,profile,owner FROM wx_claim').fetchall()
             used = {x['profile'].lower() for x in claims} | {'default'}
             return dict(admin=admin['wxid'] if admin else '', profile=admin['profile'] if admin else '',
-                        bindings=bindings, profiles=names, sync_pending=self._pending(db),
+                        bindings=bindings, rooms=self._room_list(db), profiles=names, sync_pending=self._pending(db),
                         available=[n for n in names if n.lower() not in used],
                         reserved={x['profile']: x['wxid'] for x in claims
                                   if x['scope'] == self.scope and not x['owner']})
 
-    def room_session_identity(self, profile):
+    def room_session_identity(self, profile, sender=None, room=None):
         """Expected sender and thread for a visible room in this grant's profile."""
         with self._db() as db:
             admin = self._admin(db)
             # A pending phone list update does not invalidate the committed
             # owner grant. The initial owner is committed only after the PUT.
-            if not admin or (profile != 'default' and self._pending(db)):
+            if not admin:
                 return None
+            if room is not None:
+                if not _person(sender) or not isinstance(room, str) or not _ROOM.fullmatch(room):
+                    return None
+                group = self._room(db, room)
+                if group and group['since'] is None:
+                    return None
+                if group and group['profile']:
+                    if (group['profile'] != profile or profile == 'default' or not group['identity']
+                            or self.profiles.identity(profile, create=False) != group['identity']):
+                        return None
+                    self.profiles.check_group(profile)
+                    component = _session_component(group['secret'], sender)
+                    return sender, 'room-' + hashlib.sha256(component.encode()).hexdigest()[:24]
             row = admin
             if profile != 'default':
+                if self._pending(db):
+                    return None
                 candidate = db.execute('SELECT wxid FROM wx_grant WHERE scope=? AND profile=? AND owner=0',
                                        (self.scope, profile)).fetchone()
                 row = self._row(db, candidate['wxid']) if candidate else None
                 if (not row or self.profiles.identity(profile, create=False) != row['identity']):
                     return None
                 self.profiles.check_friend(profile)
-            if not _person(row['wxid']):
+            if not _person(row['wxid']) or (sender is not None and sender != row['wxid']):
                 return None
             thread = hashlib.sha256(_session_component(row['secret']).encode()).hexdigest()[:24]
             return row['wxid'], thread
@@ -432,20 +623,34 @@ class Access:
             stamp = dt.datetime.fromisoformat(event['occurred_at'].replace('Z', '+00:00'))
             with self._db() as db:
                 admin = self._admin(db)
-                if not admin:
+                if not admin or not stamp.tzinfo:
                     return None
-                row = self._row(db, sender)
-                if not row or not stamp.tzinfo or stamp.timestamp() < row['since']:
+                data = event['data']
+                chat = data['conversation']
+                group = self._room(db, chat['id']) if chat['type'] == 'room' else None
+                if group and (group['since'] is None or stamp.timestamp() < group['since']):
+                    return None
+                # Both ends must agree before a speaker can enter either
+                # scope. No implicit personal fallback for a broken group.
+                assigned = bool(group and group['profile'])
+                if assigned != (data.get('room_grant') is True):
+                    return None
+                if 'owner_bot_quote' in data and sender != admin['wxid']:
+                    return None
+                row = group if assigned else self._row(db, sender)
+                if not row or stamp.timestamp() < row['since']:
                     return None
                 if not row['owner']:
-                    if 'owner_bot_quote' in event['data']:
+                    if (not row['identity'] or row['profile'].lower() == 'default'
+                            or self.profiles.identity(row['profile'], create=False) != row['identity']):
                         return None
-                    if self.profiles.identity(row['profile'], create=False) != row['identity']:
-                        return None
-                    self.profiles.check_friend(row['profile'])
-                # The session component is stable for this grant, while the
-                # event component prevents using its proof for another message.
-                session = _session_component(row['secret'])
+                    if assigned:
+                        self.profiles.check_group(row['profile'])
+                    else:
+                        self.profiles.check_friend(row['profile'])
+                # A group has one restricted profile but separate speaker
+                # threads. Reassignment rotates all of them with the grant.
+                session = _session_component(row['secret'], sender if assigned else None)
                 proof = session + '.' + hmac.digest(row['secret'], _encode(event), 'sha256').hex()
                 if token is not None and not hmac.compare_digest(token, proof):
                     return None
@@ -479,12 +684,12 @@ class Access:
             return None
         text = command_text(data).strip()
         words = text.split()
-        if not words or words[0] not in ('/授权', '/撤销', '/授权列表'):
+        if not words or words[0] not in {'/授权', '/撤销', '/授权列表'} | _ROOM_COMMANDS:
             return None
         if not row['owner']:
             return ''
         if data['conversation']['type'] != 'contact':
-            return '请在管理员私聊中管理好友授权，避免在群里公开名单。'
+            return '请在管理员私聊中管理好友和群授权，避免在群里公开名单。'
         try:
             if len(text.splitlines()) == 1:
                 if words[0] == '/授权' and len(words) in (2, 3):
@@ -497,9 +702,31 @@ class Access:
                     friends = self.state()['bindings']
                     return '\n'.join(f"{x['remark'] or x['nickname'] or '好友'} ({x['wxid']}) → {x['profile']}"
                                      for x in friends) or '暂无已授权好友'
+                if words[0] == '/群授权' and len(words) in (2, 3):
+                    name = self.bind_room(*words[1:])
+                    return f'已授权群 {words[1]} → {name}'
+                if words[0] == '/群撤销' and len(words) == 2:
+                    self.revoke_room(words[1])
+                    return f'已撤销群授权 {words[1]}'
+                if words[0] == '/群模型' and len(words) == 3:
+                    model = self.room_model(words[1], words[2])
+                    return f'{words[1]} 的模型已调整为 {model}'
+                if words == ['/群授权列表']:
+                    return '\n'.join(f"{x['nickname'] or '群聊'} ({x['room']}) → {x['profile']}"
+                                     f" · {x['model'] or '模型未就绪'}"
+                                     for x in self.room_profiles()) or '暂无已授权群'
+            if words[0] in _ROOM_COMMANDS:
+                return '每次发送一条命令\n/群授权 群ID [智能体]\n/群撤销 群ID\n/群授权列表\n/群模型 群ID 模型名'
             return '每次发送一条命令\n/授权 wxid [智能体]\n/撤销 wxid\n/授权列表'
         except AccessError as exc:
             return str(exc)
+
+    def room_permissions(self, room, agent, *, approval=None):
+        with self._db(write=approval is not None) as db:
+            self.require_room_profile(db, room, agent)
+            if approval is not None:
+                return self.profiles.approve_mcp(agent, *approval, group=True)
+            return self.profiles.permissions(agent, group=True)
 
     def permissions(self, profile, *, approval=None):
         """Manage an existing friend profile without creating a grant or contacting the phone.
@@ -520,7 +747,8 @@ class Access:
             identity = self.profiles.identity(profile, create=False) if marker.exists() else None
             claims = db.execute('SELECT * FROM wx_claim WHERE profile=? OR identity=?',
                                 (profile, identity)).fetchall()
-            if claims and (len(claims) != 1 or claims[0]['owner'] or claims[0]['scope'] != self.scope
+            if claims and (len(claims) != 1 or claims[0]['owner'] or not _person(claims[0]['wxid'])
+                           or claims[0]['scope'] != self.scope
                            or claims[0]['identity'] != identity or claims[0]['profile'] != profile):
                 raise AccessError('该智能体已被占用，或原智能体身份已变化')
             if approval is not None:

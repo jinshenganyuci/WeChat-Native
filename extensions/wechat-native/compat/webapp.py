@@ -10,7 +10,7 @@ EXPECTED = {
     "index.tsx": "cc95b04e718e0b387dbb27217a7cbca549328fe7828ff50c27fefe9e2bbbd32e",
     "sheets.tsx": "d9c0696103b4e4078c1410bc0330bc75b41c4c09ae92bcba75f14969ca63cb39",
 }
-MESSAGING_FILES = ("WechatNative.tsx", "WechatRoomBadge.tsx", "wechat-room.css", "wechat-scope.ts")
+MESSAGING_FILES = ("WechatNative.tsx", "WechatGroups.tsx", "WechatRoomBadge.tsx", "wechat-room.css", "wechat-scope.ts")
 ROUTINE_FILES = ("WechatRoutine.tsx", "wechat-routes.ts")
 IMPORT = "import WechatNative from './WechatNative'"
 INDEX_IMPORT = "import WechatNative, { useWechatNativeSetup } from './WechatNative'"

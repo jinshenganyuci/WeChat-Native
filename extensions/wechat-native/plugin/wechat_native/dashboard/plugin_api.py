@@ -95,6 +95,11 @@ class MCPView(BaseModel):
     fingerprint: str
     eligible: bool
     approved: bool
+    insecure_lan: bool = False
+    reason: str = ""
+    protocol: str = "auto"
+    download_origins: list[str] = Field(default_factory=list)
+    has_ca: bool = False
 
 
 class PermissionsView(BaseModel):
@@ -106,7 +111,13 @@ class PermissionsView(BaseModel):
 
 @business.get("/state")
 def state():
-    return Service().state()
+    service = Service()
+    result = service.state()
+    if result.get("admin"):
+        # This is a binding digest, not an authorization credential. It prevents
+        # a stale editor from operating on a replacement phone or account.
+        result["room_scope"] = service.access.scope
+    return result
 
 
 @business.post("/contacts")
@@ -207,7 +218,7 @@ router = APIRouter()
 setup = APIRouter(prefix='/pairing', dependencies=[Depends(pairing_scope)])
 
 
-async def _fields(request, **types):
+async def _fields(request, *, _limit=1024, **types):
     # Avoid FastAPI validation detail containing untrusted request bodies.
     def unique(pairs):
         result = dict(pairs)
@@ -217,7 +228,7 @@ async def _fields(request, **types):
     try:
         data = bytearray()
         async for chunk in request.stream():
-            if len(data) + len(chunk) > 1024:
+            if len(data) + len(chunk) > _limit:
                 raise ValueError
             data.extend(chunk)
         obj = json.loads(data.decode(), object_pairs_hook=unique)
@@ -269,6 +280,137 @@ def _mcp_owner(request: Request):
         manager.owner_home()
     except manager.Problem:
         raise HTTPException(403, 'not_owner', headers=_PRIVATE) from None
+
+
+# A whole room can include people who are not on the personal grant list.
+# Use the same signed-in host admission as owner credential management and
+# bind each write to both the active pairing and the selected room/profile.
+groups = APIRouter(prefix='/rooms', dependencies=[Depends(_mcp_owner)])
+
+
+def _room_service(room_scope):
+    service = Service()
+    if service.access.scope != room_scope:
+        raise HTTPException(409, 'binding_changed', headers=_PRIVATE)
+    owner = owner_id(service)
+    if not owner:
+        raise HTTPException(403, 'not_owner', headers=_PRIVATE)
+    return service, owner
+
+
+def _room_search(room_scope, q, cursor):
+    if len(q) > 256 or len(cursor) > 256 or any(ord(c) < 32 for c in q + cursor):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+    service, owner = _room_service(room_scope)
+    page = service.phone.contacts(q=q.strip(), cursor=cursor, limit=100)
+    items = []
+    for row in page['items']:
+        target = row.get('target', {})
+        ident = target.get('id')
+        if target.get('type') == 'room' and isinstance(ident, str) and _ROOM.fullmatch(ident):
+            items.append({'room': ident, 'nickname': _label(row.get('nickname')) or _label(row.get('remark'))})
+    if owner_id(service) != owner:
+        raise HTTPException(409, 'binding_changed', headers=_PRIVATE)
+    return {'items': items, 'next_cursor': page.get('next_cursor') or ''}
+
+
+@groups.post('/search')
+async def room_search(request: Request):
+    fields = await _fields(request, room_scope=str, q=str, cursor=str)
+    return await run_in_threadpool(_room_search, **fields)
+
+
+_ROOM = re.compile(r'[A-Za-z0-9_-]{1,128}@chatroom')
+_AGENT = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+_CONFIG_ERRORS = {
+    '请提供有效的 Bearer 密钥': 'group_bad_token',
+    '请使用当前档案 mcp-ca 目录内独立、安全的 PEM 格式 CA 文件绝对路径': 'group_bad_ca',
+    '请上传不超过 64 KiB 且只包含公开 CA 证书的 PEM 文件': 'group_bad_pem',
+    '服务配置已变化，请刷新后再操作': 'group_stale',
+    '请给群资源服务配置独立密钥，不能复用模型或其他服务的密钥': 'group_shared_key',
+    '不能复用管理员密钥。单令牌 MCP 仅允许同名服务的完全相同端点和认证方式': 'group_shared_key',
+    '群资源及明文 HTTP 服务须使用可信内网 IP，不能使用回环或链路本地地址': 'group_bad_host',
+    '请使用 /mcp 端点，AList guest 也可使用根地址或 /api/fs': 'group_bad_path',
+    '下载地址白名单只能填写内网协议、IP 和端口，不含路径': 'group_bad_origins',
+}
+
+
+def _room_action(action, room_scope, room, profile, **options):
+    creating = action == 'bind' and not profile
+    if not _ROOM.fullmatch(room) or profile == 'default' or (not creating and not _AGENT.fullmatch(profile)):
+        raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+    service, _ = _room_service(room_scope)
+    access = service.access
+    if action == 'bind':
+        assigned = access.bind_room(room, profile, options['model'], expected_profile='')
+        return {'profile': assigned}
+    if action == 'revoke':
+        access.revoke_room(room, expected_profile=profile)
+        return {'revoked': True}
+    if action == 'model':
+        return {'model': access.room_model(room, options['model'], expected_profile=profile)}
+    if action == 'configure':
+        from _wn_dashboard.hermes.group_settings import configure
+        if (len(options['token']) > 4096 or len(options['ca_pem']) > 64 * 1024
+                or options['ca_pem'] and options['ca']):
+            raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+        try:
+            configure(access, room, profile, **options)
+        except AccessError as exc:
+            # Only fixed codes may leave the process, even on certificate errors.
+            reason = _CONFIG_ERRORS.get(str(exc), 'check_group_config')
+            raise HTTPException(409, reason, headers=_PRIVATE) from None
+        except Exception:
+            # No validation errors or upstream exception text may echo a token.
+            raise HTTPException(503, 'group_config_unavailable', headers=_PRIVATE) from None
+    approval = None
+    if action == 'mcp':
+        if (not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', options['server'])
+                or not re.fullmatch(r'[a-f0-9]{64}', options['fingerprint'])):
+            raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
+        approval = (options['server'], options['fingerprint'], options['approved'])
+    return access.room_permissions(room, profile, approval=approval)
+
+
+async def _room_request(request, action, **types):
+    fields = await _fields(request, room_scope=str, room=str, profile=str, **types)
+    return await run_in_threadpool(_room_action, action, **fields)
+
+
+@groups.post('/bind')
+async def room_bind(request: Request):
+    return await _room_request(request, 'bind', model=str)
+
+
+@groups.post('/revoke')
+async def room_revoke(request: Request):
+    return await _room_request(request, 'revoke')
+
+
+@groups.post('/model')
+async def room_model(request: Request):
+    return await _room_request(request, 'model', model=str)
+
+
+@groups.post('/permissions', response_model=PermissionsView)
+async def room_permissions(request: Request):
+    return await _room_request(request, 'permissions')
+
+
+@groups.post('/mcp', response_model=PermissionsView)
+async def room_mcp(request: Request):
+    return await _room_request(request, 'mcp', server=str, fingerprint=str, approved=bool)
+
+
+@groups.post('/configure', response_model=PermissionsView)
+async def room_configure(request: Request):
+    # Parse the secret only after owner admission. FastAPI's standard validation
+    # errors could include the rejected password in the response body.
+    return await _room_request(request, 'configure', _limit=96 * 1024, server=str, url=str, token=str,
+                               ca=str, ca_pem=str, protocol=str, download_origins=list, fingerprint=str, remove=bool)
+
+
+business.include_router(groups)
 
 
 def _mcp_snapshot(**change):
@@ -340,11 +482,14 @@ def _session_room_name(session_id, agent):
     try:
         service = Service()
         phone, access = service.phone, service.access
-        identity = access.room_session_identity(agent)
-        if not identity or not phone._active():
-            return None
-        room = _room_session(agent, session_id, identity)
-        if not room:
+        group = getattr(access, 'is_group', lambda _: False)(agent) is True
+        if group:
+            from _wn_dashboard.hermes.rooms import verified_room_session
+            room, identity = verified_room_session(agent, session_id, access)
+        else:
+            identity = access.room_session_identity(agent)
+            room = _room_session(agent, session_id, identity) if identity else None
+        if not room or not identity or not phone._active():
             return None
         # This directory search is a substring search. Only an exact match can
         # supply a label, and neither the lookup ID nor other rows leave here.
@@ -352,7 +497,8 @@ def _session_room_name(session_id, agent):
         for row in page['items']:
             if row.get('target') != {'type': 'room', 'id': room}:
                 continue
-            if not phone._active() or access.room_session_identity(agent) != identity:
+            args = (agent, identity[0], room) if group else (agent,)
+            if not phone._active() or access.room_session_identity(*args) != identity:
                 return None
             for field in ('nickname', 'remark'):
                 name = _label(row.get(field)).strip()

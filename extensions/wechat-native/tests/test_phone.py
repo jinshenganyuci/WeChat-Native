@@ -87,7 +87,8 @@ class PhoneTests(unittest.TestCase):
     def test_page_then_explicit_ack(self):
         self.reply(PAGE)
         self.assertEqual(self.phone.page(6), PAGE)
-        self.request("GET", "events?after=6&limit=50")
+        fields, _ = self.request("GET", "events?after=6&limit=50")
+        self.assertEqual(fields["X-Wechat-Room-Grants"], "1")
         self.assertEqual(self.conn.request.call_count, 1)
         self.reply({"binding": BINDING, "after": 7})
         self.phone.ack(7)
@@ -177,6 +178,51 @@ class PhoneTests(unittest.TestCase):
         self.reply({"binding": BINDING, "people": ["stranger"]})
         with self.assertRaises(PhoneError):
             self.phone.replace_people([])
+
+    def test_independent_room_grants_roundtrip_and_capability_discovery(self):
+        room = "123@chatroom"
+        capability = {"name": "room_grants", "direction": "receive", "enabled": True}
+        self.conn.getresponse.side_effect = [
+            Reply({"binding": BINDING, **BINDING, "hook": "ready", "service": "ready"}),
+            Reply({"binding": BINDING, "items": [capability]}),
+            Reply({"binding": BINDING, "people": ["owner"], "rooms": [room]}),
+        ]
+        self.assertEqual(self.phone.require_capability("room_grants", "receive"), capability)
+        self.phone.replace_people(["owner"], rooms=[room])
+        fields, body = self.request("PUT", "people")
+        self.assertEqual(fields["X-Wechat-Room-Grants"], "1")
+        self.assertEqual(json.loads(body), {"people": ["owner"], "rooms": [room]})
+        for extra in ({}, {"rooms": None}, {"rooms": []}, {"rooms": [room, room]}, {"rooms": ["x@chatroom"]}):
+            self.conn.getresponse.side_effect = [Reply({"binding": BINDING, "people": ["owner"], **extra})]
+            with self.assertRaises(PhoneError):
+                self.phone.replace_people(["owner"], rooms=[room])
+
+    def test_room_revocation_explicit_with_new_daemon_and_compatible_with_old_phone(self):
+        people = {"people": ["owner"]}
+        for previous, expected in (({"rooms": ["a@chatroom"]}, {"rooms": []}), ({}, {})):
+            self.conn.getresponse.side_effect = [Reply({"binding": BINDING, **people, **previous}),
+                                                 Reply({"binding": BINDING, **people, **expected})]
+            self.phone.replace_people(["owner"], rooms=[])
+            _, body = self.request("PUT", "people")
+            self.assertEqual(json.loads(body), {**people, **expected})
+        # No fallback when the phone fails to acknowledge an explicit clear.
+        self.conn.getresponse.side_effect = [Reply({"binding": BINDING, **people, "rooms": ["a@chatroom"]}),
+                                             Reply({"binding": BINDING, **people})]
+        with self.assertRaises(PhoneError):
+            self.phone.replace_people(["owner"], rooms=[])
+
+    def test_group_grant_limits_do_not_share_a_count_or_the_control_body_limit(self):
+        people = [str(i).zfill(128) for i in range(500)]
+        rooms = [person + "@chatroom" for person in people]
+        for invalid in (["person"], rooms + ["extra@chatroom"], rooms[:1] * 2, ["../a@chatroom"], [False]):
+            with self.assertRaises(PhoneError):
+                self.phone.replace_people(people, rooms=invalid)
+        self.conn.request.assert_not_called()
+        self.reply({"binding": BINDING, "people": people, "rooms": rooms})
+        self.phone.replace_people(people, rooms=rooms)
+        _, body = self.request("PUT", "people")
+        self.assertGreater(len(body), 65536)
+        self.assertEqual(json.loads(body), {"people": people, "rooms": rooms})
 
     def test_actions_only_post_once_and_reconcile_original_id(self):
         self.reply(ACTION, status=202)

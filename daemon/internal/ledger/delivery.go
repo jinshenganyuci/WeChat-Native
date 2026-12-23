@@ -95,7 +95,7 @@ func (p *DeliveryPolicy) ownerRoomEvent(tx *sql.Tx, now time.Time, client string
 	if err != nil {
 		return model.Inbound{}, err
 	}
-	if m.Conversation.Type != "room" || !p.isOwner(b, m.SenderID) {
+	if m.RoomGrant || m.Conversation.Type != "room" || !p.isOwner(b, m.SenderID) {
 		return model.Inbound{}, model.ErrForbidden
 	}
 	return m, nil

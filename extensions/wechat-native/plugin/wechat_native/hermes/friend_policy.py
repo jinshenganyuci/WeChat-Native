@@ -17,6 +17,7 @@ ALLOWED = {
     "clarify": {"clarify"},
 }
 _LEGACY_SPEECH = {"tts", "stt"}
+GROUP_TOOL = "wechat_group_resources"
 
 
 def _names(items):
@@ -62,6 +63,48 @@ def friend_selection(cfg, servers=()):
         raise AccessError("请核对好友智能体的设置")
     disabled = _names(agent.get("disabled_toolsets", []))
     return sorted(selected - disabled), sorted(servers - disabled)
+
+
+def group_selection(cfg, candidates):
+    """A public room never invokes a native server alias, even after approval.
+
+    The resource tool is the only bridge. The empty native tool pins on a
+    new profile do not cancel individually approved resource services.
+    """
+    if cfg.get("mcp_servers", {}) != {}:
+        raise AccessError("请关闭群档案的通用 MCP，改用群资源服务逐项授权")
+    platforms = cfg.get("platform_toolsets")
+    if not isinstance(platforms, dict) or "cli" not in platforms:
+        raise AccessError("请为群智能体显式设置空工具列表 platform_toolsets.cli: []")
+    for value in (cfg.get("toolsets", []), *platforms.values()):
+        if _names(value) - {GROUP_TOOL, "no_mcp"}:
+            raise AccessError("群智能体仅可使用已批准的群资源工具，请关闭其他工具")
+    agent = cfg.get("agent", {})
+    if not isinstance(agent, dict):
+        raise AccessError("请核对群智能体设置")
+    disabled = _names(agent.get("disabled_toolsets", []))
+    if (GROUP_TOOL in disabled or "no_mcp" in platforms["cli"]
+            or "no_mcp" in platforms.get("wechat_native", [])):
+        return [], []
+    approved = sorted(row["name"] for row in candidates if row["approved"] and row["name"] not in disabled)
+    return ([GROUP_TOOL] if approved else []), approved
+
+
+def group_runtime_pin(home, cfg, tools):
+    """Recheck the scoped resolver, including implicit plugins and toolset aliases."""
+    from ..compat.native import hermes_home_key, registry, _get_platform_tools, resolve_toolset
+
+    if registry.current_scope_key() != hermes_home_key(home):
+        raise AccessError("群智能体运行环境不匹配")
+    if not tools:
+        return []
+    pin = [GROUP_TOOL, "no_mcp"]
+    override = {**cfg, "platform_toolsets": {**cfg["platform_toolsets"], "wechat_native": pin}}
+    if (GROUP_TOOL not in _get_platform_tools(override, "wechat_native")
+            or set(resolve_toolset(GROUP_TOOL)) != {GROUP_TOOL}
+            or registry.get_toolset_for_tool(GROUP_TOOL) != GROUP_TOOL):
+        raise AccessError("群资源工具尚未就绪或包含未获批准的工具")
+    return pin
 
 
 def runtime_pin(home, cfg, tools, servers):

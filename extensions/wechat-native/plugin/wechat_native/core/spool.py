@@ -9,6 +9,7 @@ import re
 import secrets
 import stat
 import time
+import tempfile
 
 from .phone import PhoneError
 from .private_file import prepare_private_file
@@ -130,22 +131,47 @@ class Spool:
             kind = _type(Path(name), source.read(_PROBE), document, image)
             source.seek(0)
             _size(kind, info.st_size)
-            self.root.mkdir(mode=0o700, exist_ok=True)
-            aux = self.root.stat()
-            if (aux.st_mode & 0o077 or aux.st_uid != os.geteuid()
-                    or self.root.resolve(strict=True) != self.root):
-                raise Unsendable("附件私有缓存的目录权限或属主不安全。")
-            target = self.root / secrets.token_hex(16) / name
-            target.parent.mkdir(mode=0o700)
-            try:
-                digest = _copy(source, target, info)
-                for directory in (target.parent, self.root):
-                    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                return dict(type=kind, filename=name, path=str(target), sha256=digest)
-            except BaseException:
-                self.discard(target)
-                raise
+            return self._save(source, info, name, kind)
+
+    def _prepare_root(self):
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        aux = self.root.stat()
+        if (aux.st_mode & 0o077 or aux.st_uid != os.geteuid()
+                or self.root.resolve(strict=True) != self.root):
+            raise Unsendable("附件私有缓存的目录权限或属主不安全。")
+
+    def receive(self, filename, expected, write):
+        """Fetch into an unnamed descriptor, never a path from a user or tool."""
+        name = _name(filename)
+        _size("file", expected)
+        self._prepare_root()
+        with tempfile.TemporaryFile(dir=self.root) as source:
+            space = os.fstatvfs(source.fileno())
+            if space.f_bavail * space.f_frsize < expected * 2:
+                raise Unsendable("暂存空间不足，无法接收并校验此附件。")
+            count = write(source)
+            source.flush()
+            info = os.fstat(source.fileno())
+            if count != expected or info.st_size != expected:
+                raise Unsendable("实际文件大小和资源服务提供的信息不一致，请重新查询。")
+            source.seek(0)
+            kind = _type(Path(name), source.read(_PROBE), False, False)
+            source.seek(0)
+            return self._save(source, info, name, kind)
+
+    def _save(self, source, info, name, kind):
+        self._prepare_root()
+        target = self.root / secrets.token_hex(16) / name
+        target.parent.mkdir(mode=0o700)
+        try:
+            digest = _copy(source, target, info)
+            for directory in (target.parent, self.root):
+                fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            return dict(type=kind, filename=name, path=str(target), sha256=digest)
+        except BaseException:
+            self.discard(target)
+            raise

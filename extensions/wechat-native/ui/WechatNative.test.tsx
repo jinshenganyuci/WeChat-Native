@@ -671,3 +671,178 @@ describe('independent WeChat MCP credential', () => {
     expect(api.mock.calls.filter(([, req]) => req.method === 'POST')).toHaveLength(1)
   })
 })
+
+const groupPath = '/api/plugins/wechat_native/rooms/'
+const roomScope = 'a'.repeat(64)
+const group = { room: '123@chatroom', nickname: '星河', profile: 'group-public', model: 'cheap' }
+const groupState = {
+  room_scope: roomScope, rooms: [group], friends_enabled: false, owner_dm_only: false,
+  online: true, admin: 'owner', profile: 'default', profiles: ['default', 'friend', 'group-public', 'other-group', 'spare'],
+  available: ['spare'], reserved: { friend: 'wx_friend', 'group-public': group.room, 'other-group': '555@chatroom' },
+  bindings: [{ profile: 'friend', wxid: 'wx_friend' }]
+}
+const emptyPermissions = { ready: true, message: '', tools: [], mcp: [] }
+const resource = { name: 'shiyun_uc', host: '10.0.0.2:8766', fingerprint: 'b'.repeat(64), insecure_lan: true,
+  eligible: true, approved: false, protocol: 'auto', download_origins: ['http://10.0.0.2:8081'] }
+const grantEditor = { room_scope: roomScope, room: group.room, profile: group.profile }
+
+function groupRequests() {
+  return api.mock.calls.filter(([, req]) => req.path.startsWith(groupPath))
+    .map(([owner, req]) => [owner, req.method, req.path.slice(groupPath.length), req.body])
+}
+
+async function openGroupServices() {
+  rest.mockResolvedValue(groupState)
+  render(<WechatNative />)
+  fireEvent.click(await screen.findByRole('button', { name: '群资源服务' }))
+  await screen.findByRole('button', { name: '添加资源服务' })
+}
+
+describe('Dedicated WeChat group profiles', () => {
+  const owner = { connectionId: 'test-a', profile: 'default' }
+
+  it('keeps same-name rooms across pages, filters reserved agents and binds only the selected group', async () => {
+    api.mockResolvedValueOnce(paired)
+      .mockResolvedValueOnce({ items: [{ room: '111@chatroom', nickname: '星河' }], next_cursor: 'more' })
+      .mockResolvedValueOnce({ items: [group, { room: 'friend', nickname: 'secret' }], next_cursor: '' })
+      .mockResolvedValueOnce({ profile: group.profile })
+    rest.mockResolvedValueOnce({ ...groupState, rooms: [] }).mockResolvedValue(groupState)
+    render(<WechatNative />)
+    const panel = within(await screen.findByRole('region', { name: '微信群授权' }))
+    fireEvent.change(panel.getByLabelText('搜索微信群'), { target: { value: '星河' } })
+    fireEvent.click(panel.getByRole('button', { name: '搜索群聊' }))
+    fireEvent.click(await panel.findByRole('button', { name: '加载更多群聊' }))
+    await panel.findByText('123@chatroom')
+    expect(panel.getByText('111@chatroom')).toBeTruthy()
+    expect(panel.queryByText('secret')).toBeNull()
+    fireEvent.click(panel.getAllByRole('button', { name: '授权此群' })[1])
+    const agents = panel.getByRole('combobox', { name: '群专属档案' }) as HTMLSelectElement
+    expect([...agents.options].map(option => option.value)).toEqual(['', 'group-public', 'spare'])
+    fireEvent.change(panel.getByLabelText('群模型 ID'), { target: { value: 'cheap' } })
+    fireEvent.click(panel.getByRole('button', { name: '开启群智能体' }))
+    await panel.findByRole('button', { name: '群资源服务' })
+    expect(groupRequests()).toEqual([
+      [owner, 'POST', 'search?profile=default', { q: '星河', cursor: '', room_scope: roomScope }],
+      [owner, 'POST', 'search?profile=default', { q: '星河', cursor: 'more', room_scope: roomScope }],
+      [owner, 'POST', 'bind?profile=default', { ...grantEditor, profile: '', model: 'cheap' }]
+    ])
+    fireEvent.click(screen.getByRole('button', { name: '工具与 MCP' }))
+    const friends = await screen.findByLabelText('检查好友智能体权限') as HTMLSelectElement
+    expect([...friends.options].map(option => option.value)).toEqual(['friend', 'spare'])
+  })
+
+  it('allows model changes and revocation while the phone is offline, without a new grant', async () => {
+    const offline = { ...groupState, online: false }
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce({ model: 'alt' }).mockResolvedValueOnce({ revoked: true })
+    rest.mockResolvedValueOnce(offline).mockResolvedValueOnce({ ...offline, rooms: [{ ...group, model: 'alt' }] })
+      .mockResolvedValueOnce({ ...offline, rooms: [] })
+    render(<WechatNative />)
+    const panel = within(await screen.findByRole('region', { name: '微信群授权' }))
+    expect((panel.getByLabelText('搜索微信群') as HTMLInputElement).disabled).toBe(true)
+    fireEvent.click(panel.getByRole('button', { name: '切换模型' }))
+    fireEvent.change(panel.getByLabelText('群模型 ID'), { target: { value: 'alt' } })
+    fireEvent.click(panel.getByRole('button', { name: '保存群模型' }))
+    await panel.findByText('alt')
+    fireEvent.click(panel.getByRole('button', { name: '撤销群授权' }))
+    fireEvent.click(panel.getByRole('button', { name: '确认撤销群授权' }))
+    await panel.findByText('已授权 0 个群')
+    expect(groupRequests()).toEqual([
+      [owner, 'POST', 'model?profile=default', { ...grantEditor, model: 'alt' }],
+      [owner, 'POST', 'revoke?profile=default', grantEditor]
+    ])
+  })
+
+  it('writes a dedicated bearer once, then requires a separate fingerprinted group approval', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(emptyPermissions)
+      .mockResolvedValueOnce({ ...emptyPermissions, mcp: [resource] })
+      .mockResolvedValueOnce({ ...emptyPermissions, mcp: [{ ...resource, approved: true }] })
+    await openGroupServices()
+    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.change(screen.getByLabelText('服务类型'), { target: { value: resource.name } })
+    fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'http://10.0.0.2:8766/mcp' } })
+    fireEvent.change(screen.getByLabelText('额外下载地址'), { target: { value: 'http://10.0.0.2:8081' } })
+    const token = screen.getByLabelText('Bearer 凭据') as HTMLInputElement
+    expect(token.type).toBe('password')
+    fireEvent.change(token, { target: { value: exampleToken } })
+    fireEvent.submit(token.form!)
+    const approve = await screen.findByRole('button', { name: '放行 shiyun_uc' })
+    expect(token.value).toBe('')
+    expect(groupRequests()).toHaveLength(2)
+    expect(screen.getByText(/HTTP 明文传输凭据/)).toBeTruthy()
+    fireEvent.click(approve)
+    fireEvent.click(screen.getByRole('button', { name: '确认放行' }))
+    await screen.findByRole('button', { name: '撤销放行 shiyun_uc' })
+    expect(groupRequests()).toEqual([
+      [owner, 'POST', 'permissions?profile=default', grantEditor],
+      [owner, 'POST', 'configure?profile=default', { ...grantEditor, server: 'shiyun_uc', remove: false,
+        protocol: 'auto', token: exampleToken, url: 'http://10.0.0.2:8766/mcp', ca: '', ca_pem: '',
+        download_origins: ['http://10.0.0.2:8081'], fingerprint: '' }],
+      [owner, 'POST', 'mcp?profile=default', { ...grantEditor, server: resource.name,
+        fingerprint: resource.fingerprint, approved: true }]
+    ])
+  })
+
+  it('drops credentials when switching to anonymous AList and never replays an uncertain save', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(emptyPermissions)
+      .mockRejectedValueOnce(Object.assign(new Error(exampleToken), { body: JSON.stringify({ detail: exampleToken }) }))
+    await openGroupServices()
+    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'https://10.0.0.2:18876/mcp' } })
+    expect((screen.getByLabelText('协议模式') as HTMLSelectElement).value).toBe('legacy')
+    fireEvent.change(screen.getByLabelText('CA 证书路径'), { target: { value: '/profiles/group-public/mcp-ca/test.pem' } })
+    fireEvent.change(screen.getByLabelText('Bearer 凭据'), { target: { value: exampleToken } })
+    fireEvent.change(screen.getByLabelText('服务类型'), { target: { value: 'alist_guest' } })
+    expect(screen.queryByLabelText('Bearer 凭据')).toBeNull()
+    expect(screen.queryByLabelText('CA 证书路径')).toBeNull()
+    fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'http://10.0.0.2:5279' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+    await screen.findByText(/操作结果尚未核实/)
+    expect(screen.queryByText(exampleToken)).toBeNull()
+    expect(groupRequests()[1]).toEqual([owner, 'POST', 'configure?profile=default', {
+      ...grantEditor, server: 'alist_guest', token: '', url: 'http://10.0.0.2:5279', ca: '', ca_pem: '',
+      protocol: 'auto', remove: false, download_origins: [], fingerprint: ''
+    }])
+    expect(groupRequests()).toHaveLength(2)
+  })
+
+  it('rejects mixed PEM files locally and submits only the chosen group CA for server verification', async () => {
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce(emptyPermissions)
+      .mockResolvedValueOnce({ ...emptyPermissions, mcp: [
+        { ...resource, name: 'tg_channels', protocol: 'legacy', has_ca: true, insecure_lan: false }
+      ] })
+    await openGroupServices()
+    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'https://10.0.0.2:18876/mcp' } })
+    fireEvent.change(screen.getByLabelText('Bearer 凭据'), { target: { value: exampleToken } })
+    const input = screen.getByLabelText('上传 CA 证书')
+    const publicBlock = '-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n'
+    const mixed = new File([publicBlock, '-----BEGIN PRIVATE KEY-----\n'], 'bad.pem')
+    fireEvent.change(input, { target: { files: [mixed] } })
+    await screen.findByText(/不能包含私钥/)
+    expect((screen.getByRole('button', { name: '保存配置' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(groupRequests()).toHaveLength(1)
+    fireEvent.change(input, { target: { files: [new File([publicBlock], 'ca.crt')] } })
+    await screen.findByText(/已选择公开证书/)
+    expect(screen.queryByLabelText('CA 证书路径')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+    await screen.findByText(/已配置 CA/)
+    expect(groupRequests()[1]).toEqual([owner, 'POST', 'configure?profile=default', {
+      ...grantEditor, server: 'tg_channels', token: exampleToken, url: 'https://10.0.0.2:18876/mcp', ca: '',
+      ca_pem: publicBlock, protocol: 'legacy', remove: false, download_origins: [], fingerprint: ''
+    }])
+    expect(JSON.stringify(groupRequests())).not.toContain('PRIVATE KEY')
+  })
+
+  it('ignores late results when the owner switches to another agent', async () => {
+    let finish: (result: unknown) => void = () => {}
+    api.mockResolvedValueOnce(paired).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    rest.mockResolvedValue(groupState)
+    render(<WechatNative />)
+    fireEvent.click(await screen.findByRole('button', { name: '群资源服务' }))
+    await waitFor(() => expect(groupRequests()).toHaveLength(1))
+    setOwner('test-a', 'group-public')
+    await act(async () => finish({ ...emptyPermissions, mcp: [resource] }))
+    expect(screen.queryByText('shiyun_uc')).toBeNull()
+    expect(screen.queryByRole('region', { name: '微信群授权' })).toBeNull()
+  })
+})

@@ -155,21 +155,6 @@ def check_m3(doc):
                     not re.fullmatch(pattern, "wxid_person"), "room ID only")
     require({"nickname", "remark", "is_friend", "target", "cached_at"} <=
             set(schemas["Contact"]["required"]), "contact identity and friendship fields")
-    for op in paths["/people"].values():
-        require(op["x-required-scope"] == "people.manage", "people access")
-        response = op["responses"]["200"]["content"]["application/json"]["schema"]
-        require(set(resolve(doc, response)["required"]) == {"binding", "people"}, "bound people")
-    put = paths["/people"]["put"]["requestBody"]
-    body = resolve(doc, put["content"]["application/json"]["schema"])
-    require(put["required"] and body["required"] == ["people"] and
-            not body["additionalProperties"] and set(body["properties"]) == {"people"},
-            "only an explicit list replaces grants")
-    people = resolve(doc, body["properties"]["people"])
-    require(people["type"] == "array" and people["uniqueItems"] and people["maxItems"] == 500
-            and people.get("minItems", 0) == 0, "people bounds and explicit clear")
-    person = resolve(doc, people["items"])["pattern"]
-    require(re.fullmatch(person, "wxid_test-1") and not re.fullmatch(person, "123@chatroom"),
-            "per-person grants only")
     action = schemas["ActionRequest"]
     require(paths["/actions"]["post"]["x-controlled-target-scope"] == "people.manage"
             and action["if"] == {"required": ["delivery"]}
@@ -194,7 +179,8 @@ def check_m3(doc):
     group, quote_props = mention["properties"], bot_quote["properties"]
     require(set(msg["properties"]) == {"message_id", "conversation", "direction", "sender_id", "kind",
             "text", "native_mentions", "mentions_verified", "mentions_all", "mentions_self",
-            "owner_bot_quote", "quoted_media", "quoted"}, "only current message evidence belongs on the wire")
+            "owner_bot_quote", "quoted_media", "quoted", "room_grant"},
+            "only current message evidence belongs on the wire")
     require(room_rule["if"]["properties"]["conversation"]["properties"]["type"]["const"] == "room"
             and group["mentions_verified"]["const"] is True and group["mentions_self"]["const"] is True
             and group["mentions_all"]["const"] is False and group["native_mentions"]["minItems"] == 1
@@ -215,6 +201,63 @@ def check_m3(doc):
         event_error = expired["content"]["application/json"]["schema"]
         require(any("cursor_range" in clause.get("required", ()) for clause in event_error["allOf"]),
                 "event gap must return available range")
+
+
+def check_room_grants(doc):
+    profile = doc["x-room-grants"]
+    require(profile["since"] == "0.15.0" and profile["paired-client"] == "wechat-native"
+            and profile["peer-requires"] == ["m3", "m4", "phase2", "room_grants"]
+            and profile["capability"] == {"name": "room_grants", "direction": "receive"},
+            "paired and negotiated room admission")
+    require(profile["session-scope"] == ["binding", "room", "sender"]
+            and profile["triggers"] == ["verified_native_mention", "owner_bot_quote"]
+            and profile["reply-to"] == "same_room_event"
+            and all(profile[k] is False for k in ("requires-friend", "allow-personal-fallback",
+                                                 "allow-admin-origin", "backfill-history")),
+            "public room members cannot acquire individual or owner authority")
+    paths, schemas = doc["paths"], doc["components"]["schemas"]
+    for op in paths["/people"].values():
+        require(op["x-required-scope"] == "people.manage" and op["x-required-client"] == "wechat-native",
+                "only the paired client can manage room grants")
+        response = resolve(doc, op["responses"]["200"]["content"]["application/json"]["schema"])
+        require(response is schemas["People"] and not response["additionalProperties"]
+                and set(response["required"]) == response["properties"].keys() == {"binding", "people", "rooms"}
+                and resolve(doc, response["properties"]["binding"]) is schemas["Binding"],
+                "read and update both return bound person and room lists")
+    put = paths["/people"]["put"]
+    request = put["requestBody"]
+    body = resolve(doc, request["content"]["application/json"]["schema"])
+    require(request["required"] and body["required"] == ["people"] and not body["additionalProperties"]
+            and body["properties"].keys() == {"people", "rooms"} and "default" not in body["properties"]["rooms"]
+            and profile["require-explicit-rooms-when-active"] is True
+            and put["x-max-json-bytes"] == 192 * 1024 and "413" in put["responses"],
+            "an older sender-only client cannot silently remove active room grants")
+    header = doc["components"]["parameters"]["RoomGrants"]
+    require(profile["client-header"] == header["name"] == "X-Wechat-Room-Grants"
+            and header["in"] == "header" and header["required"] is False
+            and header["schema"] == {"type": "string", "const": "1"}, "room-aware client header")
+    for op in (paths["/events"]["get"], put):
+        require(sum(resolve(doc, p) is header for p in op["parameters"]) == 1
+                and op["responses"]["422"] == {"$ref": "#/components/responses/Error422"},
+                "old clients must not receive room events or replace active room grants")
+    for field, schema, identity, good, bad in (
+            ("people", "PeopleList", "PersonId", "wxid_test-1", "123@chatroom"),
+            ("rooms", "RoomGrantList", "RoomId", "123@chatroom", "wxid_test-1")):
+        items = resolve(doc, body["properties"][field])
+        require(items is schemas[schema] is resolve(doc, schemas["People"]["properties"][field])
+                and items["type"] == "array" and items["uniqueItems"] and items["maxItems"] == 500
+                and items.get("minItems", 0) == 0, "separately bounded, distinct, non-null " + field)
+        item = resolve(doc, items["items"])
+        require(item is schemas[identity] and re.fullmatch(item["pattern"], good)
+                and not re.fullmatch(item["pattern"], bad), "distinct person and room grant IDs")
+    message = schemas["Message"]
+    flag = message["properties"]["room_grant"]
+    scoped = message["dependentSchemas"]["room_grant"]["properties"]
+    require(profile["event-flag"] == "data.room_grant" and flag["type"] == "boolean" and flag["const"] is True
+            and "room_grant" not in message["required"]
+            and scoped["message_id"]["pattern"] == "^[1-9][0-9]{0,18}$"
+            and scoped["conversation"]["properties"]["type"] == {"const": "room"},
+            "room marker must be true, on a native room event and never on a private message")
 
 
 def check_m4(doc):
@@ -450,14 +493,16 @@ def check_m5(doc):
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
     send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron",
                  "owner_dm_direct", "owner_room_direct"}
-    require(names.keys() == directions.keys() | send_only | {"favorites_owner"} and len(rules) == len(names)
+    require(names.keys() == directions.keys() | send_only | {"favorites_owner", "room_grants"}
+            and len(rules) == len(names)
             and all(names[k]["properties"] == {"direction": {"const": "send"},
                                                "max_bytes": False, "mime_types": False}
                     for k in send_only)
             and names["favorites_owner"]["properties"] == {"direction": {"enum": ["read", "send"]},
                                                            "max_bytes": False, "mime_types": False}
-            and names["voice"]["properties"] == {"direction": {"const": "receive"},
-                                                  "max_bytes": False, "mime_types": False}
+            and all(names[k]["properties"] == {"direction": {"const": "receive"},
+                                               "max_bytes": False, "mime_types": False}
+                    for k in ("voice", "room_grants"))
             and all(names[k]["properties"]["direction"]["enum"] == directions[k]
                     for k in ("video", "quote")), "capability directions")
     video = names["video"]["properties"]
@@ -679,7 +724,7 @@ def check_admin_delivery(doc):
 
 def check_room_mention(doc):
     profile = doc["x-room-mention"]
-    require(doc["info"]["version"] == "1.0.0-draft.13" and profile["since"] == "0.10.0"
+    require(profile["since"] == "0.10.0"
             and profile["extends"] == "x-admin-delivery"
             and profile["peer-requires"] == ["m3", "m4", "phase2", "room_mention"]
             and profile["capability"] == {"name": "room_mention", "direction": "send"}
@@ -812,6 +857,7 @@ def check_fixture(doc, fixture):
 def main():
     doc = read("openapi.json")
     require(doc["openapi"].startswith("3.1."), "OpenAPI version")
+    require(doc["info"]["version"] == "1.0.0-draft.14", "mobile protocol version")
     require([s["url"] for s in doc["servers"]] == ["https://phone.invalid/v1"],
             "placeholder HTTPS only")
     require(doc["security"] == [{"clientCertificate": []}]
@@ -827,6 +873,7 @@ def main():
     count = check_operations(doc)
     check_delivery(doc)
     check_m3(doc)
+    check_room_grants(doc)
     check_m4(doc)
     check_m5(doc)
     check_uploads(doc)
@@ -836,7 +883,8 @@ def main():
     check_room_mention(doc)
     check_fixture(doc, read("fixtures/m1.json"))
     print(f"PASS offline contract ({count} operations, M1 fixture, M2/M3/M4/M5 profiles, Phase 2/3, "
-          "admin delivery, typing, owner DM/room, owner favorites, native quoted media, single/batch/Cron room mentions)")
+          "admin delivery, typing, owner DM/room, owner favorites, native quoted media, "
+          "room grants, single/batch/Cron room mentions)")
 
 
 if __name__ == "__main__":

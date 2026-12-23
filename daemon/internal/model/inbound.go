@@ -59,6 +59,9 @@ type Inbound struct {
 	// emitted only by the paired phone after checking the live outbound row.
 	// The ledger binds it to Quoted.MessageID and the owner pin.
 	OwnerBotQuote string `json:"owner_bot_quote,omitempty"`
+	// Assigned by the phone ledger, never the Hook. This message belongs
+	// exclusively to the room profile, even if the sender is the owner.
+	RoomGrant bool `json:"room_grant,omitempty"`
 
 	// Populated only by the phone ledger on an authorized media lookup.
 	MediaUntil time.Time `json:"-"`

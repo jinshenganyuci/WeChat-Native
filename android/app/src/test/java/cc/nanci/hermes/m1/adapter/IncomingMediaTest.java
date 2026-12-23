@@ -35,6 +35,29 @@ public final class IncomingMediaTest {
         assertFalse(IncomingMedia.matches(room, 4, 9, "filehelper", room, 4, 9, 0));
     }
 
+    @Test public void fetchGrantOnlyReplacesFriendshipForThisExactRoom() throws Exception {
+        String room = "331@chatroom", stranger = "wxid_stranger";
+        assertTrue(IncomingMedia.fetchRooms(null, room).isEmpty());
+        assertTrue(IncomingMedia.fetchRooms(false, room).isEmpty());
+        for (Object invalid : new Object[]{1, "true", room, "", Set.of(room)}) {
+            assertThrows(IncomingMedia.Missing.class, () -> IncomingMedia.fetchRooms(invalid, room));
+        }
+        for (String target : new String[]{null, "", stranger, "other@chatroom2", "filehelper"}) {
+            assertThrows(IncomingMedia.Missing.class, () -> IncomingMedia.fetchRooms(true, target));
+        }
+        Set<String> scope = IncomingMedia.fetchRooms(true, room);
+        assertEquals(Set.of(room), scope);
+        for (int type : new int[]{3, 34, 43, 62, 47, 49, 0x100031, 0x41000031, NativeInbox.APP_QUOTE}) {
+            NativeInbox.Header h = new NativeInbox.Header(4, 9, room, type, stranger, 0, null, scope);
+            assertTrue(IncomingMedia.senderAllowed(null, "self", h));
+            assertFalse(IncomingMedia.senderAllowed(null, stranger, h));
+            assertNull(h.recipients("self", null));
+            assertFalse(new NativeInbox.Header(4, 9, "332@chatroom", type, stranger, 0, null, scope).roomGrant);
+            assertFalse(new NativeInbox.Header(4, 9, stranger, type, stranger, 0, null, scope).roomGrant);
+            assertFalse(IncomingMedia.matches(room, 4, 9, stranger, "332@chatroom", 4, 9, 0));
+        }
+    }
+
     @Test public void quotedMediaFetchRequiresASeparateNativeIDAndRoom() throws Exception {
         String room = "331@chatroom";
         assertEquals(0, IncomingMedia.quotedMessageId(false, null, "friend", 34, "voice"));

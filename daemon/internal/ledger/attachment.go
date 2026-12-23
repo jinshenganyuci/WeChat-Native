@@ -22,8 +22,9 @@ func nativeMessageID(id string) bool {
 // A public event ID is a lookup key, never a bearer token. Call again before
 // releasing staged bytes; no database transaction spans native or network I/O.
 func (s *Store) InboundMedia(client string, b model.Binding, eventID string) (model.Inbound, error) {
+	lease := s.delivery().roomLease()
 	return transact(s, &b, func(tx *sql.Tx, now time.Time) (model.Inbound, error) {
-		return inboundMedia(tx, now, client, b, eventID)
+		return inboundMedia(tx, now, client, b, eventID, lease)
 	})
 }
 
@@ -46,8 +47,9 @@ func (s *Store) ClaimTranscript(client string, b model.Binding, eventID string) 
 }
 
 func (s *Store) claimFetch(client string, b model.Binding, eventID string, transcript bool) (model.Inbound, bool, error) {
+	lease := s.delivery().roomLease()
 	result, err := transact(s, &b, func(tx *sql.Tx, now time.Time) (downloadClaim, error) {
-		m, err := inboundMedia(tx, now, client, b, eventID)
+		m, err := inboundMedia(tx, now, client, b, eventID, lease)
 		if err != nil {
 			return downloadClaim{}, err
 		}
@@ -72,10 +74,17 @@ func (s *Store) claimFetch(client string, b model.Binding, eventID string, trans
 	return result.message, result.start, err
 }
 
-func inboundMedia(tx *sql.Tx, now time.Time, client string, b model.Binding, eventID string) (model.Inbound, error) {
+func inboundMedia(tx *sql.Tx, now time.Time, client string, b model.Binding, eventID, lease string) (model.Inbound, error) {
 	m, err := nativeEvent(tx, now, client, b, eventID)
 	if err != nil {
 		return model.Inbound{}, err
+	}
+	if m.RoomGrant {
+		if ok, err := leaseMatches(tx, client, b.Epoch, lease); err != nil {
+			return model.Inbound{}, err
+		} else if !ok {
+			return model.Inbound{}, model.ErrNotFound
+		}
 	}
 	switch m.Kind {
 	case "image", "native_gif", "file", "video", "voice":
@@ -119,15 +128,19 @@ func nativeEvent(tx *sql.Tx, now time.Time, client string, b model.Binding, even
 	}
 	var payload []byte
 	var localID, occurred int64
-	var messageID, sender string
-	err := tx.QueryRow(`SELECT e.data,i.local_id,i.message_id,i.sender,e.occurred
+	var messageID, sender, room string
+	var viaRoom bool
+	err := tx.QueryRow(`SELECT e.data,i.local_id,i.message_id,i.sender,e.occurred,COALESCE(rs.room,''),COALESCE(rs.via_room,0)
 		FROM events e JOIN incoming i USING(client,epoch,event_id)
-		JOIN people p ON p.client=i.client AND p.epoch=i.epoch AND p.person=i.sender
+		LEFT JOIN room_sources rs ON rs.event_id=i.event_id
+		LEFT JOIN room_grants g ON g.client=i.client AND g.epoch=i.epoch AND g.room=rs.room
+		LEFT JOIN people p ON p.client=i.client AND p.epoch=i.epoch AND p.person=i.sender
 		WHERE e.client=? AND e.epoch=? AND e.event_id=? AND e.kind='message'
 		AND e.occurred>? AND e.occurred<=?
-		AND p.start_after>=0 AND i.local_id>p.start_after`,
+		AND ((COALESCE(rs.via_room,0)=0 AND g.room IS NULL AND p.start_after>=0 AND i.local_id>p.start_after)
+		OR (rs.via_room=1 AND g.active=1 AND g.start_after>=0 AND i.local_id>g.start_after))`,
 		client, b.Epoch, eventID, now.Add(-replyWindow).UnixNano(), now.UnixNano()).
-		Scan(&payload, &localID, &messageID, &sender, &occurred)
+		Scan(&payload, &localID, &messageID, &sender, &occurred, &room, &viaRoom)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Inbound{}, model.ErrNotFound
 	}
@@ -136,6 +149,7 @@ func nativeEvent(tx *sql.Tx, now time.Time, client string, b model.Binding, even
 	}
 	var m model.Inbound
 	if json.Unmarshal(payload, &m) != nil || m.LocalID != 0 || !eligible(m) ||
+		m.RoomGrant != viaRoom || (room != "" || m.Conversation.Type == "room") && room != m.Conversation.ID ||
 		m.MessageID != messageID || !nativeMessageID(messageID) || m.SenderID != sender {
 		return model.Inbound{}, model.ErrNotFound
 	}

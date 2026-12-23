@@ -3,9 +3,13 @@ package cc.nanci.hermes.m1.adapter;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import org.junit.Test;
 
@@ -24,6 +28,69 @@ public final class NativeInboxTest {
                 .getBytes(StandardCharsets.UTF_8);
         return ByteBuffer.allocate(data.length + 10).put((byte) '{').putShort((short) 0)
                 .putInt(0).putShort((short) data.length).put(data).put((byte) '}').array();
+    }
+
+    @Test public void roomAndPersonGrantsAreExactIndependentAndBounded() throws Exception {
+        assertEquals(ALLOWED, NativeInbox.grants(1, i -> FRIEND, false));
+        assertEquals(Set.of(ROOM), NativeInbox.grants(1, i -> ROOM, true));
+        assertEquals(500, NativeInbox.grants(500, i -> i + "@chatroom", true).size());
+        assertEquals(500, NativeInbox.grants(500, i -> "wxid_" + i, false).size());
+        assertTrue(NativeInbox.grants(0, i -> null, false).isEmpty());
+        assertThrows(IOException.class, () -> NativeInbox.grants(501, i -> i + "@chatroom", true));
+        assertThrows(IOException.class, () -> NativeInbox.grants(2, i -> ROOM, true));
+        assertThrows(IOException.class, () -> NativeInbox.grants(1, i -> ROOM, false));
+        for (Object id : new Object[]{FRIEND, null, "*", 123, ROOM + "\n", "@chatroom", "x@chatroom2"}) {
+            assertThrows(IOException.class, () -> NativeInbox.grants(1, i -> id, true));
+        }
+        assertTrue(NativeInbox.baselineOnly(-1, Set.of(), Set.of(ROOM)));
+        assertFalse(NativeInbox.baselineOnly(0, Set.of(), Set.of(ROOM)));
+        assertTrue(NativeInbox.baselineOnly(24, Set.of(), Set.of()));
+    }
+
+    @Test public void groupMembersDoNotAcquirePersonalOrCrossRoomAdmission() throws Exception {
+        String stranger = "wxid_stranger";
+        Map<String, Boolean> friends = new HashMap<>();
+        for (String member : new String[]{stranger, FRIEND}) {
+            NativeInbox.Header h = new NativeInbox.Header(1, 100, ROOM, 1, member, 1, FRIEND, Set.of(ROOM));
+            assertTrue(h.admitted(null, SELF, ALLOWED, friends));
+            assertTrue(h.roomGrant);
+            assertEquals(FRIEND.equals(member), h.owner);
+            assertEquals(Set.of(SELF), h.recipients(SELF, mention(SELF)));
+            assertNull(h.recipients(SELF, null));
+            assertNull(h.body("wxid_forged:\n" + member + ":\n@me hi"));
+        }
+        assertTrue(friends.isEmpty());
+        for (String chat : new String[]{stranger, "other@chatroom", "3321@chatroom2"}) {
+            NativeInbox.Header h = new NativeInbox.Header(2, 101, chat, 1, stranger, 2, FRIEND, Set.of(ROOM));
+            assertFalse(h.roomGrant);
+            assertFalse(h.admitted(null, SELF, ALLOWED, friends));
+        }
+        // A fresh scan after revocation never inherits the previous room grant.
+        NativeInbox.Header next = new NativeInbox.Header(3, 102, ROOM, 1, stranger, 3, FRIEND, Set.of());
+        assertFalse(next.admitted(null, SELF, ALLOWED, friends));
+        assertFalse(next.admitted(null, SELF, Set.of(stranger), Map.of(stranger, false)));
+        assertTrue(next.admitted(null, SELF, Set.of(stranger), Map.of(stranger, true)));
+    }
+
+    @Test public void groupGrantCannotExemptStrangersFromNativeMentionsOrSelectSystemRows() throws Exception {
+        for (long type : new long[]{1, 3, 34, 43, 47, 49, 62, 0x100031, 0x41000031, NativeInbox.APP_QUOTE}) {
+            NativeInbox.Header h = new NativeInbox.Header(1, 100, ROOM, type, "wxid_stranger", 1, FRIEND, Set.of(ROOM));
+            assertTrue(h.admitted(null, SELF, Set.of(), Map.of()));
+            assertNull(h.recipients(SELF, null));
+            assertNull(h.recipients(SELF, null, "candidate"));
+            assertNull(h.recipients(SELF, mention("all")));
+            assertNull(h.recipients(SELF, mention("other")));
+            assertNull(h.recipients(SELF, new byte[]{1, 2}));
+            assertEquals(Set.of(SELF), h.recipients(SELF, mention(SELF)));
+        }
+        for (String id : new String[]{SELF, "gh_bot", "filehelper", null, "", "wxid_a\n", ROOM}) {
+            NativeInbox.Header h = new NativeInbox.Header(1, 100, ROOM, 1, id, 1, FRIEND, Set.of(ROOM));
+            assertFalse(h.admitted(null, SELF, ALLOWED, Map.of()));
+        }
+        for (long type : new long[]{0, 10000}) {
+            NativeInbox.Header h = new NativeInbox.Header(1, 100, ROOM, type, FRIEND, 1, FRIEND, Set.of(ROOM));
+            assertFalse(h.admitted(null, SELF, ALLOWED, Map.of()));
+        }
     }
 
     @Test public void privateIdentityIgnoresTheMessageBodyAndMentions() {

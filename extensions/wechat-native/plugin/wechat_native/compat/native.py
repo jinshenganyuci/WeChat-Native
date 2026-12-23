@@ -49,7 +49,9 @@ _MODULES = {
     'gateway.session_ingress': ('admission_author', 'executing_admission', 'viewer_turn'),
     'gateway.session_policy': ('active_policy',),
     'hermes_cli': ('profiles', 'projects_db'),
-    'hermes_cli.config': ('atomic_config_replace', 'read_user_config_raw'),
+    'hermes_cli.config': ('atomic_config_replace', 'read_user_config_raw', 'user_config_edit',
+                          '_env_write_lock', '_write_env_lines', '_quote_env_value', 'require_env_writable'),
+    'hermes_cli.dotenv_parser': ('parse_dotenv_bindings_text',),
     'hermes_cli.config_backend': (
         'CONFIG_MUTATION_LOCK',
         'ConfigBackendUnavailable',
