@@ -40,12 +40,20 @@ def _commit(service, pump, ticket, parts, owned, quote):
     return False
 
 
-async def stage_response(service, ticket, event, extracted, content, *, quote=None):
+async def stage_response(service, ticket, event, extracted, content, *, quote=None, group_broker=None):
     """Snapshot media before Hermes releases tool artifacts. Enqueue one batch even for captions."""
     if ticket.event.get("data", {}).get("room_grant") is True:
         # Never resolve any model-provided path or URL in a public room.
-        from . import group_resources
-        return await asyncio.to_thread(group_resources.commit, service, ticket, content)
+        # A profile rescan can replace the plugin module in sys.modules
+        # while a live adapter still holds its original ContextVar. Only
+        # the broker which opened this exact turn can release the batch.
+        if group_broker is None:
+            return False
+        try:
+            return await asyncio.to_thread(group_broker.commit, service, ticket, content)
+        except Exception as exc:
+            group_broker.log.warning("group_attachment_failed reason=%s", type(exc).__name__)
+            raise
     from ..compat.native import cache_image_from_url
 
     pump = service.pump

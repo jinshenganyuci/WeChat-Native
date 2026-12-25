@@ -94,6 +94,13 @@ cfg = home / "config.yaml"
 c = yaml.safe_load(cfg.read_text())
 c.update(
     gateway={"multiplex_profiles": True},
+    mcp_servers={
+        "alist": {"url": "http://10.233.115.1:5248/mcp",
+                  "headers": {"Authorization": "Bearer " + "$" + "{ALIST_TOKEN}"}},
+        "shiyun_uc": {"url": "http://10.233.115.1:8766/mcp",
+                      "headers": {"Authorization": "Bearer " + "$" + "{SHIYUN_UC_TOKEN}"}},
+        "private_memory": {"url": "http://10.233.115.1:18000/mcp"},
+    },
     plugins={**c.get("plugins", {}), "enabled": c.get("plugins", {}).get("enabled", []) + ["wechat_native"]},
     platforms={"wechat_native": {"enabled": True}},
     model={"provider": "custom:lab", "default": "lab-standard", "context_length": 65536, "streaming": False},
@@ -109,5 +116,8 @@ c.update(
 cfg.write_text(yaml.safe_dump(c, allow_unicode=True))
 with (home / ".env").open("a") as f:
     f.write("\nLAB_API_KEY=" + secrets.token_hex(24) + "\n")
+    for key in ("SHIYUN_UC_TOKEN", "ALIST_TOKEN"):
+        f.write(key + "=" + secrets.token_hex(24) + "\n")
+os.chmod(home / ".env", 0o600)
 os.chown(home / ".env", 10000, 10000)
 print("seeded isolated paired state and custom model")

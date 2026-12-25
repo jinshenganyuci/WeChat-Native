@@ -11,7 +11,7 @@ name=$(cat tmp/name)
 [[ $name =~ ^wn-live-[0-9a-f]{12}$ ]]
 own() {
     test "$(docker inspect -f '{{index .Config.Labels "wn.live"}}' "$name")" = "$name"
-    test "$(docker inspect -f '{{.Config.Image}}' "$name")" = 'ghcr.io/jinshenganyuci/docker-hermes@sha256:af55802d50dff2fa5f7a2775668d9e775ada1744a4d9226572e50b79111fdd30'
+    test "$(docker inspect -f '{{.Image}}' "$name")" = "$(cat tmp/image)"
 }
 own
 test "$(docker network inspect "$name" -f '{{index .Labels "wn.live"}} {{len .Containers}}')" = "$name 1"
@@ -28,10 +28,11 @@ ui() {
     own
     nsenter --target "$(docker inspect -f '{{.State.Pid}}' "$name")" --net node "$here/ui.cjs" "$1"
 }
-ui upgrade
-ui rollback
-ui upgrade
 ui create
+own
+docker exec -u 10000:10000 "$name" hermes --profile ordinary chat -q LAB_UNBOUND \
+    --base-url http://10.233.115.1:18444/v1 --provider custom --model lab-standard >logs/normal-cli.log 2>&1
+grep -q 'OK LAB_UNBOUND' logs/normal-cli.log
 sleep 90
 python3 -B "$here/check.py" before
 own
@@ -42,4 +43,4 @@ own
 (cd build/lab && docker compose -p "$name" down --timeout 75)
 test "$(docker network inspect "$name" -f '{{index .Labels "wn.live"}} {{len .Containers}}')" = "$name 0"
 docker network rm "$name"
-echo 'PASS v1.0.8 signed upgrade, rollback, profiles, WebUI, sessions, resources, reboot and regrant'
+echo 'PASS v1.0.8 0.16.0 bundled profiles, WebUI, sessions, resources, reboot and regrant'

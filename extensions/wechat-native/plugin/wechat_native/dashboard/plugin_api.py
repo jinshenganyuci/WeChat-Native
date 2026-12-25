@@ -100,11 +100,14 @@ class MCPView(BaseModel):
     protocol: str = "auto"
     download_origins: list[str] = Field(default_factory=list)
     has_ca: bool = False
+    imported: bool = False
+    operations: list[str] = Field(default_factory=list)
 
 
 class PermissionsView(BaseModel):
     tools: list[str]
     mcp: list[MCPView]
+    available: list[MCPView] = Field(default_factory=list)
     ready: bool
     message: str
 
@@ -349,6 +352,12 @@ def _room_action(action, room_scope, room, profile, **options):
         return {'revoked': True}
     if action == 'model':
         return {'model': access.room_model(room, options['model'], expected_profile=profile)}
+    if action == 'link':
+        from _wn_dashboard.hermes.group_settings import link
+        try:
+            link(access, room, profile, **options)
+        except Exception:
+            raise HTTPException(409, 'group_stale', headers=_PRIVATE) from None
     if action == 'configure':
         from _wn_dashboard.hermes.group_settings import configure
         if (len(options['token']) > 4096 or len(options['ca_pem']) > 64 * 1024
@@ -369,7 +378,11 @@ def _room_action(action, room_scope, room, profile, **options):
                 or not re.fullmatch(r'[a-f0-9]{64}', options['fingerprint'])):
             raise HTTPException(400, 'invalid_request', headers=_PRIVATE)
         approval = (options['server'], options['fingerprint'], options['approved'])
-    return access.room_permissions(room, profile, approval=approval)
+    view = access.room_permissions(room, profile, approval=approval)
+    if view.get("ready"):
+        from _wn_dashboard.hermes.group_exports import available
+        view = dict(view, available=available(access.profiles, profile))
+    return view
 
 
 async def _room_request(request, action, **types):
@@ -395,6 +408,11 @@ async def room_model(request: Request):
 @groups.post('/permissions', response_model=PermissionsView)
 async def room_permissions(request: Request):
     return await _room_request(request, 'permissions')
+
+
+@groups.post('/link', response_model=PermissionsView)
+async def room_link(request: Request):
+    return await _room_request(request, 'link', server=str, fingerprint=str)
 
 
 @groups.post('/mcp', response_model=PermissionsView)

@@ -4,21 +4,23 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import suppress
-from contextvars import ContextVar
 import hashlib
 import json
+import logging
 from pathlib import Path
 from threading import Lock
 import time
 
+from .turn_context import turn_slot
 from ..core.access import AccessError, _encode
 from ..core.phone import PhoneError
 from ..core.spool import Unsendable, attachment_hint
 from ..core.transport_media import _MAX_LENGTH
-from . import group_alist, group_catalog, group_transport
+from . import group_alist, group_catalog, group_exports, group_transport
 from .friend_policy import GROUP_TOOL
 
-_current = ContextVar('wechat_group_resources', default=None)
+log = logging.getLogger("wechat_native")
+_current = turn_slot('wechat_group_resources')
 _DENIED = '此资源仅限已授权群内的当前提问使用。'
 # A reference is meaningful only for one speaker, one grant generation and
 # one approved endpoint. Cache no names, bearer credentials, links or contents.
@@ -138,7 +140,8 @@ class _Turn:
         entries = self.entries()
         if not query:
             return {'operations': '\n'.join(filter(None, (group_catalog.description(entries),
-                                                        group_alist.description(entries)))) or '本群尚未启用资源服务。'}
+                                                        group_alist.description(entries),
+                                                        group_exports.describe(entries)))) or '本群尚未启用资源服务。'}
         server, tool = query.get('server'), query.get('tool')
         delivery = query.get('delivery', 'auto')
         if (not isinstance(server, str) or server not in entries or not isinstance(tool, str)
@@ -150,7 +153,9 @@ class _Turn:
             return self.live(calling=True) and self.entries().get(server) == entry
 
         args = query.get('arguments', {})
-        if server in ('alist', 'alist_guest'):
+        if entry.get('_public_tools'):
+            view, asset = group_exports.public_query(entry, tool, args, allowed), None
+        elif server in ('alist', 'alist_guest'):
             view, asset = group_alist.run(server, entry, tool, args, allowed=allowed)
         else:
             args = group_catalog.validate(server, entry, tool, args)
@@ -189,15 +194,19 @@ def commit(service, ticket, text):
     """Only transfer ownership of private files after the durable outbox accepts them."""
     turn = _current.get()
     if not turn or turn.service is not service or turn.ticket is not ticket:
+        log.warning("group_attachment_context_lost")
         return False
     with turn.lock:
         if not turn.live() or not turn.files:
+            log.warning("group_attachment_no_lease closed=%s files=%d", turn.closed, len(turn.files))
             return False
         entries = turn.entries()
         if any(name not in entries or _digest(entries[name]) != fingerprint for name, fingerprint, _ in turn.files):
+            log.warning("group_attachment_approval_changed")
             return False
         parts = [dict(type='quote', text=text or '请查收附件。'), *(part for _, _, part in turn.files)]
         if not service.pump.stage_parts(ticket.event, ticket.token, parts):
+            log.warning("group_attachment_not_staged")
             return False
         turn.files.clear()
         turn.closed = True

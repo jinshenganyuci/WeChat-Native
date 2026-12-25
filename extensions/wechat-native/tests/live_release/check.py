@@ -47,14 +47,31 @@ def profile(prefix, display):
     return path, cfg, sorted(user for user, _ in sessions)
 
 
-room, cfg, speakers = profile("group", "隔离报账群")
 friend, _, contacts = profile("wx", "测试备注")
-assert "SOUL_TEST" in (room / "SOUL.md").read_text()
-assert "vision" in cfg["platform_toolsets"]["cli"] and cfg["voice"]["voice_chat_mode"] == "auto"
-assert not cfg["memory"]["memory_enabled"] and not cfg["memory"]["user_profile_enabled"]
-assert cfg["model"]["default"] == "lab-economy"
-assert contacts == ["wx_friend"]
-assert speakers == sorted(["alice", "bob", "owner"] + (["alice"] if phase == "after" else [])), speakers
+assert contacts == ["wx_friend", "wx_friend"], contacts
+if phase == "before":
+    room, cfg, speakers = profile("group", "隔离报账群")
+    assert "SOUL_TEST" in (room / "SOUL.md").read_text()
+    assert "vision" in cfg["platform_toolsets"]["cli"] and cfg["voice"]["voice_chat_mode"] == "auto"
+    assert not cfg["memory"]["memory_enabled"] and not cfg["memory"]["user_profile_enabled"]
+    assert cfg["model"]["default"] == "lab-economy"
+    assert speakers == ["alice", "alice", "bob", "owner"], speakers
+    assert cfg["wechat_group_mcp"] == {k: {"source": "default"} for k in ("alist_guest", "shiyun_uc")}
+    assert "SHIYUN_UC_TOKEN" not in (room / ".env").read_text()
+else:
+    assert not list((home / "profiles").glob("group-*"))
+    assert not list(home.glob(".wechat-retiring-*"))
+    assert not rows(state / "grants.sqlite", "SELECT 1 FROM wx_claim WHERE wxid LIKE '%@chatroom'")
+    assert not rows(state / "friend-mcp.sqlite3", "SELECT 1 FROM approvals")
+assert any("SCOPE LAB_CAP_OFF 0" in line for line in log)
+assert any("SCOPE LAB_CAP_ON " in line for line in log)
+assert "UNBOUND_SENTINEL" in (home / "profiles/ordinary/SOUL.md").read_text()
+assert not (home / "profiles/ordinary/.wechat-native-id").exists()
+assert any("LAB_UNBOUND" in line and "terminal" in line for line in log)
+assert any("DEFAULT_UNCHANGED True" in line for line in log)
+assert any("[['LAB_NEW']]" in line for line in log)
+assert any("[['LAB_FR_NEW']]" in line for line in log)
+assert any("LAB_BOB" in line and "LAB_QUOTE" in line for line in log)
 (project,) = rows(home / "projects.db", "SELECT id FROM projects WHERE name='WeChat-Native' AND archived=0")
 assert project in rows(home / "state.db", "SELECT project_id FROM sessions WHERE source='wechat_native'")
 assert not rows(home / "projects.db", "SELECT id FROM projects WHERE name LIKE '微信 · %' AND archived=0")
@@ -69,7 +86,7 @@ assert all(not l.endswith("True") for l in log if " ALIST " in l)
 assert sum("UPLOAD VERIFIED" in l for l in log) == (2 if phase == "after" else 1)
 if phase == "after":
     assert any("[['LAB_REGRANTED']]" in line for line in log)
-    assert any("LAB_REBOOT" in line and "LAB_FIRST" in line for line in log)
+    assert any("LAB_REBOOT" in line and "LAB_NEW" in line and "LAB_FIRST" not in line for line in log)
 
 for event in events:
     outputs = [a for a in actions if a["reply_to_event_id"] == event["event_id"]]
@@ -80,6 +97,11 @@ for event in events:
         continue
     assert all(a["target"] == data["conversation"] for a in outputs)
     kind = "quote" if data["conversation"]["type"] == "room" else "text"
+    if "/new" in tag or "/reset" in tag or "/群撤销" in tag or tag.startswith("CAP_"):
+        assert sum(a["content"]["type"] == kind and not a["content"].get("text", "").startswith(("⏳", "💭"))
+                   for a in outputs) == 1
+        assert not any(value in str(outputs) for value in ("DSML", "run_command", "/opt/data"))
+        continue
     assert (
         sum(a["content"].get("text") == "OK LAB_" + tag and a["content"]["type"] == kind for a in outputs)
         == 1

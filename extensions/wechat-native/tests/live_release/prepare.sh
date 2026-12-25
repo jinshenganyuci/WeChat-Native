@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
-test "$#" = 1
+test "$#" = 2
 test "$(uname -m)" = x86_64
 test -z "$(ls -A)"
 test -z "${HERMES_DISABLE_LAZY_INSTALLS+x}"
@@ -11,14 +11,16 @@ unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_ENV_FILES
 test "$(docker context show)" = default
 test "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" = unix:///var/run/docker.sock
 export COMPOSE_PROJECT_NAME=wn-live-$(openssl rand -hex 6)
-export HERMES_IMAGE=ghcr.io/jinshenganyuci/docker-hermes@sha256:af55802d50dff2fa5f7a2775668d9e775ada1744a4d9226572e50b79111fdd30
+export HERMES_IMAGE="$2"
+[[ $HERMES_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]
 revision=79d84229cc40e3b0076c78892a504c9e0618d5db
 mkdir -p tmp logs build/lab/scripts
 printf '%s\n' "$COMPOSE_PROJECT_NAME" >tmp/name
 for file in compose.yaml scripts/init.sh; do
     git -C "$1" show "$revision:$file" >"build/lab/$file"
 done
-docker image inspect "$HERMES_IMAGE" >/dev/null 2>&1 || docker pull --platform linux/amd64 "$HERMES_IMAGE"
+test "$(docker image inspect "$HERMES_IMAGE" -f '{{.Architecture}} {{.Id}}')" = "amd64 $HERMES_IMAGE"
+echo "$HERMES_IMAGE" >tmp/image
 test "$(docker image inspect "$HERMES_IMAGE" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$revision"
 test -z "$(ss -H -lnt |grep -E ':(38445|18444|5279) ' || true)"
 docker network create --label wn.live="$COMPOSE_PROJECT_NAME" --subnet 10.233.115.0/24 "$COMPOSE_PROJECT_NAME"

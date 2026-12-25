@@ -87,7 +87,13 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(broker.has_parts(self.ticket))
         # Hostile model output cannot contribute an attachment.
         fake = Obj(media_files=[('/etc/hosts', False)], images=[], local_files=[])
-        self.assertTrue(asyncio.run(outbound.stage_response(self.service, self.ticket, Obj(), fake, '本群资料')))
+        # Simulate a gateway rescan replacing the module between download
+        # and delivery. Only the broker retained by the adapter owns the turn.
+        args = self.service, self.ticket, Obj(), fake, '本群资料'
+        self.assertFalse(asyncio.run(outbound.stage_response(*args)))
+        with patch('wechat_native.hermes.group_resources') as reloaded:
+            self.assertTrue(asyncio.run(outbound.stage_response(*args, group_broker=broker)))
+            reloaded.commit.assert_not_called()
         event, proof, parts = self.pump.stage_parts.call_args.args
         self.assertIs(event, self.ticket.event)
         self.assertEqual((proof, len(parts)), (self.ticket.token, 2))

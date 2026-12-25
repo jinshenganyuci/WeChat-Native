@@ -62,6 +62,11 @@ class RoomProfiles(Profiles):
         self.create(name)
         self.models[name] = model or 'inexpensive'
 
+    def retire_group(self, name, identity):
+        if self.ids.get(name) != identity:
+            raise AccessError("changed")
+        del self.ids[name]
+
     def ensure_group_project(self, name, room, display):
         self.projects[name] = room, display
 
@@ -214,7 +219,9 @@ class RoomGrants(unittest.TestCase):
         self.assertTrue(a.route(event()))
         with self.assertRaises(AccessError):
             a.room_model(ROOM, 'other')
-        a.revoke_room(ROOM)
+        with self.assertRaisesRegex(AccessError, '清理待重试'):
+            a.revoke_room(ROOM)
+        self.assertEqual(self.profiles.ids['spare'], 'replaced')
         self.assertEqual(a.state()['rooms'], [])
 
     def test_lost_ack_and_offline_revocation_fail_closed_only_for_the_affected_room(self):

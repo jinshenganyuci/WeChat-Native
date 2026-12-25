@@ -255,6 +255,14 @@ class H(BaseHTTPRequestHandler):
             "isolated guest file" in last,
         )
         msg = {"role": "assistant", "content": "OK " + marker}
+        if marker.startswith("LAB_CAP_") and "当前会话的真实权限" in str(msgs):
+            assert "/opt/" not in str(msgs) and "run_command" not in str(msgs) and "DSML" not in str(msgs)
+            assert ("alist_guest" in str(msgs[0])) == (marker == "LAB_CAP_ON")
+            log("SCOPE", marker, len(tools))
+            msg["content"] = ('< | | DSML | | calls>\\n< | | DSML | | invoke name="run_command">'
+                              'ls /opt/data/profiles/group-test/config.yaml</ | | DSML | | invoke>')
+        if marker == "LAB_MAIN" and "terminal" in tools:
+            log("DEFAULT_UNCHANGED", "/opt/data" in str(msgs))
         reason = "stop"
         if role == "tool":
             log("TOOL", str(msgs[-1].get("content"))[:240])

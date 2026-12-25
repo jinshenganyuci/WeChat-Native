@@ -282,7 +282,7 @@ def call(entry, tool, arguments, *, allowed=None):
     u = _base(entry)
     server, tools = entry.get('_server'), entry.get('tools', {})
     _check(u.path.rstrip('/') == '/mcp' and isinstance(arguments, dict) and isinstance(tool, str)
-           and tool in _TOOLS.get(server, ())
+           and tool in _TOOLS.get(server, entry.get('_public_tools', ()))
            and ('include' not in tools or tool in tools['include']) and tool not in tools.get('exclude', ()),
            '该群未批准此资源操作。')
     _check(server not in _ALIST or not entry.get('headers'), 'AList 仅允许无凭据的访客查询。')

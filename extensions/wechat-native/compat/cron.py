@@ -475,6 +475,12 @@ _GROUP_EDITS = {
         ('            prefill_messages=(session_prefill(active_authority(runner), policy, src.chat_id) if policy\n'
          '                              else runner._prefill_messages) or None,',
          '            prefill_messages=prefill or None,'),
+        _insert("        return agent, found.reused\n",
+                """        source = ctx.source
+        if (getattr(getattr(source, "platform", None), "value", None) == "wechat_native"
+                and getattr(source, "profile", None) not in (None, "", "default")):
+            self._runner._delivery_adapter_for(source).bind_restricted_agent(agent, source, ctx.enabled_toolsets)
+"""),
         ('            skip_memory=bool(policy and policy.ignore_rules),',
          '            skip_memory=group_turn or bool(policy and policy.ignore_rules),'),
     ),

@@ -64,6 +64,121 @@ class GroupSettingsTests(unittest.TestCase):
         self.access.owner("admin")
         self.access.bind_room(self.room, self.name)
 
+    def test_default_catalog_bind_scoped_only_guest_no_credentials_and_rotation(self):
+        from wechat_native.hermes.group_settings import link
+        from wechat_native.hermes.group_exports import available
+        from wechat_native.hermes.friend_mcp import mcp_ssl_context
+        root = self.root / "config.yaml"
+        ca = self.root / "trusted.crt"
+        ca.write_bytes(certificate())
+        env = self.owner.read_text() + "TG_CHANNELS_TOKEN=fixture-telegram\n"
+        self.owner.write_text(env)
+        servers = {
+            "tg_channels": dict(url=self.tg["url"], ssl_verify=str(ca), protocol="legacy",
+                                headers={"Authorization": "Bearer $" + "{TG_CHANNELS_TOKEN}"}),
+            "shiyun_uc": dict(url=self.uc["url"], headers={"Authorization": "Bearer fixture-only-uc"}),
+            "alist": dict(url="http://10.22.11.6:5248/mcp", headers={"Authorization": "Bearer fixture-admin"}),
+            "video2gif": dict(url="http://10.22.11.6:18796/mcp", headers={"Authorization": "Bearer fixture-video"}),
+            "shiyun_quark": dict(url="http://10.22.11.6:18892/mcp", headers={"Authorization": "Bearer fixture-quark"}),
+            "public_index": dict(url="http://10.22.11.6:19001/mcp", tools={"include": ["search_resources"]}),
+            "console": dict(url="http://10.22.11.6:19002/mcp", tools={"include": ["terminal"]}),
+            "private_bridge": dict(command="stdio", url="http://10.22.11.6:19003/mcp",
+                                   tools={"include": ["list_resources"]}),
+        }
+        for name in ("private_memory", "company_memory", "yundian_nas", "playwright_vps", "tg_delivery"):
+            servers[name] = dict(url="http://10.22.11.6:18888/mcp", tools={"include": ["search_resources"]})
+        native.atomic_config_replace(root, dict(mcp_servers=servers))
+        baseline = root.read_bytes(), self.env.read_bytes()
+        choices = {row["name"]: row for row in available(self.profiles, self.name)}
+        self.assertEqual(set(choices), {"tg_channels", "alist_guest", "shiyun_uc", "video2gif",
+                                        "shiyun_quark", "public_index"})
+        self.assertNotIn("fixture-", str(choices))
+        self.assertNotIn(str(ca), str(choices))
+        self.assertNotIn("TOKEN", str(choices))
+        self.assertEqual(choices["alist_guest"]["host"], "10.22.11.6:5279")
+        self.assertFalse(self.profiles.group_mcp(self.name))
+        for key, choice in choices.items():
+            link(self.access, self.room, self.name, key, choice["fingerprint"])
+        loaded = self.profiles.group_mcp(self.name)
+        self.assertEqual(set(loaded), set(choices))
+        self.assertIsNotNone(mcp_ssl_context(loaded["tg_channels"]))
+        self.assertEqual(loaded["tg_channels"]["protocol"], "legacy")
+        self.assertEqual(loaded["tg_channels"]["headers"], {"Authorization": "Bearer fixture-telegram"})
+        self.assertEqual(loaded["alist_guest"], {"url": "http://10.22.11.6:5279", "_server": "alist_guest"})
+        self.assertEqual((root.read_bytes(), self.env.read_bytes()), baseline)
+        self.assertEqual(native.read_user_config_raw(self.cfg)["wechat_group_mcp"],
+                         {k: {"source": "default"} for k in choices})
+        self.owner.write_text(env.replace("fixture-telegram", "fixture-next"))
+        self.assertEqual(set(self.profiles.group_mcp(self.name)), set(choices) - {"tg_channels"})
+        with self.assertRaises(AccessError):
+            link(self.access, self.room, self.name, "tg_channels", choices["tg_channels"]["fingerprint"])
+        for key in ("company_memory", "alist", "tg_delivery", "console", "private_bridge"):
+            with self.assertRaises(AccessError):
+                link(self.access, self.room, self.name, key, choices["alist_guest"]["fingerprint"])
+        ca.unlink()
+        self.assertFalse(self.rows()["tg_channels"]["eligible"])
+        self.assertTrue(self.rows()["alist_guest"]["approved"])
+        self.assertEqual(self.owner.read_text(), env.replace("fixture-telegram", "fixture-next"))
+        self.save(server="public_index", url="", token="", ca="", protocol="", download_origins=[],
+                  fingerprint=choices["public_index"]["fingerprint"], remove=True)
+        self.assertNotIn("public_index", self.rows())
+
+    def test_retire_live_group_purges_approval_and_caches_but_not_external_links(self):
+        self.save(**self.uc)
+        self.approve("shiyun_uc")
+        identity = self.profiles.identity(self.name, create=False)
+        (self.home / "owner-link").symlink_to(self.owner)
+        (self.home / "state.db").write_bytes(b"history")
+        (self.home / "cache").mkdir(exist_ok=True)
+        (self.home / "cache" / "attachment").write_bytes(b"private")
+        self.assertTrue(self.profiles.approvals._read(self.name, identity))
+        self.access.revoke_room(self.room)
+        self.assertFalse(self.home.exists())
+        self.assertFalse(self.profiles.approvals._read(self.name, identity))
+        self.assertTrue(self.owner.is_file())
+        self.assertNotIn(self.name, self.access.state()["reserved"])
+
+    def test_retire_busy_profile_does_not_release_claim_before_retry(self):
+        from hermes_cli import profiles
+        with patch.object(profiles, "wait_profile_unowned", return_value=False):
+            with self.assertRaisesRegex(AccessError, "清理待重试"):
+                self.access.revoke_room(self.room)
+            self.assertTrue(self.home.exists())
+            self.assertFalse(self.access.is_group(self.name))
+        self.access.sync()
+        self.assertFalse(self.home.exists())
+        self.assertNotIn(self.name, self.access.state()["reserved"])
+
+    def test_retire_replaced_directory_stops_room_and_preserves_replacement(self):
+        previous = self.root / "previous"
+        self.home.rename(previous)
+        self.home.mkdir(mode=0o700)
+        note = self.home / "SOUL.md"
+        note.write_text("ordinary profile")
+        self.profiles.identity(self.name)
+        with self.assertRaisesRegex(AccessError, "清理待重试"):
+            self.access.revoke_room(self.room)
+        self.access.sync()
+        self.assertFalse(self.access.is_group(self.name))
+        self.assertEqual(note.read_text(), "ordinary profile")
+        self.assertTrue((previous / "config.yaml").exists())
+
+    def test_future_services_cannot_expand_tool_set_or_leak_raw_responses(self):
+        from wechat_native.hermes import group_exports, group_transport
+        entry = dict(_public_tools=["get_resource"])
+        def query(name, args):
+            return group_exports.public_query(entry, name, args, lambda: True)
+        with patch.object(group_transport, "call", return_value={
+                "id": "doc1", "name": "Manual", "headers": "secret", "path": "/internal"
+        }) as request:
+            for name, args in (("get_resource", {"id": "../secret"}), ("get_resource", {"id": "doc1", "shell": "x"}),
+                               ("list_resources", {}), ("terminal", {})):
+                with self.assertRaises(group_transport.ResourceError):
+                    query(name, args)
+            request.assert_not_called()
+            self.assertEqual(query("get_resource", {"id": "doc1"}), {"items": [{"id": "doc1", "name": "Manual"}]})
+            request.assert_called_once()
+
     def save(self, **fields):
         return configure(self.access, self.room, self.name, **fields)
 
@@ -248,7 +363,7 @@ class GroupSettingsTests(unittest.TestCase):
         self.access.revoke_room(self.room)
         with self.assertRaises(AccessError):
             self.save(**self.tg)
-        self.assertEqual((self.cfg.read_bytes(), self.env.read_bytes()), before)
+        self.assertFalse(self.home.exists())
         self.assertEqual(self.owner.read_text(), "MCP_PRIVATE_MEMORY_API_KEY=fixture-owner-secret\n")
 
     def test_partial_write_restores_configuration_and_drops_old_authorization(self):

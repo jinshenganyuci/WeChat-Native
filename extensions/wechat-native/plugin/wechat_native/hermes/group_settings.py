@@ -7,6 +7,7 @@ import stat
 
 from ..compat import native
 from ..core.access import AccessError
+from .group_exports import SOURCE, available
 from .friend_mcp import _GROUP, _GUEST, _key, validate_group_candidate
 
 _CA_LIMIT = 64 * 1024
@@ -205,7 +206,7 @@ def _change(home, old, server, url, token, ca, protocol, origins):
 def _publish(profiles, home, profile, identity, old, entries, server, fingerprint, token, remove):
     cfg_path, env_path = home / "config.yaml", home / ".env"
     new = dict(old, wechat_group_mcp=entries)
-    credential = server not in _GUEST
+    credential = server not in _GUEST and old.get("wechat_group_mcp", {}).get(server) != SOURCE
     if credential:
         before, cleared, after, env = _environment(env_path, _key(server), token)
         if not remove:
@@ -244,7 +245,7 @@ def configure(access, room, profile, *, server, url, token, ca, protocol, downlo
               fingerprint, remove=False, ca_pem=""):
     """Called only by the owner-admitted route. Never return raw config or secrets."""
     if (not all(isinstance(v, str) for v in (server, url, token, ca, protocol, fingerprint, ca_pem))
-            or type(remove) is not bool or server not in _GROUP
+            or type(remove) is not bool or (server not in _GROUP and not remove)
             or not isinstance(download_origins, list) or not all(isinstance(v, str) for v in download_origins)
             or (ca_pem and (ca or not url.startswith("https://")))
             or (remove and (not fingerprint or url or token or ca or ca_pem or protocol or download_origins))):
@@ -271,6 +272,8 @@ def configure(access, room, profile, *, server, url, token, ca, protocol, downlo
                 installed = False
                 try:
                     if remove:
+                        if server not in _GROUP and old != SOURCE:
+                            raise AccessError("请核对服务设置")
                         del entries[server]
                     else:
                         if ca_pem:
@@ -286,3 +289,34 @@ def configure(access, room, profile, *, server, url, token, ca, protocol, downlo
         raise
     except Exception:
         raise AccessError("无法保存群资源服务，请刷新后核对配置和审批状态") from None
+
+
+def link(access, room, profile, server, fingerprint):
+    """Only the owner can pin the exact snapshot displayed for this room."""
+    with access._db(write=True) as db:
+        identity = access.require_room_profile(db, room, profile)
+        profiles = access.profiles
+        home = profiles.path(profile)
+        path = home / "config.yaml"
+        _safe_files(home)
+        with native.CONFIG_MUTATION_LOCK, native.user_config_edit(path):
+            _safe_files(home)
+            if access.require_room_profile(db, room, profile) != identity:
+                raise AccessError("群授权已变化，请刷新后再操作")
+            row = next((r for r in available(profiles, profile) if r["name"] == server), None)
+            cfg = native.read_user_config_raw(path)
+            entries = cfg.get("wechat_group_mcp", {}).copy()
+            if not row or fingerprint != row["fingerprint"] or entries.get(server, SOURCE) != SOURCE:
+                raise AccessError("服务配置已变化，请刷新后再操作")
+            if server not in entries:
+                entries[server] = SOURCE.copy()
+                native.atomic_config_replace(path, dict(cfg, wechat_group_mcp=entries))
+            try:
+                view = profiles.approve_mcp(profile, server, fingerprint, True, group=True)
+                if not any(i["name"] == server and i["approved"] for i in view["mcp"]):
+                    raise AccessError("服务配置已变化，请刷新后再操作")
+            except BaseException:
+                profiles.approvals.record(profile, identity, server, fingerprint, False)
+                if server not in cfg.get("wechat_group_mcp", {}):
+                    native.atomic_config_replace(path, cfg)
+                raise

@@ -21,7 +21,7 @@ class ReleaseVersions(unittest.TestCase):
         self.assertEqual(re.findall(r'\bVersion: *"([^"]+)"', daemon), [version])
 
     def test_plugin_release(self):
-        version = '0.15.1'
+        version = '0.16.0'
         plugin = (PLUGIN / 'plugin.yaml').read_text()
         dashboard = json.loads((PLUGIN / 'dashboard/manifest.json').read_text())
         self.assertEqual(re.findall(r'(?m)^version: +(\S+) *$', plugin), [version])

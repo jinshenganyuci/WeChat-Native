@@ -1,10 +1,10 @@
 """Use the same authenticated owner context for favorites, messaging and scheduling."""
 from __future__ import annotations
 
-from contextvars import ContextVar
 import json
 import sqlite3
 
+from .turn_context import turn_slot
 from ..core.access import AccessError
 from ..core.favorites import (
     TOOL, KINDS, FavoriteError, _ACTIONS, _DENIED, _execute, _verified_owner,
@@ -15,7 +15,7 @@ from ..core.phone import PhoneError
 __all__ = ('TOOL', 'KINDS', 'FavoriteError', 'begin_turn', 'end_turn', 'command', 'is_command',
            'owner_ticket', 'register_tool')
 
-_SCOPE = ContextVar("wechat_native_favorite_scope", default=None)
+_SCOPE = turn_slot("wechat_native_favorite_scope")
 
 
 def begin_turn(adapter, ticket, prepared_text=None):

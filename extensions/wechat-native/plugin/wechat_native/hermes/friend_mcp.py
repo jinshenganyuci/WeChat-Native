@@ -148,6 +148,9 @@ def mcp_ssl_context(entry):
         return ssl.create_default_context()
     if not isinstance(value, str) or not entry.get("_ca_sha256"):
         raise AccessError("MCP 证书未通过审核")
+    if entry.get("_owner_ca"):
+        from .group_exports import ca_context
+        return ca_context(value, entry["_ca_sha256"])[0]
     return _certificate(Path(value).parent.parent, value, digest=entry["_ca_sha256"])[0]
 
 
@@ -160,10 +163,10 @@ def validate_group_candidate(home, name, entry, token):
     _endpoint(home, name, entry, {_key(name): token}, group=True, preview=True)
 
 
-def _endpoint(home, name, entry, env, *, group, preview=False):
+def _endpoint(home, name, entry, env, *, group, preview=False, exported=False):
     if (not isinstance(entry, dict) or set(entry) - _FIELDS - ({"download_origins"} if group else set())
             or any(type(entry.get(k, False)) is not bool for k in ("enabled", "disabled"))
-            or (name not in _GROUP if group else not _safe_name(name))):
+            or (name not in _GROUP if group and not exported else not _safe_name(name))):
         raise AccessError("服务名或配置项不在此档案允许的范围内")
     parsed = _url(entry.get("url"), lan_only=group)
     if group:
@@ -172,7 +175,7 @@ def _endpoint(home, name, entry, env, *, group, preview=False):
             paths.update({"", "/", "/api/fs", "/api/fs/"})
             if entry.get("headers", {}) != {}:
                 raise AccessError("群内 AList 仅允许无认证的 guest 只读服务")
-        elif not entry.get("headers"):
+        elif not exported and not entry.get("headers"):
             raise AccessError("该群资源服务需要本档案专用的 Bearer 密钥")
         if parsed.path not in paths:
             raise AccessError("请使用 /mcp 端点，AList guest 也可使用根地址或 /api/fs")
@@ -254,6 +257,12 @@ class MCPApprovals:
             return dict(db.execute("SELECT server, digest FROM approvals WHERE scope=? AND name=? AND identity=?",
                                    (self.scope, name, identity)))
 
+    def forget(self, name, identity):
+        if self._read(name, identity):
+            with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+                db.execute("DELETE FROM approvals WHERE scope=? AND name=? AND identity=?",
+                           (self.scope, name, identity))
+
     def record(self, name, identity, server, digest, approved):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.close(_private(self.path))
@@ -280,6 +289,12 @@ class MCPApprovals:
         if isinstance(native, dict):
             credentials.update(_key(n) for n in native if isinstance(n, str) and _NAME.fullmatch(n)
                                and _key(n) in env)
+        exports = {}
+        if group:
+            from .group_exports import SOURCE, catalog
+            sources = [k for k, entry in entries.items() if entry == SOURCE]
+            if sources:
+                exports = catalog(home.parent.parent, self, name, identity, only=sources)
         directory = home.stat()
         for server, entry in entries.items():
             if (not isinstance(server, str) or not _NAME.fullmatch(server) or not isinstance(entry, dict)
@@ -291,6 +306,18 @@ class MCPApprovals:
             aliases.add(alias)
             if group and server in _GROUP - _GUEST and alias in env:
                 credentials.add(alias)
+            if group and entry == SOURCE:
+                if server not in exports:
+                    result.append(dict(name=server, host="", fingerprint=_digest([name, identity, server]),
+                                       eligible=False, approved=False, imported=True,
+                                       reason="主智能体服务已停用或配置已变化，请检查后重新放行。"))
+                else:
+                    row, resolved = exports[server]
+                    row["approved"] = granted.get(server) == row["fingerprint"]
+                    result.append(row)
+                    if row["approved"] and _resolved is not None:
+                        _resolved[server] = resolved
+                continue
             reason = ""
             try:
                 endpoint, credential, ca, ca_hash = _endpoint(home, server, entry, env, group=group)

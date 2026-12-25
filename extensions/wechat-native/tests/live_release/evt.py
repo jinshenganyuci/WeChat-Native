@@ -21,6 +21,8 @@ def evt(tag, sender="owner", mode="at", room="101@chatroom"):
         mentions_self=at,
         mentions_all=False,
     )
+    if tag.startswith("CAP_"):
+        data["text"] += " 你能干啥，接入了什么 MCP？"
     if not dm:
         data.update(room_grant=True)
     if mode in ("quote", "ownerquote", "userquote"):

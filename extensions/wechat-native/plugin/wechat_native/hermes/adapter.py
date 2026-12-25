@@ -1,7 +1,6 @@
 """Native Hermes messaging adapter. The paired phone is the sole send authority."""
 import asyncio
 from contextlib import nullcontext
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
@@ -9,6 +8,7 @@ import logging
 import threading
 from types import SimpleNamespace
 
+from .turn_context import turn_slot
 from ..compat.native import Platform
 from ..compat.native import BasePlatformAdapter, MessageEvent, SendResult, _ExtractedResponse
 from ..compat.native import ProfileRoute
@@ -16,11 +16,12 @@ from ..compat.native import ProfileRoute
 from . import activation, favorites, group_resources, owner_room, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
+from . import restricted
 from ..core.progress import ProgressTurn
 from .service import Service, AccessError
 
 log = logging.getLogger("wechat_native")
-_final = ContextVar("wechat_native_final", default=None)
+_final = turn_slot("wechat_native_final")
 _GROUP_TOOL = "wechat_group_resources"
 _GROUP_THREAD = "room-"
 
@@ -32,6 +33,7 @@ class Delivery:
     profile: str
     owner: bool
     thread: str
+    capabilities: str = field(default="", init=False, compare=False, repr=False)
     progress: ProgressTurn | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -97,6 +99,19 @@ class NativeAdapter(BasePlatformAdapter):
                 raise RuntimeError("disconnecting")
             return asyncio.run_coroutine_threadsafe(self._dispatch(event, token, service, stop), loop)
 
+        # A private /群撤销 runs on the pump worker, not the dashboard.
+        # Notify this gateway directly even without a control socket. The
+        # profile lock, not the notification, proves it has been released.
+        def request_rescan():
+            if not stop.is_set() and self.service is service:
+                async def rescan():
+                    try:
+                        await self.gateway_runner.reconcile_served_profiles(reason="wechat_native")
+                    except Exception as exc:
+                        log.warning("group_rescan_pending reason=%s", type(exc).__name__)
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(rescan()))
+
+        service.profiles.request_rescan = request_rescan
         self.worker = threading.Thread(target=service.run, args=(stop, schedule), daemon=True, name="wn-events")
         self.worker.start()
         self._mark_connected()
@@ -249,6 +264,20 @@ class NativeAdapter(BasePlatformAdapter):
             if not await asyncio.to_thread(allowed):
                 return
 
+            if not owner and restricted.is_reset(event["data"]):
+                # The dialog lock covers the whole operation. Never enable
+                # slash dispatch or run the global /new teardown hooks.
+                try:
+                    await restricted.reset(runner, service.profiles.path(profile), ticket, source)
+                    reply = "已为你开启新会话，接下来的对话不会带上之前的聊天上下文。"
+                except Exception as exc:
+                    log.error("session_reset_failed seq=%s reason=%s", event["seq"], type(exc).__name__)
+                    reply = "未能确认新会话已建立，请稍后再试。"
+                if service.pump and await asyncio.to_thread(allowed):
+                    progress.sending()
+                    await asyncio.to_thread(service.pump.stage, event, token, reply)
+                return
+
             try:
                 async with self._fetches:
                     if not await asyncio.to_thread(allowed):
@@ -371,6 +400,12 @@ class NativeAdapter(BasePlatformAdapter):
             selected.add("no_mcp")
         return sorted(selected)
 
+    def bind_restricted_agent(self, agent, source, toolsets):
+        ticket = self._tickets.get(source.message_id)
+        if not ticket or ticket.owner or not ticket.matches(source) or self.service.route(ticket.event) != ticket.token:
+            raise AccessError("无法验证独立会话")
+        restricted.bind(agent, self.service.profiles, ticket, toolsets)
+
     def _group_tools(self, ticket):
         """Register only the broker, and only inside this live group's registry."""
         from ..compat.native import hermes_home_key, registry
@@ -489,6 +524,8 @@ class NativeAdapter(BasePlatformAdapter):
             # Keep None for the pump's default when a response only contains
             # attachments, so any generated explanation follows that default.
             quote = True if data["conversation"]["type"] == "room" or data["kind"] == "quote" else None
+        if not ticket.owner and content:
+            content = restricted.outgoing(content, ticket)
         extracted = getattr(event, "_wn_attachments", None)
         if ticket.group:
             # Only private results of this ticket's resource broker can carry
@@ -515,6 +552,8 @@ class NativeAdapter(BasePlatformAdapter):
 
     async def _extract_response_content(self, response, event, session_key, *, is_ephemeral_response, **kwargs):
         ticket = self._tickets.get(event.message_id)
+        if ticket and not ticket.owner and ticket.matches(event.source) and isinstance(response, str) and response:
+            response = restricted.outgoing(response, ticket)
         if _group_event(event, ticket):
             # The base extractor resolves paths and can stage Docker files
             # before outbound validation. Bypass it for every group turn.
@@ -549,7 +588,8 @@ class NativeAdapter(BasePlatformAdapter):
         if ticket.progress:
             ticket.progress.sending()
         with self._media_delivery_scope(event.source):
-            return await stage_response(self.service, ticket, event, extracted, content, quote=quote)
+            return await stage_response(self.service, ticket, event, extracted, content,
+                                        quote=quote, group_broker=group_resources)
 
     async def _deliver_attachments(self, event, extracted, metadata, *, anything_sent, record_delivery):
         ticket = self._tickets.get(event.message_id)

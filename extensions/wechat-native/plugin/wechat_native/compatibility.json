@@ -1,5 +1,5 @@
 {
-  "epoch": 3,
+  "epoch": 4,
   "backward_compatible": true,
-  "migration": "Use the 0.15.0 image and matching phone components for room grants. Existing profile claims, account bindings and personal grants stay in place. Revoke room grants before downgrading the image. The phone ledger requires a pre-upgrade backup to downgrade."
+  "migration": "Requires a Docker-Hermes rebuild with the 0.16.0 interface and session adapter. Keep phone 0.15.0 and existing pairing. Finish pending group deletions before rolling back an image. Revoked group profiles and their history cannot be restored by rollback."
 }

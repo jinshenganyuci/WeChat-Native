@@ -1,10 +1,10 @@
 """An owner mention belongs to one live gateway turn, never to the whole room."""
-from contextvars import ContextVar
 
+from .turn_context import turn_slot
 from ..core.access import AccessError
 from ..core.pump import _inbound
 
-current = ContextVar("wechat_native_owner_room", default=None)
+current = turn_slot("wechat_native_owner_room")
 
 
 def eligible(ticket):

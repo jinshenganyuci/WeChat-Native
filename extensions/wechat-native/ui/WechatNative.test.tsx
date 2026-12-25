@@ -695,7 +695,7 @@ async function openGroupServices() {
   rest.mockResolvedValue(groupState)
   render(<WechatNative />)
   fireEvent.click(await screen.findByRole('button', { name: '群资源服务' }))
-  await screen.findByRole('button', { name: '添加资源服务' })
+  await screen.findByRole('button', { name: '自定义添加（高级）' })
 }
 
 describe('Dedicated WeChat group profiles', () => {
@@ -752,12 +752,26 @@ describe('Dedicated WeChat group profiles', () => {
     ])
   })
 
-  it('writes a dedicated bearer once, then requires a separate fingerprinted group approval', async () => {
+  it('links owner resources without exposing credentials', async () => {
+    const imported = { ...resource, imported: true }
+    api.mockResolvedValueOnce(paired).mockResolvedValueOnce({ ...emptyPermissions, available: [imported] })
+      .mockResolvedValueOnce({ ...emptyPermissions, mcp: [{ ...imported, approved: true }] })
+    await openGroupServices()
+    expect(screen.queryByLabelText('服务地址')).toBeNull()
+    expect(screen.queryByLabelText('Bearer 凭据')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '绑定并放行 shiyun_uc' }))
+    await screen.findByRole('button', { name: '撤销放行 shiyun_uc' })
+    expect(screen.queryByRole('button', { name: '替换 shiyun_uc' })).toBeNull()
+    expect(groupRequests().at(-1)).toEqual([owner, 'POST', 'link?profile=default',
+      { ...grantEditor, server: resource.name, fingerprint: resource.fingerprint }])
+  })
+
+  it('saves manual connections with a separate approval', async () => {
     api.mockResolvedValueOnce(paired).mockResolvedValueOnce(emptyPermissions)
       .mockResolvedValueOnce({ ...emptyPermissions, mcp: [resource] })
       .mockResolvedValueOnce({ ...emptyPermissions, mcp: [{ ...resource, approved: true }] })
     await openGroupServices()
-    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.click(screen.getByRole('button', { name: '自定义添加（高级）' }))
     fireEvent.change(screen.getByLabelText('服务类型'), { target: { value: resource.name } })
     fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'http://10.0.0.2:8766/mcp' } })
     fireEvent.change(screen.getByLabelText('额外下载地址'), { target: { value: 'http://10.0.0.2:8081' } })
@@ -786,7 +800,7 @@ describe('Dedicated WeChat group profiles', () => {
     api.mockResolvedValueOnce(paired).mockResolvedValueOnce(emptyPermissions)
       .mockRejectedValueOnce(Object.assign(new Error(exampleToken), { body: JSON.stringify({ detail: exampleToken }) }))
     await openGroupServices()
-    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.click(screen.getByRole('button', { name: '自定义添加（高级）' }))
     fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'https://10.0.0.2:18876/mcp' } })
     expect((screen.getByLabelText('协议模式') as HTMLSelectElement).value).toBe('legacy')
     fireEvent.change(screen.getByLabelText('CA 证书路径'), { target: { value: '/profiles/group-public/mcp-ca/test.pem' } })
@@ -811,7 +825,7 @@ describe('Dedicated WeChat group profiles', () => {
         { ...resource, name: 'tg_channels', protocol: 'legacy', has_ca: true, insecure_lan: false }
       ] })
     await openGroupServices()
-    fireEvent.click(screen.getByRole('button', { name: '添加资源服务' }))
+    fireEvent.click(screen.getByRole('button', { name: '自定义添加（高级）' }))
     fireEvent.change(screen.getByLabelText('服务地址'), { target: { value: 'https://10.0.0.2:18876/mcp' } })
     fireEvent.change(screen.getByLabelText('Bearer 凭据'), { target: { value: exampleToken } })
     const input = screen.getByLabelText('上传 CA 证书')

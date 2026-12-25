@@ -1713,7 +1713,7 @@ async def exercise_room_agent(turn, runner, phone, service, calls):
     assert set(hits) == {sessions["WXCHECK_PUBLIC_2"]}, hits
 
     assert "已撤销群授权" in await turn("admin", "/群撤销 " + SOURCE_ROOM)
-    assert not phone.rooms
+    assert not phone.rooms and not group_home.exists() and name not in access.state()["reserved"]
     await turn("stranger", "WXCHECK_PUBLIC_7", room=True, mention=True, ignored=True)
     print("PASS public group owner, friend, stranger, sender isolation, project, quote, approved guest MCP file, model switch and revoke")
 
@@ -1846,8 +1846,10 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     edit_project_membership(authority, friend_sid, {'state': 'auto'})
     # A friend's slash-shaped text must reach their model as ordinary input.
     before = len(calls)
-    await turn("alice", "/new")
-    assert len(calls) == before + 1 and calls[-1][1] == "alice" and "/new" in calls[-1][3]
+    await turn("alice", "/config")
+    assert len(calls) == before + 1 and calls[-1][1] == "alice" and "/config" in calls[-1][3]
+    assert "已为你开启新会话" in await turn("alice", "/new")
+    assert len(calls) == before + 1
     await chat("admin", "WXCHECK_ADMIN_2", ["WXCHECK_ADMIN_1"])
     assert owner_store.sessions.get(owner_sid).project_id == manual_project
     with open_projects(home) as (projects, conn, scope):
@@ -1874,7 +1876,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     reply = await turn("admin", ROUTINE_LIST)
     assert reply == MCP_RESULT, (reply, sorted(ordinary_tools))
     owner_tool_turn(calls, first, ROUTINE_LIST, ordinary_tools)
-    await chat("alice", "WXCHECK_ALICE_2", ["WXCHECK_ALICE_1"])
+    await chat("alice", "WXCHECK_ALICE_2")
     assert authority.persistence.sessions.get(friend_sid).project_id is None
     from hermes_cli.config import atomic_config_write, read_user_config_raw
     cfg = read_user_config_raw(friend / "config.yaml")
@@ -1920,7 +1922,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     assert set(friend_rows) == {"WXCHECK_ALICE_1", "WXCHECK_ALICE_2", "WXCHECK_ROOM_1", "WXCHECK_ROOM_2"}, friend_rows
     assert friend_rows["WXCHECK_ROOM_1"] == friend_rows["WXCHECK_ROOM_2"]
     assert owner_rows["WXCHECK_ADMIN_1"] == owner_rows["WXCHECK_ADMIN_2"] != owner_rows["WXCHECK_ADMIN_3"]
-    assert friend_rows["WXCHECK_ALICE_1"] == friend_rows["WXCHECK_ALICE_2"] != friend_rows["WXCHECK_ROOM_1"]
+    assert friend_rows["WXCHECK_ALICE_1"] != friend_rows["WXCHECK_ALICE_2"] != friend_rows["WXCHECK_ROOM_1"]
     assert not (home / "state.db").samefile(friend / "state.db")
 
 

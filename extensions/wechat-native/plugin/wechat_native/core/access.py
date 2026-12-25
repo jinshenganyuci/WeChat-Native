@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS wx_room(
            (profile IS NOT NULL AND secret IS NOT NULL AND since IS NOT NULL)));
 CREATE TABLE IF NOT EXISTS wx_build(
     scope TEXT NOT NULL, wxid TEXT NOT NULL, profile TEXT NOT NULL, PRIMARY KEY(scope,wxid));
+CREATE TABLE IF NOT EXISTS wx_retire(
+    scope TEXT NOT NULL, room TEXT NOT NULL, profile TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS wx_pending(scope TEXT PRIMARY KEY);
 '''
 
@@ -217,7 +219,7 @@ def inbound_sender(data):
 
 
 class Access:
-    """SQLite holds effective grants. Names *and* identities stay reserved after revoke."""
+    """SQLite holds effective grants. Retiring names stay reserved until the exact profile is gone."""
 
     def __init__(self, db_path: Path, phone, profiles):
         self.path = Path(db_path)
@@ -315,7 +317,10 @@ class Access:
     def sync(self):
         """Recover interrupted PUTs by publishing only confirmed, still-active grants."""
         with self._db(write=True) as db:
-            self._sync(db)
+            try:
+                self._sync(db)
+            finally:
+                self._retire(db)
 
     def _remove(self, db, wxid):
         with db:
@@ -408,6 +413,8 @@ class Access:
             raise AccessError('默认智能体仅供管理员使用')
         expected = (profile, identity, self.scope, wxid, int(owner))
         rows = db.execute('SELECT * FROM wx_claim WHERE profile=? OR identity=?', expected[:2]).fetchall()
+        if db.execute("SELECT 1 FROM wx_retire WHERE profile=? OR identity=?", expected[:2]).fetchone():
+            raise AccessError('旧群档案正在删除，请创建新的独立档案')
         if rows and (len(rows) != 1 or tuple(rows[0]) != expected):
             raise AccessError('该智能体已保留给其他人或群，或原智能体身份已变化')
         return expected
@@ -532,9 +539,12 @@ class Access:
             pass
         raise AccessError('请核对完整群 ID，并确认微信分身仍在该群')
 
-    def _pause_room(self, db, room):
+    def _pause_room(self, db, room, *, retire=None):
         # NULL since is a fail-closed barrier across a crash or a lost ACK.
         with db:
+            if retire and retire['identity'] and retire['profile'].lower() != 'default':
+                db.execute('INSERT INTO wx_retire VALUES (?,?,?,?)',
+                           (self.scope, room, retire['profile'], retire['identity']))
             db.execute('''INSERT OR REPLACE INTO wx_room(scope,room,nickname)
                 VALUES (?,?,'')''', (self.scope, room))
             db.execute('INSERT OR IGNORE INTO wx_pending VALUES (?)', (self.scope,))
@@ -580,13 +590,39 @@ class Access:
                 db.execute('DELETE FROM wx_pending WHERE scope=?', (self.scope,))
             return profile
 
+    def _retire(self, db):
+        for row in db.execute("SELECT * FROM wx_retire WHERE scope=?", (self.scope,)).fetchall():
+            profile, identity, room = row["profile"], row["identity"], row["room"]
+            args = profile, identity, self.scope, room
+            claim = "profile=? AND identity=? AND scope=? AND wxid=? AND owner=0"
+            if (not _ROOM.fullmatch(room) or profile.lower() == "default" or
+                    not db.execute("SELECT 1 FROM wx_claim WHERE " + claim, args).fetchone() or
+                    any(db.execute("SELECT 1 FROM " + table + " WHERE profile=?", (profile,)).fetchone()
+                        for table in ("wx_room", "wx_grant"))):
+                log.error("blocked inconsistent group removal")
+                continue
+            try:
+                self.profiles.retire_group(profile, identity)
+            except Exception as exc:
+                log.warning("group_cleanup_pending profile=%s reason=%s", profile, type(exc).__name__)
+                continue
+            with db:
+                db.execute("DELETE FROM wx_build WHERE profile=? AND scope=? AND wxid=?", (profile, self.scope, room))
+                db.execute("DELETE FROM wx_claim WHERE " + claim, args)
+                db.execute("DELETE FROM wx_retire WHERE profile=? AND identity=?", args[:2])
+
     def revoke_room(self, room, *, expected_profile=None):
         with self._db(write=True) as db:
             row = self._room_change(db, room, expected_profile)
             if not row:
                 raise AccessError('该群尚未授权')
-            self._pause_room(db, room)
-            self._sync(db)
+            self._pause_room(db, room, retire=row)
+            try:
+                self._sync(db)
+            finally:
+                self._retire(db)
+            if not row['identity'] or db.execute('SELECT 1 FROM wx_retire WHERE profile=?', (row['profile'],)).fetchone():
+                raise AccessError('已撤销群授权，档案清理待重试，请核对档案身份')
             return row['profile']
 
     def room_model(self, room, model, *, expected_profile=None, guard=None):
@@ -794,7 +830,7 @@ class Access:
                     return f'已授权群 {words[1]} → {name}'
                 if words[0] == '/群撤销' and len(words) == 2:
                     self.revoke_room(words[1])
-                    return f'已撤销群授权 {words[1]}'
+                    return f'已撤销群授权 {words[1]}，已删除该群专属档案与历史会话。'
                 if words[0] == '/群模型' and len(words) == 3:
                     model = self.room_model(words[1], words[2])
                     return f'{words[1]} 的模型已调整为 {model}'

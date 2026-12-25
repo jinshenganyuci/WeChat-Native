@@ -54,7 +54,7 @@ class RoomAdminAPI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.post('configure', body, headers=headers)).status_code, 403)
         for guard in (self.session, self.admitted):
             guard.return_value = False
-            for action in ('search', 'bind', 'revoke', 'model', 'permissions', 'configure', 'mcp'):
+            for action in ('search', 'bind', 'revoke', 'model', 'permissions', 'configure', 'mcp', 'link'):
                 response = await self.post(action, body)
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual(response.headers['cache-control'], 'no-store')
@@ -114,6 +114,28 @@ class RoomAdminAPI(unittest.IsolatedAsyncioTestCase):
             verify.assert_called_once_with('group-public', 'session', self.access)
             self.access.room_session_identity.assert_called_once_with('group-public', 'stranger', self.room)
             self.assertEqual((await self.client.post(endpoint, json=request)).json(), {'name': None})
+
+    async def test_link_accepts_only_server_reference_and_never_serializes_secrets(self):
+        from _wn_dashboard.hermes import group_exports
+        opts = dict(server='tg_channels', fingerprint='b' * 64)
+        fields = dict(self.editor, **opts)
+        row = self.access.room_permissions.return_value["mcp"][0]
+        with patch.object(group_exports, "available", return_value=[dict(row, imported=True)]), \
+                patch.object(group_settings, "link") as link:
+            for private in ("token", "url", "ca_pem", "headers"):
+                reply = await self.post("link", dict(fields, **{private: "secret"}))
+                self.assertEqual(reply.status_code, 400)
+                self.assertNotIn("secret", reply.text)
+            link.assert_not_called()
+            reply = await self.post("link", fields)
+            link.assert_called_once_with(self.access, self.room, 'group-public', **opts)
+            self.assertTrue(reply.json()["available"][0]["imported"])
+            for private in ("secret", "token", "headers", "private"):
+                self.assertNotIn(private, reply.text)
+            link.side_effect = RuntimeError("secret")
+            stale = await self.post("link", fields)
+            self.assertEqual(stale.status_code, 409)
+            self.assertNotIn("secret", stale.text)
 
     async def test_separate_configuration_and_pin_no_raw_secrets_returned(self):
         response = await self.post('configure', {**self.editor, **self.config})

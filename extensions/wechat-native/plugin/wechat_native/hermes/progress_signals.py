@@ -1,8 +1,8 @@
 """Map tool lifecycle callbacks of a verified foreground turn to display stages."""
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock
 
+from .turn_context import turn_slot
 
 _TOOL_STAGES = {
     "web_search": "search", "x_search": "search",
@@ -13,7 +13,7 @@ _TOOL_STAGES = {
     "video_analyze": "video", "video_generate": "video",
     "xai_video_edit": "video", "xai_video_extend": "video",
 }
-_CURRENT = ContextVar("wechat_native_progress_turn", default=None)
+_CURRENT = turn_slot("wechat_native_progress_turn")
 
 
 @dataclass(eq=False, repr=False)

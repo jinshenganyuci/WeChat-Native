@@ -8,6 +8,7 @@ from importlib import import_module
 
 
 _MODULES = {
+    'agent.prompt_builder': ('load_soul_md',),
     'agent.context_references': ('inert_references',),
     'agent.delegation_context': ('is_delegated_child_context',),
     'approval.context': ('_approval_tool_call_id',),
@@ -35,7 +36,7 @@ _MODULES = {
     'gateway.platforms.event': ('MessageType', 'clean_attachment_filename'),
     'gateway.profile_routing': ('ProfileRoute',),
     'gateway.run': ('_gateway_runner_ref', '_load_gateway_config'),
-    'gateway.session_authorities': ('active_authority', 'authority_for_home'),
+    'gateway.session_authorities': ('active_authority', 'authority_for_home', 'async_owner_scope', 'require_serving'),
     'gateway.session_context': (
         '_SESSION_TURN_EVENT',
         'bound_session_env',

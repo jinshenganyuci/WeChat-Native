@@ -10,9 +10,10 @@ type Grant = Room & { profile: string; model: string }
 type Directory = { items: Room[]; next_cursor: string }
 type Server = {
   name: string; host: string; eligible: boolean; approved: boolean; fingerprint: string
+  imported?: boolean; operations?: string[]
   insecure_lan?: boolean; reason?: string; protocol?: string; has_ca?: boolean; download_origins?: string[]
 }
-type Permissions = { mcp: Server[]; ready: boolean; message: string }
+type Permissions = { available?: Server[]; mcp: Server[]; ready: boolean; message: string }
 export type GroupState = {
   room_scope?: string
   rooms?: Grant[]
@@ -65,6 +66,7 @@ function problem(error: unknown, fallback: string) {
   if (error instanceof Error && 'body' in error && typeof error.body === 'string') {
     try {
       const { detail } = JSON.parse(error.body)
+      if (detail === '已撤销群授权，档案清理待重试，请核对档案身份') return detail
       if (detail === 'not_owner') return '请在本人登录的主智能体中管理群授权。'
       if (detail === 'binding_changed') return '配对已变更，请刷新群授权列表。'
       if (detail === 'check_group_config') return '请核对内网地址、群专属凭据和 CA 文件路径。配置已变更时，请先重新检查。'
@@ -162,8 +164,12 @@ export function WechatGroups({ state, route, stillTargeted, disabled, onChanging
       if (current !== seq.current) return
       if (!(kind === 'bind' ? result.profile && result.profile !== 'default' :
         kind === 'model' ? result.model : result.revoked === true)) throw new Error()
-      setNotice({ bind: '已开启群智能体。可在「群资源服务」中逐项添加和放行 MCP。', model: '已保存群模型。',
-        revoke: '已撤销群授权，保留群档案和会话。' }[kind])
+      if (kind !== 'model' && stillTargeted()) {
+        void import('@/store/profile').then(({ refreshProfiles }) => refreshProfiles()).catch(() => undefined)
+        void import('@/store/fleet-roster').then(({ refreshFleetRoster }) => refreshFleetRoster({ force: true })).catch(() => undefined)
+      }
+      setNotice({ bind: '已开启群智能体。可在「群资源服务」中直接绑定并放行已有服务。', model: '已保存群模型。',
+        revoke: '已撤销群授权并删除群专属档案和历史会话。' }[kind])
     } catch (err) {
       if (current !== seq.current) return
       setError(problem(err, kind === 'revoke' ? '请核对授权列表。若手机离线，本地撤销后仍需等待手机同步。'
@@ -194,7 +200,7 @@ export function WechatGroups({ state, route, stillTargeted, disabled, onChanging
         <Button aria-label="刷新群授权列表" disabled={lock || Boolean(edit)} onClick={() => void onRefresh()}
           size="icon-xs" type="button" variant="ghost"><RefreshCw aria-hidden /></Button>
       </div>
-      <p className={'mt-2 ' + caption}>全群成员都可 @ 机器人，包括非好友。每个人的上下文独立，会话归入该群项目。只有管理员引用机器人自己的消息时可省略 @。</p>
+      <p className={'mt-2 ' + caption}>全群成员都可 @ 机器人，包括非好友。每个人的上下文独立，会话平铺在该群智能体下。只有管理员引用机器人自己的消息时可省略 @。</p>
       <p className={caption}>管理员在这里也使用群档案。群智能体不读取个人记忆，只能把资源发回当前群。</p>
       <details className={'mt-1 ' + caption}>
         <summary className="cursor-pointer font-medium text-foreground">使用条件与管理员私聊命令</summary>
@@ -285,7 +291,7 @@ export function WechatGroups({ state, route, stillTargeted, disabled, onChanging
             )}
             {edit.kind === 'model' && <p className={caption}>只更改该群档案的模型。请填写当前提供方支持的模型 ID，更换提供方或编辑 SOUL.md 可前往 Hermes「智能体」。</p>}
             {edit.kind === 'revoke' && (
-              <p className={caption}>撤销后停止全群接入，保留群档案与历史会话。管理员和已授权好友恢复各自的个人授权规则。</p>
+              <p className={caption}>撤销后停止全群接入，并直接删除该群专属档案与历史会话。此操作不可恢复。管理员和已授权好友恢复各自的个人授权规则。</p>
             )}
             {edit.kind === 'services' ? (
               <GroupServices grant={edit.grant} onChanging={changingMcp} request={request} />
@@ -322,7 +328,7 @@ function GroupServices({ grant, request, onChanging }: {
   const current = useRef(0)
   const writing = useRef(false)
 
-  const update = useCallback(async (action: 'permissions' | 'mcp' | 'configure', fields: object = {}) => {
+  const update = useCallback(async (action: 'permissions' | 'mcp' | 'configure' | 'link', fields: object = {}) => {
     if (writing.current) return
     const seq = ++current.current
     if (action !== 'permissions') {
@@ -354,6 +360,7 @@ function GroupServices({ grant, request, onChanging }: {
     return () => { current.current++ }
   }, [update])
 
+  const choices = view?.available?.filter(s => !view.mcp.some(old => old.name === s.name)) ?? []
   const remaining = services.filter(([id]) => !view?.mcp.some(s => s.name === id))
   const selected = edit && edit.action !== 'add' ? edit.server : undefined
 
@@ -373,10 +380,25 @@ function GroupServices({ grant, request, onChanging }: {
           {!view.ready && view.message && <p className="break-all text-destructive">{view.message}</p>}
           {!edit ? (
             <>
+              <h6 className="mt-1 font-medium">来自主智能体</h6>
+              {choices.length === 0 && <p className={caption}>暂无可新增的安全资源服务。</p>}
+              {choices.map(s => (
+                <div className="grid min-w-0 gap-1 rounded-md border border-border bg-background p-2.5" key={s.name}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-all font-medium">
+                      {services.find(([id]) => id === s.name)?.[1] ?? '只读资源查询'} · <bdi>{s.name}</bdi>
+                    </span>
+                    <Button aria-label={'绑定并放行 ' + s.name} onClick={() => void update('link',
+                      { server: s.name, fingerprint: s.fingerprint })} size="xs" type="button">绑定并放行</Button>
+                  </div>
+                  <Endpoint server={s} />
+                  {isGuest(s.name) && <p className={caption}>仅匿名访客只读，不使用管理员凭据。</p>}
+                </div>
+              ))}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className={caption}>已放行 {view.mcp.filter(s => s.approved).length} / {view.mcp.length}</p>
                 {remaining.length > 0 && <Button onClick={() => setEdit({ action: 'add' })}
-                  size="sm" type="button" variant="outline">添加资源服务</Button>}
+                  size="sm" type="button" variant="outline">自定义添加（高级）</Button>}
               </div>
               {view.mcp.map(s => (
                 <div className="grid min-w-0 gap-1 rounded-md bg-background p-2.5" key={s.name}>
@@ -386,12 +408,12 @@ function GroupServices({ grant, request, onChanging }: {
                   </div>
                   <Endpoint server={s} />
                   <div className="flex flex-wrap justify-end gap-1.5">
-                    {services.some(([name]) => name === s.name) && (
+                    {(s.imported || services.some(([name]) => name === s.name)) && (
                       <>
                         <Button aria-label={'删除 ' + s.name} onClick={() => setEdit({ action: 'remove', server: s })}
                           size="xs" type="button" variant="ghost">删除</Button>
-                        <Button aria-label={'替换 ' + s.name} onClick={() => setEdit({ action: 'replace', server: s })}
-                          size="xs" type="button" variant="outline">替换</Button>
+                        {!s.imported && <Button aria-label={'替换 ' + s.name} onClick={() => setEdit({ action: 'replace', server: s })}
+                          size="xs" type="button" variant="outline">替换</Button>}
                       </>
                     )}
                     {(s.eligible || s.approved) && (
@@ -440,6 +462,8 @@ function GroupServices({ grant, request, onChanging }: {
 function Endpoint({ server }: { server: Server }) {
   return (
     <div className={'min-w-0 break-all ' + caption}>
+      {server.imported && server.approved && <p>引用主智能体配置</p>}
+      {Boolean(server.operations?.length) && <p>只读操作 {server.operations?.join('、')}</p>}
       {server.host && <p><bdi dir="ltr">{server.host}</bdi> · {server.protocol === 'legacy' ? 'legacy' : '自动'}{server.has_ca ? ' · 已配置 CA' : ''}</p>}
       {server.download_origins?.map(origin => <p key={origin}>下载地址 <bdi dir="ltr">{origin}</bdi></p>)}
       {server.reason && <p className="text-destructive">{server.reason}</p>}

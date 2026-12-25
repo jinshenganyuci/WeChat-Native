@@ -10,7 +10,6 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-import threading
 
 from ..core import mentions, proactive_pending as pending
 from ..core.access import AccessError
@@ -20,12 +19,11 @@ from ..core.proactive_pending import Ambiguous, Invalid, digest
 from . import dispatch, favorites, owner_room
 from .outbound import Unsendable, attachment_hint
 from .phone import PhoneError
+from .turn_context import receipt_lock as _LOCK, receipts as _CARDS
 
 TOOL = "wechat_send"
 _DENIED = "当前调用未通过微信管理员身份校验。"
 _UNAVAILABLE = "尚未核实完整微信回执，请使用原请求标识查询或重试，避免重复发送。"
-_CARDS = {}
-_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)

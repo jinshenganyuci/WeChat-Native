@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from contextvars import ContextVar
 import logging
 import os
 from pathlib import Path
 
+from .turn_context import turn_slot
+
 
 logger = logging.getLogger("wechat_native.webctx")
-_history_source = ContextVar("wechat_native_authenticated_history_source", default=None)
+_history_source = turn_slot("wechat_native_authenticated_history_source")
 
 
 def _submitted_owner(row, session_id, admission_id, submission_id, generation, owner, same_owner,

@@ -360,9 +360,31 @@ def _check_auth(home):
         raise AccessError("Hermes 账户文件权限或链接不安全")
 
 
+def _identity_file(path, *, create):
+    try:
+        if create:
+            try:
+                with path.open("x", encoding="ascii") as file:
+                    os.fchmod(file.fileno(), 0o600)
+                    file.write(str(uuid.uuid4()))
+                    file.flush()
+                    os.fsync(file.fileno())
+            except FileExistsError:
+                pass
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            st = os.fstat(file.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_size != 36 or st.st_nlink != 1
+                    or st.st_uid != os.geteuid() or st.st_mode & 0o077):
+                raise AccessError("无法确认智能体身份")
+            return str(uuid.UUID(file.read().decode("ascii")))
+    except (OSError, ValueError):
+        raise AccessError("无法确认智能体身份") from None
+
+
 class Profiles:
     def __init__(self, root: Path, *, binding=None, state=None):
         self.root = Path(root).resolve(strict=True)
+        self.request_rescan = None
         self.approvals = MCPApprovals(state or self.root / "native-state", binding)
 
     def list(self):
@@ -384,24 +406,64 @@ class Profiles:
         # A new profile at the same path cannot inherit an earlier grant. No secret
         # is stored here. The UUID is also reserved uniquely in wx_claim.
         path = self.path(name) / ".wechat-native-id"
-        try:
-            if create:
-                try:
-                    with path.open("x", encoding="ascii") as file:
-                        os.fchmod(file.fileno(), 0o600)
-                        file.write(str(uuid.uuid4()))
-                        file.flush()
-                        os.fsync(file.fileno())
-                except FileExistsError:
-                    pass
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-                st = os.fstat(file.fileno())
-                if (not stat.S_ISREG(st.st_mode) or st.st_size != 36 or st.st_nlink != 1
-                        or st.st_uid != os.geteuid() or st.st_mode & 0o077):
-                    raise AccessError("无法确认智能体身份")
-                return str(uuid.UUID(file.read().decode("ascii")))
-        except (OSError, ValueError):
-            raise AccessError("无法确认智能体身份") from None
+        return _identity_file(path, create=create)
+
+    def retire_group(self, name, identity):
+        """Fence the exact claimed UUID before retiring native sessions.
+
+        The multiplexer owns the live route index. Never stop its process,
+        other profiles, or a service selected by a profile-local PID file.
+        """
+        from ..compat.native import profiles, projects_db, get_default_hermes_root
+
+        if (not identity or name == "default" or profiles.normalize_profile_name(name) != name
+                or str(uuid.UUID(identity)) != identity or get_default_hermes_root().resolve() != self.root):
+            raise AccessError("群档案身份异常，未删除")
+        home = self.root / "profiles" / name
+        trash = self.root / (".wechat-retiring-" + identity)
+        if (profiles.get_profile_dir(name) != home or home.resolve() != home or home.is_symlink()
+                or trash.is_symlink()):
+            raise AccessError("群档案路径异常，未删除")
+
+        def checked(path):
+            info = path.stat()
+            if (info.st_uid != os.geteuid() or info.st_mode & 0o022 or not stat.S_ISDIR(info.st_mode)
+                    or path.is_symlink() or _identity_file(path / ".wechat-native-id", create=False) != identity):
+                raise AccessError("群档案身份已变化，未删除")
+            return info.st_dev, info.st_ino
+
+        if home.exists():
+            original = checked(home)
+            if trash.exists():
+                raise AccessError("档案清理冲突，未删除")
+            profiles.mark_named_profile_deleted(home, incomplete=True)
+            if self.request_rescan:
+                self.request_rescan()
+            else:
+                profiles._notify_multiplexer(name)
+            if not profiles.wait_profile_unowned(home, timeout=10):
+                raise AccessError("群档案正在释放，稍后自动重试")
+            if checked(home) != original:
+                raise AccessError("群档案身份已变化，未删除")
+            home.rename(trash)
+            if checked(trash) != original:
+                raise AccessError("群档案身份已变化，未删除")
+        if trash.exists():
+            checked(trash)
+            # Remove the marker last so a partial cleanup can resume.
+            for item in trash.iterdir():
+                if item.name != ".wechat-native-id":
+                    if not item.is_symlink() and item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+            (trash / ".wechat-native-id").unlink()
+            trash.rmdir()
+        if home.exists() or not profiles._purge_identity(name):
+            raise AccessError("群会话索引正在释放，稍后自动重试")
+        profiles.record_delete_finished(home)
+        projects_db.try_detach_profile(name)
+        self.approvals.forget(name, identity)
 
     def repair(self, name, identity, label):
         from .profile_repair import repair

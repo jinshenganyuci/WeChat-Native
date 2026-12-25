@@ -18,6 +18,18 @@ async function until(test, message, timeout = 150000) {
 }
 async function send(tag, sender, mode = 'at', reply = true) {
   execFileSync('python3', ['-B', path.join(__dirname, 'evt.py'), tag, sender, mode], {stdio: 'inherit'})
+  if (tag.startsWith('/') || tag.startsWith('CAP_')) {
+    const id = JSON.parse(read('tmp/events').trim().split('\n').at(-1)).event_id
+    const action = () => read('logs/sends').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      .find(a => a.reply_to_event_id === id && !/^(⏳|💭|📥|📤)/u.test(a.content.text))
+    await until(action, tag)
+    const text = action().content.text
+    if (tag.startsWith('/群撤销')) assert(text.includes('已删除该群专属档案'), text)
+    else if (tag.startsWith('/')) assert(text.includes('已为你开启新会话'), text)
+    else assert(!/DSML|run_command|\/opt\/|config\.yaml/.test(text) &&
+      text.includes(tag === 'CAP_ON' ? 'alist_guest' : '没有放行'), text)
+    return
+  }
   if (reply) await until(() => read('logs/sends').includes('OK LAB_' + tag), tag)
 }
 async function test(browser) {
@@ -30,7 +42,7 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const expected = step === 'upgrade' ? '0.15.0' : '0.15.1'
+  const expected = '0.16.0'
   await until(async () => {
     try {
       const status = await (await request.get(url + '/api/status', {timeout: 4000})).json()
@@ -39,7 +51,7 @@ async function test(browser) {
         data: {provider: 'basic', username: 'fixture', password: read('tmp/login').trim()}})
       if (!result.ok()) return false
       const state = await api('updates/status')
-      return state.builtin === '0.15.0' && state.running === expected && state.current === expected
+      return state.builtin === expected && state.running === expected && state.current === expected
     } catch { return false }
   }, step + ' gateway not ready', 240000)
   console.log('RUNNING', expected, step)
@@ -80,30 +92,31 @@ async function test(browser) {
     await send('FR_REBOOT', 'wx_friend', 'dm')
     await send('FILE_REBOOT', 'bob')
     await until(() => read('logs/peer.log').split('UPLOAD VERIFIED').length === 3, 'upload after restart')
-    await api('rooms/revoke', ref)
+    await p.goto(url, {waitUntil: 'domcontentloaded'})
+    await wait(5500)
+    await panel()
+    await click('撤销群授权')
+    await mutation('rooms/revoke', '确认撤销群授权')
+    assert(!fs.existsSync('build/lab/data/profiles/' + group.profile))
+    const retired = await api('state')
+    assert(!retired.profiles.includes(group.profile) && !retired.reserved[group.profile])
     await until(() => !JSON.parse(read('tmp/people')).rooms.includes(group.room), 'phone retained grant')
     await send('UNAUTHORIZED', 'bob', 'at', false)
     await until(() => JSON.parse(read('tmp/ack')).after === read('tmp/events').trim().split('\n').length, 'ACK')
-    const result = await api('rooms/bind', {...ref, model: ''})
-    assert.equal(result.profile, group.profile)
+    const result = await api('rooms/bind', {...ref, profile: '', model: ''})
+    assert.notEqual(result.profile, group.profile)
+    assert.deepEqual((await api('rooms/permissions', {...ref, profile: result.profile})).mcp, [])
     await send('INVALID', 'bob', 'userquote', false)
     await send('UNLISTED', 'stranger', 'dm', false)
     await send('REGRANTED', 'alice')
+    await send('/群撤销 101@chatroom', 'owner', 'dm')
+    assert(!fs.existsSync('build/lab/data/profiles/' + result.profile))
+    assert((await api('state')).bindings[0].profile === state.bindings[0].profile)
     return
   }
   await p.goto(url, {waitUntil: 'domcontentloaded'})
   await wait(5600)
   await panel()
-  if (step === 'upgrade') {
-    await mutation('updates/check', '检查更新')
-    await text('升级微信插件').waitFor()
-    await mutation('updates/install', '升级微信插件')
-    return
-  }
-  if (step === 'rollback') {
-    await mutation('updates/rollback', '回滚到 v0.15.0')
-    return
-  }
   assert.equal(step, 'create')
   await api('owner', {wxid: 'owner'})
   await p.getByRole('button', {name: '刷新授权列表'}).click()
@@ -113,13 +126,18 @@ async function test(browser) {
   const group = await mutation('rooms/bind', '开启群智能体')
   assert(group.profile.startsWith('group-'))
   await send('FIRST', 'alice')
+  await send('CAP_OFF', 'alice')
   await p.getByLabel('搜索微信好友').fill('wx_friend')
   await click('搜索')
   await click('授权')
   const friend = await mutation('bind', '确认授权')
   assert(friend.profile.startsWith('wx-'))
   await send('FRIEND', 'wx_friend', 'dm')
+  await send('/reset', 'wx_friend', 'dm')
+  await send('FR_NEW', 'wx_friend', 'dm')
   await send('BOB', 'bob')
+  await send('/new', 'alice')
+  await send('NEW', 'alice')
   await send('OWNER', 'owner', 'ownerquote')
   await send('QUOTE', 'bob', 'quote')
   await send('QFILE', 'alice', 'qfile')
@@ -152,27 +170,47 @@ async function test(browser) {
   await send('AFTER_SETTINGS', 'alice')
   await panel()
   await click('群资源服务')
-  await click('添加资源服务')
-  await p.locator('select:visible').first().selectOption('alist_guest')
-  await p.locator('input[type=url]:visible').fill('http://10.233.115.1:5279')
-  await mutation('rooms/configure', '保存配置')
-  await text('待放行').waitFor()
+  await p.getByRole('button', {name: '绑定并放行 alist_guest'}).waitFor()
+  assert.equal(await p.locator('input[type=url]:visible').count(), 0)
+  assert.equal(await p.getByRole('button', {name: '绑定并放行 private_memory'}).count(), 0)
+  await p.screenshot({path: 'logs/resources.png'})
   await send('PENDING', 'bob')
-  await click('放行')
-  await mutation('rooms/mcp', '确认放行')
+  for (const name of ['alist_guest', 'shiyun_uc']) {
+    const response = p.waitForResponse(r => r.url().includes('/wechat_native/rooms/link?'))
+    await go('绑定并放行 ' + name)
+    const result = await response
+    assert.equal(result.status(), 200)
+    const view = await result.json()
+    assert(view.mcp.some(s => s.name === name && s.approved && s.imported))
+    assert(!/Bearer |ALIST_TOKEN|shiyun_uc_token|authorization/i.test(JSON.stringify(view)))
+    assert.deepEqual(Object.keys(result.request().postDataJSON()).sort(),
+      ['fingerprint', 'profile', 'room', 'room_scope', 'server'])
+    console.log('LINKED', name)
+  }
+  await send('CAP_ON', 'alice')
   await send('AUDIT_OWNER', 'owner')
   await send('FILE_A', 'alice')
   await until(() => read('logs/peer.log').includes('UPLOAD VERIFIED'), 'file receipt')
   await send('MODEL_SWITCH', 'owner', 'dm')
+  assert(read('logs/peer.log').includes('TOOL {"state": "updated", "room": "101@chatroom"'), 'missing owner model receipt')
+  assert.equal((await api('state')).rooms[0].model, 'lab-economy')
   await p.keyboard.press('Escape')
   await wait(700)
   await go(/^对话$/)
   await text('隔离报账群').waitFor()
   await text('测试备注').waitFor()
   await p.screenshot({path: 'logs/sidebar.png'})
+  const control = await request.post(url + '/api/profiles', {headers, timeout: 300000,
+    data: {name: 'ordinary', soul: 'UNBOUND_SENTINEL', no_skills: true}})
+  assert.equal(control.status(), 200)
+  assert((await control.json()).ok)
 }
 ;(async () => {
   const browser = await chromium.launch({headless: true, executablePath: '/usr/bin/chromium',
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-sync']})
-  try { await test(browser) } finally { await browser.close() }
+  try { await test(browser) } catch (e) {
+    const page = browser.contexts()[0]?.pages()[0]
+    if (page) await page.screenshot({path: 'logs/failure.png'}).catch(() => {})
+    throw e
+  } finally { await browser.close() }
 })().catch(err => {console.error(err.message.slice(0, 720)); process.exitCode = 1})
