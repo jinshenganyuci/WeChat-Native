@@ -3,7 +3,9 @@
 No host MCP client is adopted. A name is only a lookup key: grants pin the
 complete allowed operation set, transport, credential generation and CA.
 """
+import ast
 import hashlib
+import ipaddress
 from pathlib import Path
 import re
 import ssl
@@ -29,7 +31,38 @@ def _active(entry):
     return isinstance(entry, dict) and entry.get("enabled", True) is True and entry.get("disabled", False) is False
 
 
-def _guest(servers, env):
+def _bridge_guest(root, entry):
+    """Read the installed bridge as data. Never run it or open its credential file."""
+    path = root / "scripts" / "alist_mcp.py"
+    args = entry.get("args")
+    if (entry.get("transport", "stdio") != "stdio" or entry.get("url")
+            or Path(entry.get("command", "")).name not in ("python", "python3")
+            or not isinstance(args, list) or not args or args[-1] != str(path)
+            or any(not re.fullmatch(r"-[IBuEsS]+", flag) for flag in args[:-1])):
+        raise ValueError
+    raw, _ = _read_file(path.parent, path.name, secret=False)
+    if len(raw) > 64 * 1024:
+        raise ValueError
+    tree = ast.parse(raw.decode("utf-8-sig"))
+    # A single literal HOST and a direct guest-port connection are required.
+    # Do not infer a host from unrelated strings, imports or other MCPs.
+    hosts = [s.value.value for s in tree.body if isinstance(s, ast.Assign) and len(s.targets) == 1
+             and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "HOST"
+             and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)]
+    if (len(hosts) != 1 or sum(isinstance(n, ast.Name) and n.id == "HOST" and
+                               isinstance(n.ctx, ast.Store) for n in ast.walk(tree)) != 1
+            or not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                       and n.func.attr == "HTTPConnection" and len(n.args) >= 2
+                       and isinstance(n.args[0], ast.Name) and n.args[0].id == "HOST"
+                       and isinstance(n.args[1], ast.Constant) and n.args[1].value == 5279
+                       for n in ast.walk(tree))):
+        raise ValueError
+    address = ipaddress.ip_address(hosts[0])
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return {"url": "http://" + host + ":5279"}  # rechecked by _url(lan_only=True)
+
+
+def _guest(root, servers, env):
     # Never forward any field of an administrative bridge, even its protocol.
     for key in ("alist_guest", "alist", "alist_bridge", "alist_mcp"):
         item = servers.get(key)
@@ -57,6 +90,9 @@ def _guest(servers, env):
                 return {"url": "http://" + host + ":5279"}
             except AccessError:
                 continue
+    bridge = servers.get("alist")
+    if _active(bridge):
+        return _bridge_guest(root, bridge)
     raise ValueError
 
 
@@ -74,15 +110,22 @@ def ca_context(path, expected=None):
 
 
 def _token(root, server, headers, env):
-    if not isinstance(headers, dict) or len(headers) != 1:
+    if not isinstance(headers, dict):
         raise ValueError
-    name, text = next(iter(headers.items()))
-    if name.lower() != "authorization" or not text.startswith("Bearer "):
+    fields = {k.lower(): v for k, v in headers.items()}
+    if len(fields) != len(headers):
+        raise ValueError
+    text = fields.pop("authorization", "")
+    if fields and (server != "tg_channels" or fields != {"cache-control": "no-store"}):
+        raise ValueError
+    if not isinstance(text, str) or not text.startswith("Bearer "):
         raise ValueError
     value = text[7:]
     if value.startswith("$" + "{") and value.endswith("}"):
         key = value[2:-1]
         allowed = {_key(server)}
+        if server in ("shiyun_quark", "shiyun_uc"):
+            allowed.add(server.upper() + "_HERMES_TOKEN")
         for stem in {server.upper(), server.removeprefix("shiyun_").upper()}:
             allowed.update({stem + "_TOKEN", stem + "_MCP_TOKEN", "MCP_" + stem + "_TOKEN",
                             stem + "_API_KEY", stem + "_BEARER_TOKEN"})
@@ -96,13 +139,30 @@ def _token(root, server, headers, env):
         raise ValueError
     if len(value) > 4096 or not re.fullmatch(_TOKEN, value):
         raise ValueError
-    return value
+    return value, bool(fields)
+
+
+def _shares_bearer(headers, token, env):
+    if not isinstance(headers, dict):
+        return False
+    for key, value in headers.items():
+        if not isinstance(key, str) or key.lower() != "authorization" or not isinstance(value, str):
+            continue
+        parts = value.split()
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            continue
+        other = parts[1]
+        if other.startswith("$" + "{") and other.endswith("}"):
+            other = env.get(other[2:-1])
+        if other == token:
+            return True
+    return False
 
 
 def _project(root, approvals, profile, identity, servers, env, server):
     if not _NAME.fullmatch(server) or server == "alist":
         raise ValueError
-    entry = _guest(servers, env) if server == "alist_guest" else servers.get(server)
+    entry = _guest(root, servers, env) if server == "alist_guest" else servers.get(server)
     if (not _active(entry) or any(entry.get(k) for k in ("command", "args", "env", "auth", "oauth",
                                                             "auth_provider", "auth_token", "transport_command"))
             or entry.get("transport", "http") not in ("http", "streamable_http", "streamable-http")):
@@ -111,23 +171,27 @@ def _project(root, approvals, profile, identity, servers, env, server):
     if generic and (_private(server) or not _safe_name(server)):
         raise ValueError
     endpoint = _url(entry.get("url"), lan_only=True)
+    token, no_store = None, False
+    if entry.get("headers"):
+        token, no_store = _token(root, server, entry["headers"], env)
     if server != "alist_guest":
         for other, cfg in servers.items():
-            if not isinstance(other, str) or not isinstance(cfg, dict) or not _private(other):
+            if other == server or not isinstance(other, str) or not isinstance(cfg, dict):
+                continue
+            if token and _shares_bearer(cfg.get("headers"), token, env):
+                raise ValueError
+            if not _private(other):
                 continue
             try:
                 target = urlsplit(str(cfg.get("url", "")))
                 same = (target.hostname, target.port) == (endpoint.hostname, endpoint.port)
             except ValueError:
                 same = False
-            if (same or
-                    entry.get("headers") and entry["headers"] == cfg.get("headers")):
+            if same:
                 raise ValueError
     data = {key: entry[key] for key in ("url", "protocol", "tools", "timeout", "connect_timeout",
                                          "strict_redirect_headers", "download_origins") if key in entry}
-    token = None
-    if entry.get("headers"):
-        token = _token(root, server, entry["headers"], env)
+    if token:
         data["headers"] = {"Authorization": "Bearer $" + "{" + _key(server) + "}"}
     ca = entry.get("ssl_verify", True)
     ca_hash = None
@@ -136,6 +200,8 @@ def _project(root, approvals, profile, identity, servers, env, server):
             raise ValueError
         _, ca_hash = ca_context(ca)
     _endpoint(root, server, data, {_key(server): token}, group=True, preview=True, exported=generic)
+    if no_store:
+        data["_no_store"] = True
     if generic:
         # A new resource service must opt in to a finite, audited read API.
         # Never let a remote tools/list description grant arbitrary tools.

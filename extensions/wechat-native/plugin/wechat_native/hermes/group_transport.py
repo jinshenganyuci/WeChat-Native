@@ -288,6 +288,8 @@ def call(entry, tool, arguments, *, allowed=None):
     _check(server not in _ALIST or not entry.get('headers'), 'AList 仅允许无凭据的访客查询。')
     headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
                **_authorization(entry)}
+    if server == 'tg_channels' and entry.get('_no_store') is True:
+        headers['Cache-Control'] = 'no-store'
     if entry.get('protocol') == 'legacy':
         headers['MCP-Protocol-Version'] = _MCP_VERSIONS[0]
     _live(allowed)

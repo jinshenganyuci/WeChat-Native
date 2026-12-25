@@ -1,3 +1,4 @@
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -50,6 +51,19 @@ uploads = {}
 data = b"WeChat Native -- isolated guest file for audit.\n"
 
 
+gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+gif_path = "/gifs/" + "a" * 32 + ".gif"
+resources = {
+    "TG": (18876, "TG_CHANNELS_TOKEN", "tg_channels", "list_channels", {}),
+    "QUARK": (18892, "SHIYUN_QUARK_HERMES_TOKEN", "shiyun_quark", "quark_browse",
+              {"share": "https://pan.quark.cn/s/abcdef"}),
+    "UC": (8766, "SHIYUN_UC_HERMES_TOKEN", "shiyun_uc", "uc_browse",
+           {"share": "https://drive.uc.cn/s/abcdef"}),
+    "GIF": (18796, "VIDEO2GIF_TOKEN", "video2gif", "twitter_to_gif", {"url": "https://x.com/example/status/123"}),
+}
+env = dict(row.split("=", 1) for row in P("build/lab/data/.env").read_text().splitlines() if "=" in row)
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -76,6 +90,11 @@ class H(BaseHTTPRequestHandler):
         port = self.server.server_port
         b = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         d = json.loads(b) if b and m != "PATCH" else {}
+        if port == 18796 and path == gif_path:
+            assert not self.headers.get("Authorization")
+            return self.send(gif, 200, "image/gif")
+        if path == "/mcp":
+            return self.resource(port, d)
         if port == 18444:
             return self.model(path, d)
         if port == 5279:
@@ -214,8 +233,8 @@ class H(BaseHTTPRequestHandler):
             if m == "PATCH":
                 record[1] += b
             if path.endswith("complete"):
-                assert record[1] == data and hashlib.sha256(data).hexdigest() == record[0]["sha256"]
-                log("UPLOAD VERIFIED", len(data), record[0]["sha256"])
+                assert record[1] in (data, gif) and hashlib.sha256(record[1]).hexdigest() == record[0]["sha256"]
+                log("GIF VERIFIED" if record[1] == gif else "UPLOAD VERIFIED", len(record[1]), record[0]["sha256"])
                 return self.send({**record[0], "quality": "original", "media_id": "m_" + u[2:]})
             return self.send(
                 b"",
@@ -225,6 +244,34 @@ class H(BaseHTTPRequestHandler):
             )
         log("UNKNOWN", m, path)
         return self.send({}, 404)
+
+    def resource(self, port, d):
+        tag, key, tool = next((t, k, name) for t, (p, k, _, name, _) in resources.items() if p == port)
+        if self.headers.get("Authorization") != "Bearer " + env[key]:
+            return self.send({}, 401)
+        method, params = d.get("method"), d.get("params", {})
+        if method == "initialize":
+            result = dict(protocolVersion=params["protocolVersion"], capabilities={"tools": {}},
+                          serverInfo={"name": "fixture", "version": "1.0"})
+        elif method == "notifications/initialized":
+            return self.send(b"", 202)
+        elif method == "tools/list":
+            result = {"tools": []}
+        elif method == "tools/call":
+            assert params["name"] == tool
+            if tag == "TG":
+                assert self.headers.get("Cache-Control") == "no-store"
+                assert self.headers.get("MCP-Protocol-Version")
+                payload = {"items": [{"id": "-101", "title": "fixture-TG"}]}
+            elif tag == "GIF":
+                payload = {"download_url": f"http://{ip}:{port}{gif_path}", "size_bytes": len(gif), "frames": 1}
+            else:
+                payload = {"items": [{"id": "one", "parent_id": "root", "name": "fixture-" + tag, "is_dir": False}]}
+            result = {"structuredContent": payload, "content": []}
+            log("MCP CALL", tag, tool)
+        else:
+            return self.send({}, 404)
+        return self.send(dict(jsonrpc="2.0", id=d["id"], result=result))
 
     def model(self, path, d):
         if "models" in path:
@@ -266,7 +313,7 @@ class H(BaseHTTPRequestHandler):
         reason = "stop"
         if role == "tool":
             log("TOOL", str(msgs[-1].get("content"))[:240])
-        if marker.startswith(("LAB_FILE", "LAB_AUDIT", "LAB_MODEL")) and "tool_call" in tools:
+        if marker.startswith(("LAB_FILE", "LAB_AUDIT", "LAB_MODEL", "LAB_RESOURCE_")) and "tool_call" in tools:
             name = "wechat_send" if "LAB_MODEL" in marker else "wechat_group_resources"
             wanted = (
                 [
@@ -293,6 +340,10 @@ class H(BaseHTTPRequestHandler):
                 except:
                     allowed = {}
                 log("DISCOVERY", list(allowed), marker)
+                if marker.startswith("LAB_RESOURCE_") and name not in allowed:
+                    tag = marker.removeprefix("LAB_RESOURCE_")
+                    assert ("video.gif" if tag == "GIF" else "fixture-" + tag) in raw
+                    log("RESOURCE VERIFIED", tag)
                 if "LAB_AUDIT" in marker or name not in allowed:
                     name1 = ""
                 else:
@@ -303,6 +354,9 @@ class H(BaseHTTPRequestHandler):
                         "arguments": {"path": "/lab.txt"},
                         "delivery": "auto",
                     }
+                    if marker.startswith("LAB_RESOURCE_"):
+                        _, _, server, op, fields = resources[marker.removeprefix("LAB_RESOURCE_")]
+                        args = {"server": server, "tool": op, "arguments": fields}
                     if name == "wechat_send":
                         args = {"action": "room_model", "target": "101@chatroom", "model": "lab-economy"}
                     call = {"calls": [{"name": name, "arguments": args}]}
@@ -347,13 +401,14 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_HEAD = handle1
 
 
-for port in [38445, 18444, 5279]:
+for port in [38445, 18444, 5279, *(r[0] for r in resources.values())]:
     s = ThreadingHTTPServer((ip, port), H)
-    if port == 38445:
+    if port in (38445, 18876):
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         c.load_cert_chain("tmp/server.pem", "tmp/server.key")
         c.load_verify_locations("tmp/ca.pem")
-        c.verify_mode = ssl.CERT_REQUIRED
+        if port == 38445:
+            c.verify_mode = ssl.CERT_REQUIRED
         s.socket = c.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
 log("ready")

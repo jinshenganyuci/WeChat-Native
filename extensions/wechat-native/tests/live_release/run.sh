@@ -28,6 +28,9 @@ ui() {
     own
     nsenter --target "$(docker inspect -f '{{.State.Pid}}' "$name")" --net node "$here/ui.cjs" "$1"
 }
+ui upgrade
+ui rollback
+ui upgrade
 ui create
 own
 docker exec -u 10000:10000 "$name" hermes --profile ordinary chat -q LAB_UNBOUND \
@@ -43,4 +46,4 @@ own
 (cd build/lab && docker compose -p "$name" down --timeout 75)
 test "$(docker network inspect "$name" -f '{{index .Labels "wn.live"}} {{len .Containers}}')" = "$name 0"
 docker network rm "$name"
-echo 'PASS v1.0.8 0.16.0 bundled profiles, WebUI, sessions, resources, reboot and regrant'
+echo 'PASS v1.1.1 0.16.0 to 0.16.1 signed update, rollback, five default resources, profiles, WebUI, sessions, resources, reboot and regrant'

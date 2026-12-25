@@ -42,16 +42,17 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const expected = '0.16.0'
+  const expected = step === 'upgrade' ? '0.16.0' : '0.16.1'
+  const publicServices = ['alist_guest', 'shiyun_uc', 'shiyun_quark', 'tg_channels', 'video2gif']
   await until(async () => {
     try {
       const status = await (await request.get(url + '/api/status', {timeout: 4000})).json()
-      if (!status.gateway_running || status.version !== '1.0.8') return false
+      if (!status.gateway_running || status.version !== '1.1.1') return false
       const result = await request.post(url + '/auth/password-login', {headers,
         data: {provider: 'basic', username: 'fixture', password: read('tmp/login').trim()}})
       if (!result.ok()) return false
       const state = await api('updates/status')
-      return state.builtin === expected && state.running === expected && state.current === expected
+      return state.builtin === '0.16.0' && state.running === expected && state.current === expected
     } catch { return false }
   }, step + ' gateway not ready', 240000)
   console.log('RUNNING', expected, step)
@@ -87,7 +88,8 @@ async function test(browser) {
     assert(group && state.online && !state.sync_pending && state.admin === 'owner')
     const ref = {room_scope: state.room_scope, room: group.room, profile: group.profile}
     const permissions = await api('rooms/permissions', ref)
-    assert(permissions.ready && permissions.mcp.some(m => m.name === 'alist_guest' && m.approved))
+    assert(permissions.ready && publicServices.every(name =>
+      permissions.mcp.some(m => m.name === name && m.approved && m.imported)))
     await send('REBOOT', 'alice')
     await send('FR_REBOOT', 'wx_friend', 'dm')
     await send('FILE_REBOOT', 'bob')
@@ -117,6 +119,16 @@ async function test(browser) {
   await p.goto(url, {waitUntil: 'domcontentloaded'})
   await wait(5600)
   await panel()
+  if (step === 'upgrade') {
+    await mutation('updates/check', '检查更新')
+    await text('升级微信插件').waitFor()
+    await mutation('updates/install', '升级微信插件')
+    return
+  }
+  if (step === 'rollback') {
+    await mutation('updates/rollback', '回滚到 v0.16.0')
+    return
+  }
   assert.equal(step, 'create')
   await api('owner', {wxid: 'owner'})
   await p.getByRole('button', {name: '刷新授权列表'}).click()
@@ -172,17 +184,21 @@ async function test(browser) {
   await click('群资源服务')
   await p.getByRole('button', {name: '绑定并放行 alist_guest'}).waitFor()
   assert.equal(await p.locator('input[type=url]:visible').count(), 0)
-  assert.equal(await p.getByRole('button', {name: '绑定并放行 private_memory'}).count(), 0)
+  const labels = await p.getByRole('button', {name: /^绑定并放行 /}).allTextContents()
+  assert.equal(labels.length, publicServices.length)
+  for (const name of publicServices) {
+    assert.equal(await p.getByRole('button', {name: '绑定并放行 ' + name, exact: true}).count(), 1)
+  }
   await p.screenshot({path: 'logs/resources.png'})
   await send('PENDING', 'bob')
-  for (const name of ['alist_guest', 'shiyun_uc']) {
+  for (const name of publicServices) {
     const response = p.waitForResponse(r => r.url().includes('/wechat_native/rooms/link?'))
     await go('绑定并放行 ' + name)
     const result = await response
     assert.equal(result.status(), 200)
     const view = await result.json()
     assert(view.mcp.some(s => s.name === name && s.approved && s.imported))
-    assert(!/Bearer |ALIST_TOKEN|shiyun_uc_token|authorization/i.test(JSON.stringify(view)))
+    assert(!/Bearer |ALIST_TOKEN|_TOKEN|authorization|alist_mcp|tg-ca.crt/i.test(JSON.stringify(view)))
     assert.deepEqual(Object.keys(result.request().postDataJSON()).sort(),
       ['fingerprint', 'profile', 'room', 'room_scope', 'server'])
     console.log('LINKED', name)
@@ -191,6 +207,10 @@ async function test(browser) {
   await send('AUDIT_OWNER', 'owner')
   await send('FILE_A', 'alice')
   await until(() => read('logs/peer.log').includes('UPLOAD VERIFIED'), 'file receipt')
+  for (const tag of ['TG', 'QUARK', 'UC', 'GIF']) {
+    await send('RESOURCE_' + tag, 'alice')
+    assert(read('logs/peer.log').includes('RESOURCE VERIFIED ' + tag), tag)
+  }
   await send('MODEL_SWITCH', 'owner', 'dm')
   assert(read('logs/peer.log').includes('TOOL {"state": "updated", "room": "101@chatroom"'), 'missing owner model receipt')
   assert.equal((await api('state')).rooms[0].model, 'lab-economy')

@@ -2,7 +2,7 @@
 
 把原生微信接入 Hermes 的个人助手通道。手机保留微信登录态并执行原生收发，Hermes 继续管理模型、工具、记忆、会话和例行任务。两端通过局域网直连，手机服务使用 SQLite 持久化事件、任务和回执。
 
-**当前源码版本**为 [Hermes 插件](extensions/wechat-native/) `0.16.0`，手机 Hook、守护进程和独立配对面板 `0.15.0`，协议 `1.0.0-draft.14`。手机端适配一加 13 的分身用户 `999`、微信 `8.0.81 / 3240`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
+**当前源码版本**为 [Hermes 插件](extensions/wechat-native/) `0.16.1`，手机 Hook、守护进程和独立配对面板 `0.15.0`，协议 `1.0.0-draft.14`。手机端适配一加 13 的分身用户 `999`、微信 `8.0.81 / 3240`。Hook 会检查微信进程、用户、版本和签名。普通桌面的独立配对面板没有微信 Hook。单开微信和其他固件仍需重新适配。
 
 [群智能体与资源服务](extensions/wechat-native/GROUPS.md) · [使用与权限](docs/features.md) · [手机配对](docs/pairing-080.md) · [构建与部署](docs/DEPLOY.md) · [接口协议](protocol/README.md) · [架构评审稿](docs/baseline/wechat-mobile-architecture-8081.md)
 
@@ -30,7 +30,7 @@
 - **按条件推送**。[一次性和周期任务](docs/features.md#定时推送)可把报告发给多个微信目标，也能按 Telegram 更新内容决定发给谁、附什么文件、@ 哪些成员。后台无需保持网页登录。
 - **直接调用工具**。Hermes 内置微信工具和 MCP。本人使用的[独立标准 MCP 客户端](docs/features.md#独立-mcp-客户端)也能查询、发送和创建任务。
 
-**0.16.0 需要更新 Docker-Hermes 镜像。** 保持手机 0.15.0 和现有配对不变。新版支持直接绑定主档案已有的群资源服务，群友原生 @ 后发送 `/new` 或 `/reset` 只重置自己的会话。撤销群授权会删除对应专属档案与历史会话，详见[群操作说明](extensions/wechat-native/GROUPS.md)。
+**内置 0.16.0 的 Docker-Hermes 可从 WebUI 热升级到 0.16.1。** 从 0.15.x 升级需要先更新镜像。 保持手机 0.15.0 和现有配对不变。新版支持直接绑定主档案已有的群资源服务，群友原生 @ 后发送 `/new` 或 `/reset` 只重置自己的会话。撤销群授权会删除对应专属档案与历史会话，详见[群操作说明](extensions/wechat-native/GROUPS.md)。
 
 **从 0.14.x 升至 0.15.0 需要更新 Docker-Hermes 镜像。** 本版增加 WebUI 与宿主适配，先[升级手机](docs/DEPLOY.md#手机端基线)，再部署内置 0.15.0 的镜像。群授权默认留空。详见[更新与回退说明](extensions/wechat-native/UPDATES.md)。
 

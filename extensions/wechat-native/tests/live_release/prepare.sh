@@ -13,7 +13,7 @@ test "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" = unix://
 export COMPOSE_PROJECT_NAME=wn-live-$(openssl rand -hex 6)
 export HERMES_IMAGE="$2"
 [[ $HERMES_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]
-revision=79d84229cc40e3b0076c78892a504c9e0618d5db
+revision=650e992b4195c48c2424885e505029a0f1ffdb1b
 mkdir -p tmp logs build/lab/scripts
 printf '%s\n' "$COMPOSE_PROJECT_NAME" >tmp/name
 for file in compose.yaml scripts/init.sh; do

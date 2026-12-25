@@ -92,15 +92,40 @@ for p in [root, *root.rglob("*")]:
     os.chown(p, 10000, 10000)
 cfg = home / "config.yaml"
 c = yaml.safe_load(cfg.read_text())
+services = {
+    "tg_channels": (18876, "TG_CHANNELS_TOKEN", 45),
+    "shiyun_quark": (18892, "SHIYUN_QUARK_HERMES_TOKEN", 90),
+    "shiyun_uc": (8766, "SHIYUN_UC_HERMES_TOKEN", 90),
+    "video2gif": (18796, "VIDEO2GIF_TOKEN", 300),
+}
+servers = {}
+for name, (port, key, timeout) in services.items():
+    scheme = "https" if name == "tg_channels" else "http"
+    servers[name] = dict(url=f"{scheme}://10.233.115.1:{port}/mcp", enabled=True, timeout=timeout,
+                         strict_redirect_headers=True, headers={"Authorization": "Bearer $" + "{" + key + "}"})
+bridge = home / "scripts" / "alist_mcp.py"
+bridge.parent.mkdir(exist_ok=True, mode=0o700)
+bridge.write_text('HOST = "10.233.115.1"\nif False:\n    http.client.HTTPConnection(HOST, 5279, timeout=5)\n')
+ca = home / "tg" / "tg-ca.crt"
+ca.parent.mkdir(mode=0o700)
+shutil.copyfile("ca.pem", ca)
+for file in (bridge, ca):
+    os.chown(file.parent, 10000, 10000)
+    os.chown(file, 10000, 10000)
+servers["tg_channels"]["headers"]["Cache-Control"] = "no-store"
+servers["tg_channels"].update(protocol="legacy", ssl_verify="/opt/data/tg/tg-ca.crt",
+                              tools={"include": ["list_channels", "search_messages", "get_message", "search_files",
+                                                 "download_file", "download_status", "cancel_download"]})
+servers["video2gif"]["connect_timeout"] = 20
+servers["alist"] = dict(command="/opt/hermes/.venv/bin/python3", args=["-IBu", "/opt/data/scripts/alist_mcp.py"],
+                        enabled=True, timeout=300, tools={"include": ["fs_list", "fs_delete"]})
+servers["tg_delivery"] = dict(command="python3", args=["-c", "pass"],
+                              env={"TG_CHANNELS_TOKEN": "$" + "{TG_CHANNELS_TOKEN}"})
+for n, private in enumerate(("private_memory", "company_memory", "yundian_nas", "playwright_vps")):
+    servers[private] = dict(url=f"http://10.233.115.1:{18000 + n}/mcp", tools={"include": ["search_resources"]})
 c.update(
     gateway={"multiplex_profiles": True},
-    mcp_servers={
-        "alist": {"url": "http://10.233.115.1:5248/mcp",
-                  "headers": {"Authorization": "Bearer " + "$" + "{ALIST_TOKEN}"}},
-        "shiyun_uc": {"url": "http://10.233.115.1:8766/mcp",
-                      "headers": {"Authorization": "Bearer " + "$" + "{SHIYUN_UC_TOKEN}"}},
-        "private_memory": {"url": "http://10.233.115.1:18000/mcp"},
-    },
+    mcp_servers=servers,
     plugins={**c.get("plugins", {}), "enabled": c.get("plugins", {}).get("enabled", []) + ["wechat_native"]},
     platforms={"wechat_native": {"enabled": True}},
     model={"provider": "custom:lab", "default": "lab-standard", "context_length": 65536, "streaming": False},
@@ -116,7 +141,7 @@ c.update(
 cfg.write_text(yaml.safe_dump(c, allow_unicode=True))
 with (home / ".env").open("a") as f:
     f.write("\nLAB_API_KEY=" + secrets.token_hex(24) + "\n")
-    for key in ("SHIYUN_UC_TOKEN", "ALIST_TOKEN"):
+    for _, key, _ in services.values():
         f.write(key + "=" + secrets.token_hex(24) + "\n")
 os.chmod(home / ".env", 0o600)
 os.chown(home / ".env", 10000, 10000)

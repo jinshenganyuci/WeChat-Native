@@ -56,8 +56,10 @@ if phase == "before":
     assert not cfg["memory"]["memory_enabled"] and not cfg["memory"]["user_profile_enabled"]
     assert cfg["model"]["default"] == "lab-economy"
     assert speakers == ["alice", "alice", "bob", "owner"], speakers
-    assert cfg["wechat_group_mcp"] == {k: {"source": "default"} for k in ("alist_guest", "shiyun_uc")}
-    assert "SHIYUN_UC_TOKEN" not in (room / ".env").read_text()
+    assert cfg["wechat_group_mcp"] == {k: {"source": "default"} for k in ("alist_guest", "shiyun_uc", "tg_channels", "shiyun_quark", "video2gif")}
+    for key in ("TG_CHANNELS_TOKEN", "VIDEO2GIF_TOKEN", "SHIYUN_QUARK_HERMES_TOKEN", "SHIYUN_UC_HERMES_TOKEN"):
+        assert key not in (room / ".env").read_text()
+    assert sum("GIF VERIFIED" in l for l in log) == 1
 else:
     assert not list((home / "profiles").glob("group-*"))
     assert not list(home.glob(".wechat-retiring-*"))
@@ -107,6 +109,7 @@ for event in events:
         == 1
     ), tag
     assert sum(a["content"]["type"] == "file" for a in outputs) == int(tag.startswith("FILE_")), tag
+    assert sum(a["content"]["type"] == "native_gif" for a in outputs) == int(tag == "RESOURCE_GIF"), tag
 
 for _ in range(30):
     if not any(p.is_file() for p in (state / "outgoing").rglob("*")):
