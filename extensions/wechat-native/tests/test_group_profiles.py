@@ -21,7 +21,7 @@ def room_config():
 
 
 class GroupPolicyTests(unittest.TestCase):
-    def test_config_rejects_foreign_memory_auto_plugins_and_direct_toolsets(self):
+    def test_config_rejects_foreign_memory_and_auto_plugins_but_never_grants_direct_toolsets(self):
         ok = room_config()
         self.assertEqual(_check_config(ok, group=True), ([], []))
         for item in ("memory", "session_search", "file", "terminal", "web", "vision", "code_execution",
@@ -30,23 +30,27 @@ class GroupPolicyTests(unittest.TestCase):
                      "shiyun_quark", "mcp-shiyun_quark", "hermes-cli"):
             for key in ("cli", "wechat_native", "other"):
                 pins = {**ok["platform_toolsets"], key: [item]}
-                with self.subTest(tool=item, platform=key), self.assertRaises(AccessError):
-                    _check_config(dict(ok, platform_toolsets=pins), group=True)
+                with self.subTest(tool=item, platform=key):
+                    self.assertEqual(_check_config(dict(ok, platform_toolsets=pins), group=True), ([], []))
+        preferences = dict(ok, platform_toolsets={}, voice={"voice_chat_mode": "auto"},
+                           display={"personality": "concise"}, onboarding={"done": True},
+                           _left_core_installed=["qqbot"], future_setting=True,
+                           vision={"replay_recent_images": 0, "other": True},
+                           mcp_servers={"shiyun_uc": {"url": "https://fixture.invalid"}})
+        self.assertEqual(_check_config(preferences, candidates=[], group=True), ([], []))
         for unsafe in (
-            {"platform_toolsets": {}},
             {"memory": {}},
             {"memory": {"memory_enabled": False}},
             {"memory": dict(ok["memory"], provider="private")},
             {"memory": dict(ok["memory"], memory_enabled=True)},
             {"memory": dict(ok["memory"], user_profile_enabled=True)},
             {"model": {"default": "$" + "{OPENAI_API_KEY}"}},
-            {"mcp_servers": {"shiyun_uc": {"url": "https://fixture.invalid"}}},
+            {"mcp_servers": {"bad": {"command": "shell"}}},
             {"auxiliary": {}},
             {"auxiliary": {"background_review": {"enabled": True}}},
             {"vision": {}},
             {"vision": {"replay_recent_images": False}},
             {"vision": {"replay_recent_images": 3}},
-            {"vision": {"replay_recent_images": 0, "other": True}},
             {"plugins": {"enabled": ["private_memory"]}},
             {"skills": {"auto_load": ["host"]}},
             {"skills": {"inline_shell": True}},
@@ -91,11 +95,9 @@ class GroupProfilesTests(unittest.TestCase):
         pin = hermes_constants.get_process_hermes_home()
         hermes_constants.pin_process_hermes_home(self.root)
         self.addCleanup(hermes_constants.pin_process_hermes_home, pin)
-        for mock in (patch.object(profiles, "_get_default_hermes_home", return_value=self.root),
-                     patch("hermes_cli.default_plugins.ensure_defaults", return_value=(0, {})),
-                     patch("hermes_cli.profiles.seed_profile_skills", return_value={})):
-            mock.start()
-            self.addCleanup(mock.stop)
+        root = patch.object(profiles, "_get_default_hermes_home", return_value=self.root)
+        root.start()
+        self.addCleanup(root.stop)
         self.profiles = Profiles(self.root, binding={"account_id": "fixture-owner"})
         self.name = "group-public"
         self.host = str(ipaddress.IPv4Address(0x0A030204))
@@ -113,13 +115,52 @@ class GroupProfilesTests(unittest.TestCase):
                             "TELEGRAM_BOT_TOKEN=fixture-channel\n")
         env_path.chmod(0o600)
 
+    def test_publish_failure_leaves_no_visible_or_partial_profile(self):
+        def interrupted(stage, home, error):
+            self.assertFalse(home.exists())
+            self.assertTrue(stage.name.startswith("."))
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((stage / ".wechat-native-id").is_file())
+            self.assertIn("报账群", (stage / "profile.yaml").read_text())
+            self.assertFalse(list((stage / "plugins").iterdir()) if (stage / "plugins").exists() else [])
+            raise OSError("interrupted before publish")
+
+        with patch("hermes_cli.profiles_initialization.publish_staging", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.profiles.create_group(self.name, display="报账群")
+        self.assertEqual(list((self.root / "profiles").iterdir()), [])
+        self.profiles.create_group(self.name)
+
+    def test_repair_is_bound_to_identity_and_preserves_custom_labels_and_unknown_code(self):
+        from hermes_cli.profiles import read_profile_meta
+
+        ident = self.profiles.create_group(self.name, display="自定义中文")
+        home = self.profiles.path(self.name)
+        path = home / "plugins" / ".install-aborted"
+        path.mkdir(parents=True)
+        with self.assertRaises(AccessError):
+            self.profiles.repair(self.name, "other", "不同名称")
+        self.assertTrue(path.is_dir())
+        self.profiles.repair(self.name, ident, "不同名称")
+        self.assertFalse(path.exists())
+        self.assertEqual(read_profile_meta(home)["display_name"], "自定义中文")
+        (home / "plugins" / "unknown").mkdir()
+        self.profiles.repair(self.name, ident, "仍然保留")
+        status = self.profiles.permissions(self.name, group=True)
+        self.assertFalse(status["ready"])
+        self.assertIn("群智能体", status["message"])
+        self.assertNotIn("好友", status["message"])
+
     def test_new_group_and_friend_are_never_seeded_with_mcp_or_private_tools(self):
         from hermes_cli.config import read_user_config_raw
         from hermes_cli.profile_env import load_env_file
         from tools.memory_tool import get_builtin_memory_store_flags
 
-        self.profiles.create("wx-public")
-        identity = self.profiles.create_group(self.name, model="fixture-mini")
+        from hermes_cli.profiles import read_profile_meta
+        self.profiles.create("wx-public", display="小林")
+        identity = self.profiles.create_group(self.name, model="fixture-mini", display="报账群")
+        self.assertEqual(read_profile_meta(self.profiles.path(self.name))["display_name"], "报账群")
+        self.assertEqual(read_profile_meta(self.profiles.path("wx-public"))["display_name"], "小林")
         self.assertEqual(self.profiles.identity(self.name, create=False), identity)
         for profile in ("wx-public", self.name):
             home = self.profiles.path(profile)

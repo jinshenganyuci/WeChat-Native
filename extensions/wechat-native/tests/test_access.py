@@ -20,7 +20,7 @@ class Profiles:
     def __init__(self):
         self.ids = {x: f'id-{x}' for x in ['default', 'boss', 'alice', 'bob', 'spare']}
 
-    def create(self, name):
+    def create(self, name, *, display=""):
         assert name not in self.ids
         self.ids[name] = f'id-{name}'
 

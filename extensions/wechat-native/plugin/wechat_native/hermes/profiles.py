@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import shutil
+import unicodedata
 import uuid
 from urllib.parse import urlsplit
 
@@ -12,21 +14,18 @@ from .friend_policy import friend_selection, group_selection, group_runtime_pin,
 
 
 _SPEED = ("service_tier", "fast_auto_seconds", "reasoning_effort", "daybreak")
-_SAFE_AGENT_FIELDS = {*_SPEED, "disabled_toolsets", "image_input_mode"}
+_EXECUTION_SECTIONS = frozenset("""
+    hooks commands quick_commands command_allowlist gateway platforms terminal sandbox
+    context context_engine environment env shell prefill_messages prefill_messages_file
+    startup_commands delegation computer_use cron cronjob browser connections custom_prompt
+""".split())
 # A provider can also contain a credential command, headers, arbitrary extra
 # request parameters, or inline secrets. Inherit only model routing and tuning.
-_MODEL_FIELDS = frozenset("""
-    default model provider name provider_key default_model base_url api url api_mode transport
-    context_length max_tokens max_output_tokens streaming enabled key_env api_key_env api_key
-    request_timeout_seconds stale_timeout_seconds rate_limit_delay
-    models models_discovered discover_models catalog_provider
+_UNSAFE_MODEL_OPTIONS = frozenset("""
+    key_cmd command api_key_cmd credential_command env headers extra_headers
+    default_headers extra_body request_body credentials auth auth_token
 """.split())
-_FRIEND_SECTIONS = frozenset("""
-    model providers custom_providers agent toolsets platform_toolsets plugins mcp_servers
-    skills memory security display onboarding known_plugin_toolsets known_builtin_toolsets _config_version
-    _default_plugins_installed _left_core_installed tts stt voice
-""".split())
-_DEFAULT_PLUGINS = frozenset({"google", "hermes-mobile-app-connector"})
+_DEFAULT_PLUGINS = frozenset({"google", "hermes-mobile-app-connector", "qqbot", "weixin"})
 _NON_SECRET_ENV = frozenset("""
     BROWSERBASE_PROXIES BROWSERBASE_ADVANCED_STEALTH BROWSER_SESSION_TIMEOUT BROWSER_INACTIVITY_TIMEOUT
     WEB_TOOLS_DEBUG VISION_TOOLS_DEBUG MOA_TOOLS_DEBUG IMAGE_TOOLS_DEBUG
@@ -99,7 +98,8 @@ def _model_keys(cfg):
             block[key] = value
         if block.get("key_cmd"):
             raise AccessError("好友智能体不能通过命令获取模型密钥")
-        if (any(value and field not in _MODEL_FIELDS for field, value in block.items())
+        if (any(block.get(field) for field in _UNSAFE_MODEL_OPTIONS)
+                or any("$" in str(v) for k, v in block.items() if k not in (*_MODEL_URL_FIELDS, "api_key"))
                 or any(block.get(field) and not _valid_model_route(block[field]) for field in _MODEL_URL_FIELDS)):
             raise AccessError("请核对好友智能体的模型端点，不能包含凭据或额外命令")
         inline = block.get("api_key")
@@ -175,9 +175,13 @@ def _check_config(cfg, *, candidates=None, group=False):
     """Validate the raw and managed profile before Hermes can expand aliases."""
     if not isinstance(cfg, dict):
         raise AccessError("请检查好友智能体配置")
-    if candidates is None and cfg.get("mcp_servers", {}) != {}:
-        raise AccessError("请先逐项审核 MCP 服务")
-    servers = [row["name"] for row in candidates or ()]
+    # Only the scoped registry may turn a reviewed HTTP service into a tool.
+    # An executable transport would run outside that scope, during host discovery.
+    raw = cfg.get("mcp_servers", {})
+    if not isinstance(raw, dict) or any(not isinstance(v, dict) or v.get("command") or v.get("args")
+                                        for v in raw.values()):
+        raise AccessError("独立档案不能启动本地 MCP 命令，请使用远程服务")
+    servers = [row["name"] for row in candidates or () if row["approved"] and not group]
     if group:
         tools = group_selection(cfg, candidates or [])
     else:
@@ -189,31 +193,27 @@ def _check_config(cfg, *, candidates=None, group=False):
         raise AccessError("好友智能体须关闭外部插件")
     for field in ("stt", "tts"):
         voice = cfg.get(field, {})
-        if (not isinstance(voice, dict) or set(voice) - {"enabled", "provider", "model", "language"}
-                or type(voice.get("enabled", False)) is not bool
-                or any(not isinstance(v, (str, bool)) or "$" in str(v) for v in voice.values())
+        if (not isinstance(voice, dict) or any(voice.get(k) for k in ("command", "exec", "key_cmd"))
                 or voice.get("provider") in ("command", "custom")):
             raise AccessError("好友智能体只能使用内置语音服务")
-    # Upstream config migration v58 can persist this compatibility pin during
-    # any WebUI edit. It does not enable the live voice engine or WeChat TTS.
-    if cfg.get("voice", {}) not in ({}, {"voice_chat_mode": "chained"}):
-        raise AccessError("好友智能体不能启用高级语音会话设置")
+    # The WebUI's voice selector is independent of the WeChat tool registry.
+    voice = cfg.get("voice", {})
+    if not isinstance(voice, dict) or any(k in voice for k in ("command", "exec", "key_cmd")):
+        raise AccessError("好友智能体不能启用语音命令")
     skills, memory = cfg.get("skills", {}), cfg.get("memory", {})
     if (not isinstance(memory, dict) or memory.get("provider")
             or not isinstance(skills, dict) or any(skills.get(k) for k in
                 ("auto_load", "external_dirs", "create_dir", "trusted_project_dirs", "inline_shell",
                  "project_discovery"))):
         raise AccessError("好友智能体不能使用外部记忆或自动加载技能")
-    sections = _FRIEND_SECTIONS
     if group:
-        sections |= {"wechat_group_mcp", "auxiliary", "vision"}
         if (memory.get("memory_enabled") is not False or memory.get("user_profile_enabled") is not False
                 or memory.get("prefetch_spill_enabled")):
             raise AccessError("群智能体需要关闭长期记忆和用户画像，以隔离每位群友的上下文")
         if cfg.get("auxiliary") != {"background_review": {"enabled": False}}:
             raise AccessError("群智能体不能启用后台学习或单独的辅助模型路由")
         vision = cfg.get("vision")
-        if (not isinstance(vision, dict) or set(vision) != {"replay_recent_images"}
+        if (not isinstance(vision, dict) or "replay_recent_images" not in vision
                 or type(vision["replay_recent_images"]) is not int or vision["replay_recent_images"] != 0):
             raise AccessError("群智能体需要关闭历史图片自动重放，使用微信原生引用即可分析图片")
         if any("$" in str(block.get(k, "")) for block in _model_blocks(cfg)
@@ -221,11 +221,11 @@ def _check_config(cfg, *, candidates=None, group=False):
             raise AccessError("群智能体模型标识不能引用环境变量")
         if isinstance(cfg.get("model"), str) and "$" in cfg["model"]:
             raise AccessError("群智能体模型标识不能引用环境变量")
-    # A new capability introduced by a Hermes upgrade needs an explicit review.
-    # Do not let per-channel commands, arbitrary hooks or routing controls through.
+    # Gate configuration that executes outside the adapter (hooks, commands,
+    # environment, channel routing). Unknown UI metadata cannot grant tools.
     agent, security = cfg.get("agent", {}), cfg.get("security", {})
-    if (any(value and k not in sections for k, value in cfg.items())
-            or not isinstance(agent, dict) or agent.keys() - _SAFE_AGENT_FIELDS
+    if (any(cfg.get(k) for k in _EXECUTION_SECTIONS)
+            or not isinstance(agent, dict) or any(agent.get(k) for k in _EXECUTION_SECTIONS) or agent.get("toolsets")
             or agent.get("image_input_mode", "auto") not in ("auto", "native", "text")
             or not isinstance(security, dict) or security.get("allow_lazy_installs")
             or security.get("allow_private_urls") or security.get("redact_secrets", True) is not True):
@@ -243,6 +243,9 @@ def _check_files(home, disabled=()):
         directory = home / item
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise AccessError("好友智能体目录必须相互独立")
+        if item == "plugins" and directory.is_dir() and any(
+                c.name.startswith(".install-") and c.is_dir() for c in directory.iterdir()):
+            raise AccessError("档案后台安装尚未结束，正在等待隔离并重试")
         # A model-provider plugin has its own discovery path independent of
         # plugins.enabled. Never load or import a candidate's code to inspect it.
         if item in ("hooks", "plugins") and directory.is_dir() and any(
@@ -259,7 +262,7 @@ def _check_files(home, disabled=()):
             if (unreadable or set(trees) != {c for c in directory.iterdir() if c.is_dir()}
                     or any(tree.name not in identity for tree, identity in trees.items())):
                 raise AccessError("好友智能体的插件清单异常")
-    for item in ("config.yaml", "SOUL.md", ".env", "auth.json", ".wechat-native-id",
+    for item in ("config.yaml", "profile.yaml", "SOUL.md", ".env", "auth.json", ".wechat-native-id",
                  "memories/MEMORY.md", "memories/USER.md", "state.db", "state.db-wal",
                  "state.db-shm", "state.db-journal", "sessions/sessions.json"):
         try:
@@ -400,23 +403,24 @@ class Profiles:
         except (OSError, ValueError):
             raise AccessError("无法确认智能体身份") from None
 
+    def repair(self, name, identity, label):
+        from .profile_repair import repair
+
+        if name == "default" or self.identity(name, create=False) != identity:
+            raise AccessError("存量档案身份已变化，未自动修改")
+        repair(self.path(name), display_label(label), _DEFAULT_PLUGINS)
+
     def check_friend(self, name):
         """Read-only preflight for binding and every dispatch. Never creates an identity.
 
         Slash and shell command gating belongs at the receiving adapter, before
         Hermes command dispatch, which runs separately from model tool selection.
         """
-        self._require_approved(self._review(name)[-1])
+        self._review(name)
 
     def check_group(self, name):
         """Inactive MCP candidates do not prevent ordinary group conversations."""
         self._review(name, group=True)
-
-    def ensure_group_project(self, name, room, display=""):
-        from .projects import ensure_group_project
-
-        self.check_group(name)
-        return ensure_group_project(self.path(name), room, display)
 
     def validate_group_token(self, server, entry, env):
         """A single-token service can be opted into again at the exact same endpoint.
@@ -484,25 +488,21 @@ class Profiles:
             elif keys:
                 owner = load_env_file(self.root / ".env")
                 other = set(owner.values()) | {value for key, value in env.items() if key not in keys}
-                if any(env[key] in other for key in keys):
-                    raise AccessError("请给好友的 MCP 使用独立令牌，不能复用管理员或模型密钥")
+                for row in rows:
+                    key = _mcp_key(row["name"])
+                    if key in keys and env[key] in other:
+                        row.update(eligible=False, approved=False, reason="请使用独立令牌，不能复用管理员或模型密钥")
             tools, servers = _check_config(effective, candidates=rows, group=group)
             return home, effective, tools, servers, rows
-        except AccessError:
+        except AccessError as exc:
+            if group:
+                raise AccessError(str(exc).replace("好友智能体", "群智能体").replace("好友档案", "群档案")) from None
             raise
         except Exception:
-            raise AccessError("无法核实独立智能体的安全设置") from None
-
-    @staticmethod
-    def _require_approved(rows):
-        if any(not row["eligible"] for row in rows):
-            raise AccessError("请关闭不兼容的 MCP 服务，或使用受信内网 HTTP 或 HTTPS 与独立密钥")
-        if any(not row["approved"] for row in rows):
-            raise AccessError("请逐项批准或关闭未授权的 MCP 服务，配置变更后须重新批准")
+            raise AccessError(("群" if group else "好友") + "档案暂时无法读取，请检查配置或稍后重试") from None
 
     def friend_toolsets(self, name):
         home, cfg, tools, servers, rows = self._review(name)
-        self._require_approved(rows)
         return runtime_pin(home, cfg, tools, servers)
 
     def group_toolsets(self, name):
@@ -551,7 +551,8 @@ class Profiles:
                 pending = any(not row["approved"] for row in rows)
                 message = "群对话可用，未批准的资源服务不会启用" if pending else "已通过群权限检查"
                 return dict(tools=tools, mcp=rows, ready=True, message=message)
-            self._require_approved(rows)
+            if any(not row["approved"] for row in rows):
+                return dict(tools=tools, mcp=rows, ready=True, message="好友对话可用，未批准的 MCP 不会启用")
         except AccessError as exc:
             return dict(tools=tools, mcp=rows, ready=False, message=str(exc))
         return dict(tools=tools, mcp=rows, ready=True, message="已通过好友权限检查")
@@ -568,18 +569,19 @@ class Profiles:
         self.approvals.record(name, identity, server, fingerprint, approved)
         return self.permissions(name, group=group)
 
-    def create(self, name):
-        return self._create(name, group=False)
+    def create(self, name, *, display=""):
+        return self._create(name, group=False, display=display)
 
-    def create_group(self, name, model=""):
+    def create_group(self, name, model="", *, display=""):
         if model != "":
             _group_model_id(model)
-        return self._create(name, group=True, model=model)
+        return self._create(name, group=True, model=model, display=display)
 
-    def _create(self, name, *, group, model=""):
+    def _create(self, name, *, group, model="", display=""):
         from ..compat.native import (
             profiles, atomic_config_replace, read_user_config_raw, CONFIG_MUTATION_LOCK,
-            _normalize_root_model_keys, launch_model_seed, ProfileCreateRequest, provision_profile,
+            _normalize_root_model_keys, launch_model_seed, clone_staging_dir, finish_profile_layout,
+            publish_staging, apply_managed_overlay, load_env_file,
             get_default_hermes_root, get_hermes_home,
         )
 
@@ -595,21 +597,46 @@ class Profiles:
             cfg = _with_model(cfg, model)
         _check_config(cfg, group=group)
         _check_auth(self.root)
-        result = provision_profile(ProfileCreateRequest(
-            name=name, alias=False, no_skills=True, description="微信群专属助手" if group else "微信好友独立助手",
-            soul=_GROUP_SOUL if group else _SOUL, mirror_credentials=False, share_auth=True,
-        ))
-        home = result.path
-        if home != self.path(name) or result.mirrored.get("auth") != "shared":
-            raise AccessError("Hermes 独立档案未按原生共享账户方式创建")
+        # The generic provisioner queues an installer before callers can
+        # disable it. Use the native layout and publish primitives directly.
         with CONFIG_MUTATION_LOCK:
-            home.chmod(0o700)
-            _check_files(home, _DEFAULT_PLUGINS)
-            config_path = home / "config.yaml"
-            atomic_config_replace(config_path, cfg)
-            _seed_credentials(self.root, home, cfg, group=group)
-        if group:
-            self.check_group(name)
-        else:
-            self.check_friend(name)
-        return self.identity(name)
+            if expected.exists() or expected.is_symlink():
+                raise AccessError("目标档案已存在，请刷新后重试")
+            stage = clone_staging_dir(expected)
+            try:
+                stage.mkdir(mode=0o700)
+                profiles._bootstrap_profile_dir(stage, None, seed_model=False)
+                atomic_config_replace(stage / "config.yaml", cfg)
+                finish_profile_layout(stage, no_skills=True, clone_all=False,
+                                      description="微信群专属助手" if group else "微信好友独立助手",
+                                      soul=_GROUP_SOUL if group else _SOUL)
+                profiles.write_profile_meta(stage, display_name=display_label(display))
+                _seed_credentials(self.root, stage, cfg, group=group)
+                identity = str(uuid.uuid4())
+                with (stage / ".wechat-native-id").open("x", encoding="ascii") as f:
+                    os.fchmod(f.fileno(), 0o600)
+                    f.write(identity)
+                    f.flush()
+                    os.fsync(f.fileno())
+                _check_files(stage)
+                raw = read_user_config_raw(stage / "config.yaml")
+                effective = apply_managed_overlay(raw, strict=True)
+                for check in (raw, effective):
+                    _check_config(check, group=group)
+                    if (check.get("mcp_servers") or check.get("wechat_group_mcp")
+                            or check.get("plugins") != cfg["plugins"]):
+                        raise AccessError("受管配置不能在新档案中启用插件或 MCP")
+                _check_env(effective, load_env_file(stage / ".env"), set())
+                if expected.exists() or expected.is_symlink():
+                    raise AccessError("档案名称冲突，请刷新后重试")
+                profiles.clear_named_profile_deleted(expected)
+                publish_staging(stage, expected, lambda: AccessError("档案名称冲突，请刷新后重试"))
+                return identity
+            except BaseException:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
+
+
+def display_label(label):
+    text = "".join(c for c in label if not unicodedata.category(c).startswith("C"))
+    return " ".join(text.split())[:64]

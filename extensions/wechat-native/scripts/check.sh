@@ -72,7 +72,7 @@ case $mode in
 esac
 run+=(-e WN_CRON_HOME=owner -e WN_DELIVERY_SCOPE=owner_only)
 run+=(--user 10000:10000 --tmpfs /tmp:rw,mode=1777,size=512m
-      -e HOME=/tmp -e HERMES_HOME=/tmp/wn-check -e HERMES_DISABLE_LAZY_INSTALLS=1
+      -e HOME=/tmp -e HERMES_HOME=/tmp/wn-check
       -e WECHAT_NATIVE_TEST_HERMES=1 -e PYTHONPATH="$pythonpath"
       -e WN_TEST_IMAGE_MODE="$mode" -e WN_TEST_DISCOVERY_MODES="$modes")
 "${run[@]}" "$image" -ec '

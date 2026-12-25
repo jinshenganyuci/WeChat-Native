@@ -121,6 +121,61 @@ class PumpTests(unittest.TestCase):
         self.assertIsNotNone(self.pump._upload)
         self.pump._upload.future.exception(timeout=3)
 
+    def test_profile_retry_survives_restart_and_rechecks_lease_before_generation(self):
+        from wechat_native.core.access import ProfileUnavailable
+
+        event = self.phone.add()
+        self.pump.preflight = Mock(side_effect=ProfileUnavailable("群档案尚未就绪"))
+        with self.assertLogs("wechat_native", "WARNING") as records:
+            self.pump.step()
+        self.assertNotIn("hello", repr(records.output))
+        self.reply.assert_not_called()
+        self.assertEqual(self.phone.acks, [1])
+        self.pump.close()
+        self.open()
+        self.pump.preflight = Mock(return_value=True)
+        with self.pump.db:
+            self.pump.db.execute("UPDATE wn_profile_retry SET due=0")
+        self.pump.step()
+        self.reply.assert_called_once_with(event, "grant-1")
+        self.assertEqual(len(self.phone.posts), 1)
+        self.assertFalse(self.pump.db.execute("SELECT * FROM wn_profile_retry").fetchall())
+
+    def test_unready_speaker_never_blocks_another_and_revocation_wins(self):
+        from wechat_native.core.access import ProfileUnavailable
+
+        self.phone.add()
+        self.phone.add()
+        other = self.phone.add()
+        self.route.side_effect = lambda e: ("other" if e["seq"] == 3 else "one") + ".proof"
+        self.pump.preflight = Mock(side_effect=[ProfileUnavailable("busy"), True, False, False])
+        with self.assertLogs("wechat_native", "WARNING"):
+            self.pump.step()
+        self.pump.step()
+        self.reply.assert_called_once_with(other, "other.proof")
+        with self.pump.db:
+            self.pump.db.execute("UPDATE wn_profile_retry SET due=0")
+        self.pump.step()
+        self.pump.step()
+        self.reply.assert_called_once()
+        self.assertEqual(self.pump.db.execute("SELECT count(*) FROM wn_inbox WHERE state='stale'").fetchone()[0], 2)
+
+    def test_retry_exhaustion_is_visible_and_scrubs_message(self):
+        from wechat_native.core.access import ProfileUnavailable
+        from wechat_native.core.pump import _PROFILE_BACKOFF
+
+        self.phone.add()
+        self.pump.preflight = Mock(side_effect=ProfileUnavailable("unavailable"))
+        with self.assertLogs("wechat_native", "WARNING") as logs:
+            for _ in range(len(_PROFILE_BACKOFF) + 1):
+                with self.pump.db:
+                    self.pump.db.execute("UPDATE wn_profile_retry SET due=0")
+                self.pump.step()
+        self.assertIn("profile_failed", logs.output[-1])
+        self.reply.assert_not_called()
+        row = self.pump.db.execute("SELECT state,raw,grant FROM wn_inbox").fetchone()
+        self.assertEqual(tuple(row), ("profile_failed", None, None))
+
     def test_ledger_upgrade_preserves_cursor_pending_text_and_unknown(self):
         self.phone.add()
         self.reply.return_value = "段" * 2000

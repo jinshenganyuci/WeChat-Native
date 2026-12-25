@@ -39,11 +39,12 @@ def owner_config():
 
 
 class FriendPolicyTests(unittest.TestCase):
-    def test_zero_tools_must_be_explicit(self):
+    def test_missing_or_unsafe_tool_pins_never_enable_defaults(self):
         _check_config(safe_profile())
         self.assertEqual(_check_config({"platform_toolsets": {"cli": []}}), ([], []))
-        for setting in ({}, {"wechat_native": []}, {"cli": [], "wechat_native": "[]"},
-                        {"cli": None}, {"cli": "memory"}, {"cli": ["terminal"], "wechat_native": []}):
+        for pins in ({}, {"wechat_native": []}, {"cli": ["terminal"], "wechat_native": []}):
+            self.assertEqual(_check_config(dict(safe_profile(), platform_toolsets=pins)), ([], []))
+        for setting in ({"cli": [], "wechat_native": "[]"}, {"cli": None}, {"cli": "memory"}):
             with self.subTest(platforms=setting), self.assertRaises(AccessError):
                 _check_config(dict(safe_profile(), platform_toolsets=setting))
 
@@ -57,10 +58,12 @@ class FriendPolicyTests(unittest.TestCase):
         self.assertEqual(_check_config(config), (["todo"], []))
         for name in ("terminal", "file", "code_execution", "computer_use", "cronjob", "connections",
                      "delegation", "browser", "hermes", "hermes-cli", "terminal_tools", "coding", "all",
-                     "debugging", "*", "memory,terminal", "web ", "mcp-shell", "unknown", None, 3):
+                     "debugging", "*", "memory,terminal", "web ", "mcp-shell", "unknown"):
             for section in ("cli", "wechat_native", "other"):
-                with self.subTest(tool=name, section=section), self.assertRaises(AccessError):
-                    _check_config({"platform_toolsets": {"cli": ["web"], section: ["todo", name]}})
+                with self.subTest(tool=name, section=section):
+                    pins = {"cli": ["web"], section: ["todo", name]}
+                    expected = {"cli": ["todo"], "wechat_native": [], "other": ["web"]}
+                    self.assertEqual(_check_config({"platform_toolsets": pins}), (expected[section], []))
 
     def test_native_env_shares_service_credentials_but_cannot_enable_other_capabilities(self):
         cfg = {"model": {"provider": "openai-api", "base_url": "https://example.invalid/v1"}}
@@ -95,11 +98,10 @@ class FriendPolicyTests(unittest.TestCase):
     def test_hermes_voice_migration_pin_is_accepted_without_enabling_live_voice(self):
         cfg = safe_profile()
         self.assertEqual(_check_config(dict(cfg, voice={"voice_chat_mode": "chained"})), ([], []))
-        for voice in ({"voice_chat_mode": "auto"}, {"voice_chat_mode": "grok-live"},
-                      {"voice_chat_mode": "chained", "realtime": {"provider": "example"}},
-                      {"voice_chat_mode": "chained", "command": "example"}):
-            with self.subTest(voice=voice), self.assertRaises(AccessError):
-                _check_config(dict(cfg, voice=voice))
+        for mode in ("auto", "chained", "grok-live"):
+            self.assertEqual(_check_config(dict(cfg, voice={"voice_chat_mode": mode})), ([], []))
+        with self.assertRaises(AccessError):
+            _check_config(dict(cfg, voice={"command": "example"}))
 
     def test_native_image_input_mode(self):
         for value in ("auto", "native", "text"):
@@ -109,7 +111,7 @@ class FriendPolicyTests(unittest.TestCase):
 
     def test_dangerous_settings_fail_closed(self):
         for change in (
-            {"toolsets": ["hermes-cli"]}, {"mcp_servers": {"a": {"command": "example"}}},
+            {"mcp_servers": {"a": {"command": "example"}}},
             {"plugins": {"enabled": ["wechat_native"]}}, {"memory": {"provider": "remote"}},
             {"gateway": {"multiplex_profiles": True}}, {"platforms": {"other": {"enabled": True}}},
             {"skills": {"inline_shell": True}}, {"skills": {"external_dirs": ["/root"]}},
@@ -224,9 +226,7 @@ class HermesFriendTests(unittest.TestCase):
         (self.root / "plugins").mkdir()
         (self.root / "plugins/owner.py").write_text("owner-private")
         before = os.environ.get(key)
-        with patch("hermes_cli.default_plugins.ensure_defaults", return_value=(0, {})), \
-                patch("hermes_cli.profiles.seed_profile_skills", return_value={}):
-            marker = self.profiles.create("wx-new")
+        marker = self.profiles.create("wx-new")
         self.assertEqual(marker, self.profiles.identity("wx-new"))
         self.assertIsNone(self.profiles.check_friend("wx-new"))
         self.assertEqual(os.environ.get(key), before)
@@ -289,13 +289,12 @@ class HermesFriendTests(unittest.TestCase):
             request = ProfileCreateRequest(name=name, alias=False, no_skills=True, mirror_credentials=True, share_auth=True)
             home = provision_profile(request).path
         self.assertEqual((home / ".env").read_bytes(), shared.read_bytes())
-        with self.assertRaises(AccessError):
-            self.profiles.check_friend(name)
+        self.profiles.check_friend(name)
         for enabled, expected in [
             (["memory", "web", "todo"], {"memory", "web_search", "web_extract", "todo_list"}),
             (["vision"], {"vision_analyze"}),
-            (["web", "terminal"], None),
-            ([], None),
+            (["web", "terminal"], {"web_search", "web_extract"}),
+            ([], set()),
         ]:
             applied = {}
             # The WebSocket host injects its launch-home resolver through
@@ -305,13 +304,12 @@ class HermesFriendTests(unittest.TestCase):
             self.assertTrue(applied.get("toolsets"), applied)
             config = read_user_config_raw(home / "config.yaml")
             with self.subTest(enabled=enabled):
-                if expected is None:
-                    with self.assertRaises(AccessError):
-                        self.profiles.check_friend(name)
-                    continue
                 self.profiles.check_friend(name)
                 with bind_profile_scope(home, hydrate_secrets=False):
                     pin = self.profiles.friend_toolsets(name)
+                    if not expected:
+                        self.assertEqual(pin, [])
+                        continue
                     self.assertIn("no_mcp", pin)
                     config["platform_toolsets"]["wechat_native"] = pin
                     resolved = _get_platform_tools(config, "wechat_native")
@@ -341,7 +339,7 @@ class HermesFriendTests(unittest.TestCase):
                                      "docs": {"url": "https://docs.invalid/mcp"}})
         marker = home / ".wechat-native-id"
         status = self.profiles.permissions(name)
-        self.assertFalse(status["ready"])
+        self.assertTrue(status["ready"])
         self.assertEqual(status["tools"], ["todo"])
         self.assertFalse(marker.exists())
         with self.assertRaises(AccessError):
@@ -353,8 +351,7 @@ class HermesFriendTests(unittest.TestCase):
             self.assertTrue(row["eligible"])
             self.assertFalse(row["approved"])
             self.assertRegex(row["fingerprint"], r"^[0-9a-f]{64}$")
-            with self.assertRaises(AccessError):
-                self.profiles.check_friend(name)
+            self.profiles.check_friend(name)
             current = self.profiles.approve_mcp(name, row["name"], row["fingerprint"], True)
         self.assertTrue(current["ready"])
         self.assertTrue(marker.exists())
@@ -363,20 +360,19 @@ class HermesFriendTests(unittest.TestCase):
         self.assertIsNone(self.profiles.check_friend(name))
         with bind_profile_scope(home, hydrate_secrets=False):
             pin = self.profiles.friend_toolsets(name)
-            self.assertEqual(set(pin), {"todo", "kb", "docs"})
+            self.assertEqual(pin, ["todo", "no_mcp"])
             override = {"platform_toolsets": {"wechat_native": pin}, "mcp_servers": cfg["mcp_servers"]}
-            self.assertEqual(_get_platform_tools(override, "wechat_native"), set(pin))
+            self.assertEqual(_get_platform_tools(override, "wechat_native"), {"todo"})
             with patch("tools.mcp.models._resolve_server_key", return_value=("different", "kb")):
-                with self.assertRaises(AccessError):
-                    self.profiles.friend_toolsets(name)
+                self.assertEqual(self.profiles.friend_toolsets(name), ["todo", "no_mcp"])
         other = Profiles(self.root, binding={"account_id": "other"})
-        self.assertFalse(other.permissions(name)["ready"])
+        self.assertFalse(any(r["approved"] for r in other.permissions(name)["mcp"]))
         old = next(row for row in current["mcp"] if row["name"] == "kb")["fingerprint"]
-        self.assertFalse(self.profiles.approve_mcp(name, "kb", old, False)["ready"])
+        self.assertFalse(next(r["approved"] for r in self.profiles.approve_mcp(name, "kb", old, False)["mcp"] if r["name"] == "kb"))
         self.assertTrue(self.profiles.approve_mcp(name, "kb", old, True)["ready"])
         cfg["mcp_servers"]["kb"]["tools"] = {"include": ["search"]}
         atomic_config_write(home / "config.yaml", cfg)
-        self.assertFalse(self.profiles.permissions(name)["ready"])
+        self.assertFalse(next(r["approved"] for r in self.profiles.permissions(name)["mcp"] if r["name"] == "kb"))
         with self.assertRaises(AccessError):
             self.profiles.approve_mcp(name, "kb", old, True)
         self.assertTrue(any(row["approved"] for row in self.profiles.permissions(name)["mcp"]))
@@ -404,8 +400,12 @@ class HermesFriendTests(unittest.TestCase):
                 cfg["mcp_servers"] = {server: entry}
                 atomic_config_replace(home / "config.yaml", cfg)
                 status = self.profiles.permissions(name)
-                self.assertFalse(status["ready"])
                 self.assertNotIn("private-", repr(status))
+                if entry.get("command") or entry.get("args"):
+                    self.assertFalse(status["ready"])
+                    self.assertFalse(status["mcp"])
+                    continue
+                self.assertTrue(status["ready"])
                 row, = status["mcp"]
                 self.assertFalse(row["eligible"])
                 with self.assertRaises(AccessError):
@@ -428,7 +428,7 @@ class HermesFriendTests(unittest.TestCase):
         self.assertNotIn("fixture-only", repr(row))
         self.assertTrue(self.profiles.approve_mcp(name, "kb", row["fingerprint"], True)["ready"])
         (self.root / ".env").write_text("MCP_KB_API_KEY=fixture-only\n")
-        self.assertFalse(self.profiles.permissions(name)["ready"])
+        self.assertFalse(self.profiles.permissions(name)["mcp"][0]["eligible"])
         env.write_text("MCP_KB_API_KEY=next-fixture-only\n")
         changed, = self.profiles.permissions(name)["mcp"]
         self.assertTrue(changed["eligible"])
@@ -493,8 +493,9 @@ class HermesFriendTests(unittest.TestCase):
                 name, mcp = "wx-loop", "wxknowledge"
                 home, _ = self._candidate({mcp: {"url": origin, "tools": {"include": ["lookup"]}}}, name)
                 row, = self.profiles.permissions(name)["mcp"]
-                with self.assertRaises(AccessError):
-                    self.profiles.check_friend(name)
+                self.profiles.check_friend(name)
+                with bind_profile_scope(home, hydrate_secrets=False):
+                    self.assertEqual(self.profiles.friend_toolsets(name), ["todo", "no_mcp"])
                 self.assertEqual(queries, [])
                 self.assertTrue(self.profiles.approve_mcp(name, mcp, row["fingerprint"], True)["ready"])
                 with bind_profile_scope(home, hydrate_secrets=False):
@@ -509,8 +510,7 @@ class HermesFriendTests(unittest.TestCase):
                     self.assertIn("fixture-126", str(registry.dispatch(tool, {"code": "test"})))
                     self.assertEqual(queries, ["test"])
                     self.profiles.approve_mcp(name, mcp, row["fingerprint"], False)
-                    with self.assertRaises(AccessError):
-                        self.profiles.friend_toolsets(name)
+                    self.assertEqual(self.profiles.friend_toolsets(name), ["todo", "no_mcp"])
                     self.assertEqual(queries, ["test"])
             finally:
                 shutdown_all_managers(timeout=5)
@@ -547,8 +547,7 @@ class HermesFriendTests(unittest.TestCase):
                 resolved = _get_platform_tools(override, "wechat_native")
                 self.assertEqual(_select_tool_names(sorted(resolved), None, True), {tool, "todo_list"})
                 lazy[(scope, server)] = {"url": "https://other.invalid"}
-                with self.assertRaises(AccessError):
-                    self.profiles.friend_toolsets(name)
+                self.assertEqual(self.profiles.friend_toolsets(name), ["todo", "no_mcp"])
                 cfg["mcp_servers"] = {}
                 atomic_config_replace(home / "config.yaml", cfg)
                 pin = self.profiles.friend_toolsets(name)

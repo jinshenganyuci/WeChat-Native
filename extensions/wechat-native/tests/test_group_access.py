@@ -58,7 +58,7 @@ class RoomProfiles(Profiles):
     def path(self, name):
         return self.root / name
 
-    def create_group(self, name, model=''):
+    def create_group(self, name, model='', *, display=''):
         self.create(name)
         self.models[name] = model or 'inexpensive'
 
@@ -87,6 +87,18 @@ class RoomGrants(unittest.TestCase):
         msg = event(sender, text, **kwargs)
         return self.access.command(msg, self.access.route(msg))
 
+    def test_retry_after_lost_phone_ack_reuses_only_the_reserved_profile(self):
+        self.phone.lose_ack = True
+        with self.assertRaises(AccessError):
+            self.access.bind_room(ROOM)
+        profile, = self.profiles.models
+        self.phone.lose_ack = False
+        self.assertEqual(self.access.bind_room(ROOM), profile)
+        self.assertEqual(self.access.bind_room(ROOM), profile)
+        self.assertEqual(len(self.profiles.models), 1)
+        self.access.revoke_room(ROOM)
+        self.assertNotEqual(self.access.bind_room(ROOM), profile)
+
     def test_public_room_shadows_every_personal_grant_and_isolates_each_speaker(self):
         a = self.access
         a.bind('friend', 'alice')
@@ -94,7 +106,7 @@ class RoomGrants(unittest.TestCase):
         self.assertTrue(profile.startswith('group-'))
         self.assertEqual(self.phone.changes[-1], (['admin', 'friend'], [ROOM]))
         self.assertEqual(a.state()['rooms'], [dict(room=ROOM, profile=profile, nickname='星河', model='cheap')])
-        self.assertEqual(self.profiles.projects[profile], (ROOM, '星河'))
+        self.assertFalse(self.profiles.projects)
         self.assertTrue(a.is_group(profile))
         self.assertFalse(a.is_group('alice'))
         self.assertFalse(a.is_group('default'))

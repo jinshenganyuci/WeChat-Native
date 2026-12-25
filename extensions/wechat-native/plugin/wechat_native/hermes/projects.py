@@ -1,28 +1,16 @@
 """Initial sidebar membership for new WeChat gateway conversations."""
 import hashlib
 from pathlib import Path
-import re
+import sqlite3
+from contextlib import closing
 from threading import Lock
-import unicodedata
 
 
 PROJECT_NAME = "WeChat-Native"
 _project_lock = Lock()
 
 
-def ensure_group_project(home: Path, room: str, display: str = "") -> str:
-    """Keep the project stable across group renames and duplicate display names."""
-    if not isinstance(room, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", room):
-        raise ValueError("Invalid group identifier")
-    # Use only a display label and an opaque reference in the sidebar. A
-    # room's title is untrusted data, never a profile name or a folder.
-    title = "".join(c for c in display if not unicodedata.category(c).startswith("C"))
-    title = " ".join(title.split())[:48] or "微信群"
-    suffix = " · " + hashlib.sha256(room.encode()).hexdigest()[:12]
-    return _project_id(home, group_suffix=suffix, display=title)
-
-
-def _project_id(home: Path, *, group_suffix="", display="") -> str:
+def _project_id(home: Path) -> str:
     from ..compat.native import projects_db
 
     # A gateway owns its profiles exclusively. Serialize concurrent first
@@ -33,35 +21,60 @@ def _project_id(home: Path, *, group_suffix="", display="") -> str:
         scope = {"profile": profile}
     with _project_lock, projects_db.connect_closing(root / "projects.db", **scope) as conn:
         for project in projects_db.list_projects(conn, **scope):
-            if group_suffix:
-                if (project.name.startswith("微信 · ") and project.name.endswith(group_suffix)
-                        and (not scope or project.agents == [scope["profile"]])
-                        and not project.folders and not project.primary_path):
-                    return project.id
-            elif project.name == PROJECT_NAME:
+            if project.name == PROJECT_NAME:
                 return project.id
-        name = "微信 · " + display + group_suffix if group_suffix else PROJECT_NAME
-        return projects_db.create_project(conn, name=name, **scope)
+        return projects_db.create_project(conn, name=PROJECT_NAME, **scope)
+
+
+def flatten_legacy(store, room=None):
+    """Retire only a private generated project containing WeChat sessions alone."""
+    from ..compat.native import projects_db, parse_mutation
+
+    home = Path(store.scope.profile_dir)
+    root, profile = projects_db.shared_projects_root(home)
+    db = home / "state.db"
+    if (profile == "default" or not (root / "projects.db").exists() or not db.is_file() or db.is_symlink()):
+        return
+    suffix = " · " + hashlib.sha256(room.encode()).hexdigest()[:12] if room else None
+    with _project_lock, projects_db.connect_closing(root / "projects.db", profile=profile) as conn:
+        for project in projects_db.list_projects(conn, profile=profile):
+            matches = (project.name.startswith("微信 · ") and project.name.endswith(suffix)
+                       if suffix else project.name == PROJECT_NAME)
+            if (not matches or project.agents != [profile] or project.folders or project.primary_path
+                    or projects_db.get_active_id(conn, profile=profile) == project.id):
+                continue
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as read:
+                rows = read.execute("SELECT id,source FROM sessions WHERE project_id=?", (project.id,)).fetchall()
+                if (not room and not rows) or any(src != "wechat_native" for _, src in rows):
+                    continue
+                for sid, _ in rows:
+                    row = store.sessions.get(sid)
+                    if row is None or row.project_id != project.id or row.source != "wechat_native":
+                        break
+                    store.runtime.mutate(
+                        store.runtime.current_epoch(), principal_id="wechat_native", session_id=sid,
+                        request_id="flatten-" + project.id, expected_revision=row.runtime_revision,
+                        command=parse_mutation("sidebar", {"project_membership": {"state": "auto"}}), owner=None,
+                    )
+                if not read.execute("SELECT 1 FROM sessions WHERE project_id=?", (project.id,)).fetchone():
+                    projects_db.archive_project(conn, project.id, profile=profile)
 
 
 def file_new_session(store, session_id: str) -> None:
-    """Apply the default once, through the same revision fence as a sidebar move."""
-    from ..compat.native import parse_mutation
+    """Only the main profile needs a project to separate WeChat from WebUI."""
+    from ..compat.native import parse_mutation, get_default_hermes_root
 
     row = store.sessions.get(session_id)
     if (row is None or row.source != "wechat_native" or row.chat_type not in ("dm", "group")
             or row.project_id is not None or row.runtime_revision != 0):
         return
+    home = Path(store.scope.profile_dir)
+    if home != get_default_hermes_root():
+        return
     epoch = store.runtime.current_epoch()
     if epoch is None:
         return
-    home = Path(store.scope.profile_dir)
-    # Owner and friend conversations in ordinary rooms stay in their original
-    # project. The namespace below is set only on a room-bound grant.
-    if row.chat_type == "group" and re.fullmatch(r"room-[a-f0-9]{24}", getattr(row, "thread_id", "") or ""):
-        project_id = ensure_group_project(home, row.chat_id)
-    else:
-        project_id = _project_id(home)
+    project_id = _project_id(home)
     command = parse_mutation("sidebar", {
         "project_membership": {"state": "assigned", "project_id": project_id},
     })

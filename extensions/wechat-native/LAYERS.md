@@ -18,7 +18,7 @@
 
 - 定时检查使用 `--only cron`，仅输出 Docker-Hermes 独立检查挂载的四个文件。`cron/jobs.py`、`cron/job_definition.py`、`cron/scheduler_delivery.py` 和 `hermes_cli/web_server_cron.py` 处理任务授权、执行快照和结果投递。
 - 完整构建还会安装两个调度模块。`cron/scheduler.py` 为已签名的微信任务加入 `wechat_send` 工具集（含内置 MCP），保留显式空名单和全局禁用设置。`cron/scheduler_prompt.py` 说明条件推送、避免重复投递和 `[SILENT]` 的用法。独立定时测试通过同一生成器校验两个模块的上游摘要，在内存中加载受影响的函数。整镜像测试直接运行安装后的模块。
-- 运行时检查使用 `--only projects`，覆盖 `gateway/session_recovery.py` 和 `tui_gateway/methods_projects.py`。只为新会话设置一次所属档案内的项目，保留已有会话和手动调整。项目树不公开群 ID。
+- 运行时检查使用 `--only projects`，覆盖 `gateway/session_recovery.py` 和 `tui_gateway/methods_projects.py`。只为主档案的新微信会话设置项目。独立档案的会话平铺，旧自动项目通过宿主会话版本检查迁移，不删除会话。
 - 0.15.0 完整构建增加 `gateway/run_turn.py` 并在模型收到工具前作最终校验，防止隐式插件或宿主默认工具混入。还增加 `gateway/session_execution.py`，防止群会话继承启动档案的预填消息、外部记忆以及启动目录的项目规则。群档案自己的 `SOUL.md` 仍然生效。
 - 完整验证从 `/opt/wn-upstream/` 的上游备份重新生成十个文件，逐项对照镜像中的运行时。使用显式安装清单时，须包括 `gateway/run_turn.py` 和 `gateway/session_execution.py`，建议同时备份原件。仅在校验器能精确撤销已知修改、核对原始 SHA-256 时，才可对缺少上游备份的文件使用逆向复核。两个独立检查仍按原有文件清单执行，无法替代整镜像验证。
 
@@ -53,3 +53,5 @@
 手机、插件与协议版本各自独立。修改微信业务或版本兼容逻辑时只改本仓库。在隔离的 Debian 测试机上使用本轮官方最新稳定版 Desktop 的固定摘要运行 `scripts/check.sh`，覆盖核心边界、兼容接口、原生路由、模拟 TLS 手机与模拟模型。构建后的内置版用 `scripts/check.sh --local-image <本地标签>` 再验证，避免导入宿主机插件源码。Docker-Hermes 的独立 UI 检查分别验证 React 配对、侧栏群标识和投递路由。
 
 仅当目标提交可公开读取并通过测试后，才在 Docker-Hermes 通过 `ci/fetch_wechat_native.py --update <完整SHA>` 更新发布锁并复核差异。未发布的本地联调使用独立工作分支和同一提交的 Git 归档，按完全相同的规则校验。不要让公开构建指向尚未推送的提交，也不要把源码归档或任何配对材料提交到镜像仓库。
+
+完整发版回归另见[真实镜像验收](tests/live_release/README.md)。它使用发布镜像、临时数据和 Chromium，在默认安装器开启时验证升级、回滚、授权与文件回送。

@@ -171,9 +171,9 @@ class ApprovalTests(unittest.TestCase):
                 row = self.inspect({UC: {**entry, **change}})[UC]
                 self.assertFalse(row['eligible'])
                 self.assertNotIn('literal', repr(row))
-        with self.assertRaises(AccessError):
-            self.policy.inspect(self.home, self.home.name, 'first', {'mcp_servers': {UC: entry}}, self.env,
-                                group=True)
+        rows, _ = self.policy.inspect(self.home, self.home.name, 'first', {'mcp_servers': {UC: entry}},
+                                      self.env, group=True)
+        self.assertEqual(rows, [])
         (self.home / '.env').write_text('MCP_SHIYUN_UC_API_KEY=$' + '{OWNER_TOKEN}\n')
         self.assertFalse(self.inspect({UC: entry})[UC]['eligible'])
 

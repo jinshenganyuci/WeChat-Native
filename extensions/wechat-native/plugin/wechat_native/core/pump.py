@@ -11,6 +11,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,13 +21,19 @@ import threading
 import time
 from typing import Callable, NamedTuple
 
-from .access import inbound_sender, quoted_media_attested
+from .access import ProfileUnavailable, inbound_sender, quoted_media_attested
 from .outbox import OUTBOUND_MEDIA_KINDS, Upload, prepare_parts, transient
 from .phone import Phone, PhoneError
 from .splitter import split_text
 
 
+log = logging.getLogger("wechat_native")
+_PROFILE_BACKOFF = (1, 3, 8, 15, 25, 25, 25)
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS wn_profile_retry (
+    scope TEXT NOT NULL, seq INTEGER NOT NULL, due REAL NOT NULL, attempts INTEGER NOT NULL,
+    PRIMARY KEY(scope,seq)
+);
 CREATE TABLE IF NOT EXISTS wn_cursor (
     scope TEXT PRIMARY KEY, pos INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0
 );
@@ -97,6 +104,7 @@ class Pump:
                  reply: Callable[[dict, str], str | None | Future[None]], *,
                  cleanup_media: Callable[[Path], None] | None = None):
         self.phone, self.route, self.reply = phone, route, reply
+        self.admit, self.preflight = route, None
         self.binding = dict(phone.binding)
         self.scope = _digest("wechat_native", self.binding)
         self._guard = threading.Lock()
@@ -203,7 +211,7 @@ class Pump:
         for event in items:
             expires = _inbound(event)
             if expires:
-                grant = self.route(event)
+                grant = self.admit(event)
                 if grant:
                     accepted.append((self.scope, event["seq"], event["event_id"],
                                      event["data"]["message_id"], json.dumps(event), grant, expires))
@@ -222,6 +230,7 @@ class Pump:
 
     def _finish(self, seq, state):
         # Caller owns the transaction. Keep deduplication keys, discard message bodies.
+        self.db.execute("DELETE FROM wn_profile_retry WHERE scope=? AND seq=?", (self.scope, seq))
         self.db.execute("""UPDATE wn_inbox SET state=?,raw=NULL,grant=NULL
                           WHERE scope=? AND seq=?""", (state, self.scope, seq))
         self.db.execute("""UPDATE wn_outbox SET state='cancelled',body=NULL,due=NULL
@@ -371,15 +380,46 @@ class Pump:
                     ("reply_unknown" if failed else "ignored", self.scope, seq))
             del self._pending[seq]
 
+    def _ready(self):
+        # Preserve order within the speaker lease, without blocking other users.
+        return self.db.execute("""SELECT i.* FROM wn_inbox i LEFT JOIN wn_profile_retry r USING(scope,seq)
+            WHERE i.scope=? AND i.state='accepted' AND (r.due IS NULL OR r.due<=?)
+            AND NOT EXISTS (SELECT 1 FROM wn_profile_retry p JOIN wn_inbox prev USING(scope,seq)
+                WHERE p.scope=i.scope AND p.seq<i.seq AND prev.state='accepted'
+                AND substr(prev.grant,1,instr(prev.grant,'.'))=substr(i.grant,1,instr(i.grant,'.')))
+            ORDER BY i.seq LIMIT 1""", (self.scope, time.time())).fetchone()
+
     def _generate(self):
-        row = self.db.execute("""SELECT * FROM wn_inbox WHERE scope=? AND state='accepted'
-                                 ORDER BY seq LIMIT 1""", (self.scope,)).fetchone()
-        if row is None or not self._current(row):
+        row = self._ready()
+        if row is None:
             return
         seq = row["seq"]
+        if self.preflight and row["expires"] > time.time():
+            try:
+                if not self.preflight(json.loads(row["raw"]), row["grant"]):
+                    with self.db:
+                        self._finish(seq, "stale")
+                    return
+            except ProfileUnavailable as exc:
+                with self.db:
+                    previous = self.db.execute("SELECT attempts FROM wn_profile_retry WHERE scope=? AND seq=?",
+                                               (self.scope, seq)).fetchone()
+                    n = previous[0] if previous else 0
+                    if n >= len(_PROFILE_BACKOFF):
+                        self._finish(seq, "profile_failed")
+                        log.error("profile_failed seq=%s reason=%s", seq, exc)
+                    else:
+                        due = min(row["expires"], time.time() + _PROFILE_BACKOFF[n])
+                        self.db.execute("INSERT OR REPLACE INTO wn_profile_retry VALUES (?,?,?,?)",
+                                        (self.scope, seq, due, n + 1))
+                        log.warning("profile_retry seq=%s attempt=%d reason=%s", seq, n + 1, exc)
+                return
+        if not self._current(row):
+            return
         # Generation can execute an administrative command. A process crash here
         # leaves a visible indeterminate outcome, never a second tool invocation.
         with self.db:
+            self.db.execute("DELETE FROM wn_profile_retry WHERE scope=? AND seq=?", (self.scope, seq))
             self.db.execute("""UPDATE wn_inbox SET state='reply_unknown'
                                WHERE scope=? AND seq=?""", (self.scope, seq))
         try:
@@ -635,8 +675,7 @@ class Pump:
                 if self._stopping():
                     return False
                 self._send()
-                return bool(more or self._next_part() or self.db.execute("""SELECT 1 FROM wn_inbox
-                    WHERE scope=? AND state='accepted' LIMIT 1""", (self.scope,)).fetchone())
+                return bool(more or self._next_part() or self._ready())
             finally:
                 try:
                     self._collect_media()
@@ -661,9 +700,11 @@ class Pump:
                     continue
                 due = self.db.execute("""SELECT min(due) FROM (
                     SELECT min(due) AS due FROM wn_outbox WHERE scope=?
+                    UNION ALL SELECT min(r.due) FROM wn_profile_retry r JOIN wn_inbox i USING(scope,seq)
+                    WHERE r.scope=? AND i.state='accepted'
                     UNION ALL SELECT min(m.retry_at) FROM wn_media m JOIN wn_outbox o USING(idem)
                     WHERE o.scope=? AND o.state='upload' AND m.retry_at>0)""",
-                    (self.scope, self.scope)).fetchone()[0]
+                    (self.scope, self.scope, self.scope)).fetchone()[0]
                 if due is not None and due - time.time() < 30:
                     stop.wait(max(0.1, min(3, due - time.time())))
                     continue

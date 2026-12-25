@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -21,6 +22,13 @@ from .outbox import OUTBOUND_MEDIA_KINDS
 
 class AccessError(Exception):
     """Only fixed explanations are safe to send to the authenticated administrator."""
+
+
+log = logging.getLogger("wechat_native")
+
+
+class ProfileUnavailable(AccessError):
+    """A valid grant whose runtime isn't ready. Never fall back to default."""
 
 
 _SPECIAL = frozenset('all filehelper weixin fmessage newsapp notification_messages brandsessionholder '
@@ -47,6 +55,8 @@ CREATE TABLE IF NOT EXISTS wx_room(
     secret BLOB, since REAL, PRIMARY KEY(scope,room),
     CHECK ((profile IS NULL AND secret IS NULL) OR
            (profile IS NOT NULL AND secret IS NOT NULL AND since IS NOT NULL)));
+CREATE TABLE IF NOT EXISTS wx_build(
+    scope TEXT NOT NULL, wxid TEXT NOT NULL, profile TEXT NOT NULL, PRIMARY KEY(scope,wxid));
 CREATE TABLE IF NOT EXISTS wx_pending(scope TEXT PRIMARY KEY);
 '''
 
@@ -331,16 +341,62 @@ class Access:
             raise AccessError('无法核实智能体身份')
         return identity
 
-    def _candidate(self, db, wxid, profile, owner, *, group=False, model=''):
+    def repair_profiles(self):
+        # Only the ledger's exact account/profile/UUID may be migrated.
+        with self._db(write=True) as db:
+            if not self._admin(db):
+                return
+            for row in db.execute('''SELECT c.*, COALESCE(NULLIF(f.remark,''),f.nickname,r.nickname,'') label
+                FROM wx_claim c LEFT JOIN wx_grant f ON f.profile=c.profile AND f.scope=c.scope
+                LEFT JOIN wx_room r ON r.profile=c.profile AND r.scope=c.scope
+                WHERE c.scope=? AND c.owner=0 AND (f.profile IS NOT NULL OR r.profile IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM wx_build b WHERE b.profile=c.profile AND b.scope=c.scope)
+                    OR (c.wxid LIKE '%@chatroom' AND NOT EXISTS (SELECT 1 FROM wx_room prev
+                        WHERE prev.scope=c.scope AND prev.room=c.wxid)))''', (self.scope,)):
+                try:
+                    self.profiles.repair(row['profile'], row['identity'], row['label'])
+                except (AccessError, OSError, ValueError, TypeError, AttributeError) as exc:
+                    log.warning("profile_repair_pending profile=%s reason=%s", row['profile'],
+                                str(exc) if isinstance(exc, AccessError) else type(exc).__name__)
+
+    def _resume(self, db, wxid, group):
+        pending = db.execute('''SELECT c.profile,c.identity FROM wx_claim c JOIN wx_build b
+            ON c.profile=b.profile AND b.wxid=c.wxid AND b.scope=c.scope
+            WHERE c.scope=? AND c.wxid=? AND c.owner=0''', (self.scope, wxid)).fetchone()
+        # A failed 0.15.0 creation can leave a reservation but no room row.
+        # A revoked room always has a tombstone, never auto-select it.
+        if not pending and group and self._room(db, wxid) is None:
+            rows = db.execute('''SELECT profile,identity FROM wx_claim
+                WHERE scope=? AND wxid=? AND owner=0''', (self.scope, wxid)).fetchall()
+            if len(rows) == 1:
+                pending = rows[0]
+        if pending and pending['profile'] in self.profiles.list():
+            if self.profiles.identity(pending['profile'], create=False) != pending['identity']:
+                raise AccessError('上次建档的身份已变化，请选择正确的独立档案')
+            return pending['profile']
+        return ''
+
+    def _candidate(self, db, wxid, profile, owner, *, group=False, model='', display=''):
+        if not profile and not owner:
+            profile = self._resume(db, wxid, group)
+            if profile and hasattr(self.profiles, 'repair'):
+                self.profiles.repair(profile, self.profiles.identity(profile, create=False), display)
+                if model:
+                    self.profiles.set_group_model(profile, model)
         names = self.profiles.list()
         if not profile and not owner:
             profile = ('group-' if group else 'wx-') + secrets.token_hex(8)
             if profile in names:
                 raise AccessError('新智能体名称冲突，请重试')
             if group:
-                self.profiles.create_group(profile, model=model)
+                self.profiles.create_group(profile, model=model, display=display)
             else:
-                self.profiles.create(profile)
+                self.profiles.create(profile, display=display)
+            # A retry after phone failure resumes only this recipient's UUID.
+            identity = self.profiles.identity(profile, create=False)
+            with db:
+                db.execute('INSERT INTO wx_claim VALUES (?,?,?,?,0)', (profile, identity, self.scope, wxid))
+                db.execute('INSERT OR REPLACE INTO wx_build VALUES (?,?,?)', (self.scope, wxid, profile))
         elif profile not in names or profile in {'.', '..'} or '/' in profile or '\\' in profile:
             raise AccessError('请选择现有智能体')
         if group:
@@ -375,7 +431,8 @@ class Access:
             if not old and len(self._people(db)) >= 500:
                 raise AccessError('手机授权人数已达上限')
             nickname, remark = self._contact(wxid)
-            claim = self._candidate(db, wxid, profile, owner)
+            claim = self._candidate(db, wxid, profile or (old['profile'] if old else ''), owner,
+                                    display=remark or nickname)
             profile, identity = claim[:2]
             if old and old['profile'] != profile:
                 # Invalidate old tokens, reply events and unpermitted sends before re-granting.
@@ -392,6 +449,7 @@ class Access:
                 raise AccessError('智能体已变化，手机白名单待同步')
             with db:
                 db.execute('INSERT OR IGNORE INTO wx_claim VALUES (?,?,?,?,?)', claim)
+                db.execute('DELETE FROM wx_build WHERE scope=? AND wxid=?', (self.scope, wxid))
                 db.execute('INSERT INTO wx_grant VALUES (?,?,?,?,?,?,?,?)',
                            (self.scope, wxid, owner, profile, nickname, remark, secrets.token_bytes(32), time.time()))
                 db.execute('DELETE FROM wx_pending WHERE scope=?', (self.scope,))
@@ -492,7 +550,7 @@ class Access:
                 raise AccessError('手机授权群数已达上限')
             label = self._room_name(room)
             selected = profile or (old['profile'] if old else '')
-            claim = self._candidate(db, room, selected, False, group=True, model=model)
+            claim = self._candidate(db, room, selected, False, group=True, model=model, display=label)
             profile, identity = claim[:2]
             # Reserve before persisting any group-specific state. A failed
             # provisioning or PUT cannot expose that profile to another room.
@@ -500,7 +558,6 @@ class Access:
                 db.execute('INSERT OR IGNORE INTO wx_claim VALUES (?,?,?,?,?)', claim)
             if selected and model:
                 self.profiles.set_group_model(profile, model)
-            self.profiles.ensure_group_project(profile, room, label)
             if old and old['profile'] == profile:
                 with db:
                     db.execute('UPDATE wx_room SET nickname=? WHERE scope=? AND room=?',
@@ -516,6 +573,7 @@ class Access:
             if self.profiles.identity(profile, create=False) != identity:
                 raise AccessError('群智能体身份已变化，手机授权名单待同步')
             with db:
+                db.execute('DELETE FROM wx_build WHERE scope=? AND wxid=?', (self.scope, room))
                 db.execute('''UPDATE wx_room SET profile=?,nickname=?,secret=?,since=?
                     WHERE scope=? AND room=?''',
                            (profile, label, secrets.token_bytes(32), time.time(), self.scope, room))
@@ -615,7 +673,7 @@ class Access:
             thread = hashlib.sha256(_session_component(row['secret']).encode()).hexdigest()[:24]
             return row['wxid'], thread
 
-    def _check(self, event, token=None):
+    def _check(self, event, token=None, *, admission=False, report=False):
         try:
             sender = _sender(event, self.binding)
             if not sender:
@@ -640,23 +698,52 @@ class Access:
                 row = group if assigned else self._row(db, sender)
                 if not row or stamp.timestamp() < row['since']:
                     return None
-                if not row['owner']:
-                    if (not row['identity'] or row['profile'].lower() == 'default'
-                            or self.profiles.identity(row['profile'], create=False) != row['identity']):
-                        return None
-                    if assigned:
-                        self.profiles.check_group(row['profile'])
-                    else:
-                        self.profiles.check_friend(row['profile'])
                 # A group has one restricted profile but separate speaker
                 # threads. Reassignment rotates all of them with the grant.
                 session = _session_component(row['secret'], sender if assigned else None)
                 proof = session + '.' + hmac.digest(row['secret'], _encode(event), 'sha256').hex()
                 if token is not None and not hmac.compare_digest(token, proof):
                     return None
+                if not row['owner']:
+                    if not row['identity'] or row['profile'].lower() == 'default':
+                        if report or admission:
+                            raise ProfileUnavailable("授权与独立档案身份不一致，请核对绑定")
+                        return None
+                    try:
+                        if self.profiles.identity(row['profile'], create=False) != row['identity']:
+                            raise AccessError("档案身份已变化，请重新核对授权")
+                        if not admission:
+                            if assigned:
+                                self.profiles.check_group(row['profile'])
+                            else:
+                                self.profiles.check_friend(row['profile'])
+                    except AccessError as exc:
+                        if report or admission:
+                            raise ProfileUnavailable(str(exc)) from None
+                        return None
                 return row, proof
-        except (AccessError, TypeError, KeyError, ValueError, OSError, AttributeError, OverflowError):
+        except ProfileUnavailable:
+            raise
+        except AccessError as exc:
+            if report or admission:
+                raise ProfileUnavailable(str(exc)) from None
             return None
+        except (TypeError, KeyError, ValueError, OSError, AttributeError, OverflowError):
+            return None
+
+    def admit(self, event, *, owner_only=False):
+        """Queue a signed current lease. Execution still requires full review."""
+        try:
+            result = self._check(event, admission=True)
+        except ProfileUnavailable as exc:
+            log.error("profile_identity_rejected seq=%s reason=%s", event.get("seq"), exc)
+            return None
+        if result and (not owner_only or result[0]['owner']):
+            return result[1]
+        return None
+
+    def preflight(self, event, token):
+        return self._check(event, token, report=True) is not None
 
     def route(self, event: dict, *, owner_only=False) -> str | None:
         result = self._check(event)

@@ -47,6 +47,10 @@ class Service:
         group = isinstance(data, dict) and data.get("room_grant") is True
         return self.access.route(event, owner_only=not self.friends_enabled and not group)
 
+    def admit(self, event):
+        group = event.get("data", {}).get("room_grant") is True
+        return self.access.admit(event, owner_only=not self.friends_enabled and not group)
+
     def receive(self, event, token, dispatch):
         if not token or self.route(event) != token:
             return None
@@ -99,6 +103,10 @@ class Service:
                 except AccessError:
                     logger.warning("permission_sync_pending")
                 try:
+                    self.access.repair_profiles()
+                except AccessError:
+                    logger.warning("profile_repair_pending")
+                try:
                     reconcile_pending(self)
                 except Exception as exc:
                     logger.warning("delivery_reconcile_pending (%s)", type(exc).__name__)
@@ -128,6 +136,7 @@ class Service:
             pump = Pump(self.root / "events.sqlite", self.phone, self.route,
                         lambda event, token: self.receive(event, token, dispatch),
                         cleanup_media=self.spool.discard)
+            pump.admit, pump.preflight = self.admit, self.access.preflight
             self.pump = pump
             try:
                 if rec:

@@ -1573,8 +1573,7 @@ async def exercise_room_agent(turn, runner, phone, service, calls):
     assert not cfg.get("mcp_servers") and not cfg.get("wechat_group_mcp")
     (group_home / "SOUL.md").write_text(GROUP_SOUL + "\n")
     with open_projects(group_home) as (projects, conn, scope):
-        project, = [p for p in projects.list_projects(conn, **scope) if p.name.startswith("微信 · ")]
-        assert not project.folders and not project.primary_path
+        assert not projects.list_projects(conn, **scope)
     owner_actions = len(phone.deliveries), len(phone.favorite_queries), len(phone.favorite_adds)
 
     async def addressed(sender, marker, history=(), *, mention=True, quoted=None, owner_bot_quote=None,
@@ -1627,8 +1626,22 @@ async def exercise_room_agent(turn, runner, phone, service, calls):
     assert sessions["WXCHECK_PUBLIC_3"] == sessions["WXCHECK_PUBLIC_5"] == sessions["WXCHECK_PUBLIC_6"]
     for sid in set(sessions.values()):
         row = authority.persistence.sessions.get(sid)
-        assert row.project_id == project.id and row.chat_id == SOURCE_ROOM
+        assert row.project_id is None and row.chat_id == SOURCE_ROOM
         assert (row.user_id, row.thread_id) == access.room_session_identity(name, row.user_id, row.chat_id)
+
+    # Exercise 0.15.0 automatic membership through native runtime revisions.
+    from wechat_native.hermes.projects import flatten_legacy
+    import hashlib
+    with open_projects(group_home) as (projects, conn, scope):
+        suffix = hashlib.sha256(SOURCE_ROOM.encode()).hexdigest()[:12]
+        previous = projects.create_project(conn, name="微信 · 旧群 · " + suffix, **scope)
+        manual = projects.create_project(conn, name="Keep this project", **scope)
+    for sid in set(sessions.values()):
+        edit_project_membership(authority, sid, {"state": "assigned", "project_id": previous})
+    flatten_legacy(authority.persistence, SOURCE_ROOM)
+    assert all(authority.persistence.sessions.get(s).project_id is None for s in sessions.values())
+    with open_projects(group_home) as (projects, conn, scope):
+        assert [p.id for p in projects.list_projects(conn, **scope)] == [manual]
 
     # Only the remote HTTP peer is stubbed. The real resource tool, per-room
     # approval, MCP framing, stream validation, spool, outbox and receipts run.
@@ -1820,13 +1833,12 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     assert authority is not None and authority is not runner.session_authorities.launch
     friend_project = wechat_project(friend)
     friend_sid = session_marker_id(friend, 'WXCHECK_ALICE_1')
-    assert friend_project and authority.persistence.sessions.get(friend_sid).project_id == friend_project
+    assert friend_project is None and authority.persistence.sessions.get(friend_sid).project_id is None
     await turn("alice", "WXCHECK_FORGED_1", room=True, ignored=True)
     await chat("alice", "WXCHECK_ROOM_1", room=True)
     room_sid = session_marker_id(friend, 'WXCHECK_ROOM_1')
     assert wechat_project(friend) == friend_project
     assert authority.persistence.sessions.get(room_sid).project_id == friend_project
-    check_project_sidebar(friend, authority.persistence, friend_project, friend_sid, room_sid)
     edit_project_membership(authority, room_sid, {'state': 'detached'})
     await chat("alice", "WXCHECK_ROOM_2", ["WXCHECK_ROOM_1"], room=True)
     assert authority.persistence.sessions.get(room_sid).project_id == ''
@@ -2294,7 +2306,7 @@ def main():
         env.update(HOME=tmp, HERMES_HOME=str(home), WN_ENABLED="1", WN_OWNER_HOME=str(home), WN_STATE=str(state),
                    WN_DEVICE=str(device), WN_ENDPOINT="https://127.0.0.1:1", WN_LIVE_SCOPE="authorized",
                    HERMES_EXEC_ASK="1", WN_CRON_HOME="owner",
-                   HERMES_DISABLE_LAZY_INSTALLS="1", TOKENIZERS_PARALLELISM="false",
+                   TOKENIZERS_PARALLELISM="false",
                    NO_PROXY="127.0.0.1,localhost")
         key = secrets.token_hex(24)
         media = fixtures(home)

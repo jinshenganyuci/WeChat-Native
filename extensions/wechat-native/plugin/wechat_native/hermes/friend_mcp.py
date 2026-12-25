@@ -270,12 +270,16 @@ class MCPApprovals:
     def inspect(self, home, name, identity, cfg, env, *, group=False, _resolved=None):
         """Project only non-secret information. Group approvals have a separate purpose."""
         entries = cfg.get("wechat_group_mcp" if group else "mcp_servers", {})
-        if group and cfg.get("mcp_servers", {}) != {}:
-            raise AccessError("请关闭群档案中的通用 MCP，仅配置群资源服务")
         if not isinstance(entries, dict):
             raise AccessError("请核对 MCP 服务配置")
         granted = self._read(name, identity) if entries else {}
         result, credentials, aliases = [], set(), set()
+        # An API key reserved for a configured but pending service is inert.
+        # It must never become a model credential or a WeChat tool grant.
+        native = cfg.get("mcp_servers", {})
+        if isinstance(native, dict):
+            credentials.update(_key(n) for n in native if isinstance(n, str) and _NAME.fullmatch(n)
+                               and _key(n) in env)
         directory = home.stat()
         for server, entry in entries.items():
             if (not isinstance(server, str) or not _NAME.fullmatch(server) or not isinstance(entry, dict)

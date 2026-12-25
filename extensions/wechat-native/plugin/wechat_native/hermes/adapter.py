@@ -67,6 +67,7 @@ class NativeAdapter(BasePlatformAdapter):
         self.worker = self.halt = self.service = None
         self._tickets = {}
         self._routing = asyncio.Lock()
+        self._flattened = set()
         self._fetches = asyncio.Semaphore(3)
         self._conversations = {}
 
@@ -137,6 +138,13 @@ class NativeAdapter(BasePlatformAdapter):
                     raise AccessError("智能体归属校验失败")
             if authority_for_home(runner, home) is None:
                 raise AccessError("智能体尚未就绪")
+            if not ticket.owner and profile not in getattr(self, "_flattened", ()):
+                try:
+                    store = authority_for_home(runner, home).persistence
+                    await asyncio.to_thread(projects.flatten_legacy, store, ticket.chat if ticket.group else None)
+                    self._flattened.add(profile)
+                except Exception as exc:
+                    log.warning("project_migration_pending (%s)", type(exc).__name__)
             # Native authority revalidates routes when it receives and
             # restores an event. Keep this exact route through that turn.
             # It is scoped to a room, speaker and grant, independent of DMs.
@@ -224,7 +232,18 @@ class NativeAdapter(BasePlatformAdapter):
                         progress.sending()
                         await asyncio.to_thread(service.pump.stage, event, token, reply)
                 return
-            source = await self._source(ticket)
+            for delay in (1, 3, 8, 0):
+                try:
+                    source = await self._source(ticket)
+                    break
+                except AccessError as exc:
+                    if not delay or not await asyncio.to_thread(allowed):
+                        log.error("profile_start_failed seq=%s reason=%s", event["seq"], exc)
+                        return
+                    log.warning("profile_start_retry seq=%s reason=%s", event["seq"], exc)
+                    await asyncio.sleep(delay)
+                    if not await asyncio.to_thread(allowed):
+                        return
             if ticket.group:
                 group_route = _group_route_name(ticket)
             if not await asyncio.to_thread(allowed):
