@@ -17,6 +17,25 @@ _BIND = '''_wn_dashboard = ContextVar("wn_dashboard", default=False)
 _wn_request_binding = ContextVar("wn_request_binding", default=None)
 
 
+# Copied execution contexts share this per-fire sink, including the MCP
+# worker. Never infer a send from text or carry an error into another run.
+_wn_fire = ContextVar("wn_fire", default=None)
+
+
+def _wn_send_failed(execution_id, reason):
+    current = _wn_fire.get()
+    if current and current[0] == execution_id:
+        current[1].setdefault(reason, True)
+
+
+def _wn_merge_delivery(error):
+    current = _wn_fire.get()
+    if not current or not current[1]:
+        return error
+    report = "WeChat Native tool delivery failed · " + "、".join(current[1])
+    return report + (" | " + error if error else "")
+
+
 def _wn_default_deliver(deliver):
     if deliver in (None, "origin"):
         # The session selects a required check, never a recipient ID. The
@@ -146,17 +165,13 @@ def _bind_wn_routine(job, *, updated_fields=None):
 
 _DEFAULT = '    deliver = _wn_default_deliver(deliver)\n'
 
-_UPDATE_BEFORE = '''        _fill_missing_next_run(updated)
-        _reject_terminal_activation(job, updated, job_id)
-        jobs[i] = updated
+_UPDATE_BEFORE = '''        jobs[i] = updated = merge_job_update(job, updates, shown_next_run=shown_next_run)
         save_jobs(jobs)
         return _normalize_job_record(updated)
-
     return _with_job(job_id, apply)
 '''
 
-_UPDATE_AFTER = '''        _fill_missing_next_run(updated)
-        _reject_terminal_activation(job, updated, job_id)
+_UPDATE_AFTER = '''        updated = merge_job_update(job, updates, shown_next_run=shown_next_run)
         # Runtime updates such as counters, receipts and pause/resume neither
         # approve a recipient nor change the original authorization.
         from cron.job_definition import JOB_DEFINITION_FIELDS
@@ -180,21 +195,26 @@ _UPDATE_AFTER = '''        _fill_missing_next_run(updated)
     if not (isinstance(result, tuple) and len(result) == 3 and result[0] is auth_pending):
         return result
     _, observed, authorized = result
-    # No phone requests under the global jobs lock. Capture the native store's
-    # exact observed version and fail if ANY concurrent writer changed it.
-    _bind_wn_routine(authorized, updated_fields=frozenset(updates))
+    def verify_and_commit():
+        # No phone requests under the global jobs lock. Capture the native store's
+        # exact observed version and fail if ANY concurrent writer changed it.
+        _bind_wn_routine(authorized, updated_fields=frozenset(updates))
 
-    def commit(jobs, i, job):
-        if job != observed:
-            raise ValueError("Cron job changed while verifying the WeChat Native recipient. Refresh and try again.")
-        jobs[i] = authorized
-        save_jobs(jobs)
-        return _normalize_job_record(authorized)
+        def commit(jobs, i, job):
+            if job != observed:
+                raise ValueError("Cron job changed while verifying the WeChat Native recipient. Refresh and try again.")
+            jobs[i] = authorized
+            save_jobs(jobs)
+            return _normalize_job_record(authorized)
 
-    committed = _with_job(job_id, commit)
-    if committed is None:
-        raise ValueError("Cron job was removed while verifying the WeChat Native recipient. Refresh and try again.")
-    return committed
+        committed = _with_job(job_id, commit)
+        if committed is None:
+            raise ValueError("Cron job was removed while verifying the WeChat Native recipient. Refresh and try again.")
+        return committed
+
+    # cronjob_manage wraps consent.save_edit in an outer jobs lock. Its
+    # caller must run phase two only AFTER that scope has exited.
+    return verify_and_commit if _wn_defer else verify_and_commit()
 '''
 
 _WEB_CALL = '''    with _cron_store_scope(home) as cron_jobs:
@@ -310,6 +330,8 @@ _LIVE = '''        if t.platform_name.lower() == "wechat_native":
                     "delivery_policy_unavailable": "无法读取 Hermes 的微信主动外发设置。",
                     "target_missing": "当前微信通讯录中找不到任务收件人。",
                 }.get(reason)
+                logger.warning("WeChat Native report delivery failed job=%s execution=%s reason=%s",
+                               job.get("id"), job.get("execution_id"), reason)
                 delivery_errors.append("WeChat Native delivery " + reason + (" · " + detail if detail else ""))
             continue
 '''
@@ -320,7 +342,7 @@ _SNAPSHOT = '''    if "_wn_tools" in job or "_wn_delivery" in job:
         # signed field frozen together, including nested lists and dicts.
         from copy import deepcopy
         from cron.job_definition import JOB_DEFINITION_FIELDS
-        keys = JOB_DEFINITION_FIELDS | {"created_at", "repeat", "interpreter", "profile",
+        keys = JOB_DEFINITION_FIELDS | {"created_at", "repeat", "interpreter", "profile", "owner_plugin",
                                         "manual_run_prompt", "manual_run_at", "_wn_manual", "_wn_delivery", "_wn_tools"}
         snapshot.update({key: deepcopy(job[key]) for key in keys if key in job})
 '''
@@ -444,7 +466,45 @@ _GROUP_PREDICATE = '''def _wn_group_turn(source):
 
 
 '''
+_STEER_TICKET = '''class WeChatSteer:
+    # In-memory only. Neither a prompt nor an arbitrary path can attach images.
+    def __init__(self, images, live):
+        self.images = images
+        self.live = live
+
+    def valid(self):
+        try:
+            return self.live is not None and self.live()
+        except Exception:
+            return False
+
+
+'''
+_STEER_DRAIN = '''            if any(isinstance(p.ticket, WeChatSteer) for p in parts):
+                valid = []
+                for part in parts:
+                    if isinstance(part.ticket, WeChatSteer) and not part.ticket.valid():
+                        _steer_fates(self)[part.ticket] = False
+                    else:
+                        valid.append(part)
+                parts = valid
+                text = "\\n".join(part.text for part in parts) or None
+'''
+_STEER_IMAGES = '''        images = [block for part in parts if isinstance(part.ticket, WeChatSteer)
+                  for block in part.ticket.images]
+        if images:
+            # The same user row goes through normal persistence, compaction,
+            # dispatch and unread-ticket takeback, with no second model turn.
+            for field in ("content", "api_content"):
+                if isinstance(row.get(field), str):
+                    row[field] = [{"type": "text", "text": row[field]}, *images]
+'''
 _GROUP_EDITS = {
+    "agent/interrupt_control.py": (
+        _insert('class SteerPart(NamedTuple):', _STEER_TICKET),
+        _insert('            _set_steer_parts(self, [])\n            for part in parts:', _STEER_DRAIN),
+        _insert('        if named := _submission_metadata(parts):', _STEER_IMAGES),
+    ),
     "gateway/run_turn.py": (
         _insert("def _tool_call_logger() -> logging.Logger:\n", _GROUP_PREDICATE),
         (_GROUP_TOOLSETS_BEFORE, _GROUP_TOOLSETS),
@@ -477,9 +537,12 @@ _GROUP_EDITS = {
          '            prefill_messages=prefill or None,'),
         _insert("        return agent, found.reused\n",
                 """        source = ctx.source
-        if (getattr(getattr(source, "platform", None), "value", None) == "wechat_native"
-                and getattr(source, "profile", None) not in (None, "", "default")):
-            self._runner._delivery_adapter_for(source).bind_restricted_agent(agent, source, ctx.enabled_toolsets)
+        if getattr(getattr(source, "platform", None), "value", None) == "wechat_native":
+            adapter = self._runner._delivery_adapter_for(source)
+            if getattr(source, "profile", None) not in (None, "", "default"):
+                adapter.bind_restricted_agent(agent, source, ctx.enabled_toolsets)
+            if hasattr(adapter, "bind_steering"):
+                adapter.bind_steering(agent, source, ctx.session_key)
 """),
         ('            skip_memory=bool(policy and policy.ignore_rules),',
          '            skip_memory=group_turn or bool(policy and policy.ignore_rules),'),
@@ -504,8 +567,10 @@ _CLAIM_SIGN = '''    claimed = _under_fire_fence(job_id, lambda: _with_job(job_i
 
 def heartbeat_fire_claim('''
 _JOBS = (
-    ('_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft"})',
-     '_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "_wn_delivery", "_wn_tools", "_wn_manual", "_wn_claim"})'),
+    ('               shown_next_run: Optional[str] = None) -> Optional[dict[str, Any]]:',
+     '               shown_next_run: Optional[str] = None, _wn_defer: bool = False):'),
+    ('_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "owner_plugin"})',
+     '_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "owner_plugin", "_wn_delivery", "_wn_tools", "_wn_manual", "_wn_claim"})'),
     (_CLAIM_RETURN, _CLAIM_SIGN),
     _insert("        # Both enabled and pause markers must clear — a half-paused record must not claim.",
             '''        if ((manual or force) and (job.get("_wn_delivery") or job.get("_wn_tools"))
@@ -515,10 +580,10 @@ _JOBS = (
     _insert('        job.update(held)  # a run-now queued mid-run is its own fire, not this one',
             '        if not held.get("manual_run_prompt"):\n            job.pop("_wn_manual", None)\n'),
     _insert("def create_job(\n", _BIND),
-    _insert('    if deliver is None:\n        deliver = "origin" if origin else "local"', _DEFAULT),
+    _insert('    deliver = deliver if deliver is not None else ("origin" if origin else "local")', _DEFAULT),
     (_UPDATE_BEFORE, _UPDATE_AFTER),
-    ('    _paused_draft: Optional[dict[str, str]] = None,\n) -> dict[str, Any]:',
-     '    _paused_draft: Optional[dict[str, str]] = None,\n'
+    ('    owner_plugin: Optional[str] = None,\n) -> dict[str, Any]:',
+     '    owner_plugin: Optional[str] = None,\n'
      '    _wn_prepare_only: bool = False,\n) -> dict[str, Any]:'),
     _insert(_CREATE, "    _bind_wn_routine(job)\n    if _wn_prepare_only:\n        return job\n"),
 )
@@ -559,6 +624,50 @@ _DIRECT = _insert("    # Every gateway path (built-in scheduler, external provid
 
 def _wn_run_one_job(job, *, adapters, loop, verbose, extra_prompt, cancel_event):
 ''')
+_FIRE_EDITS = (
+    ("""        logger.info("Job '%s' completed successfully", job_name)""",
+     """        if "_wn_tools" in job or "_wn_delivery" in job:
+            logger.info("Job %s finished generation, delivery tracked separately", job_id)
+        else:
+            logger.info("Job '%s' completed successfully", job_name)"""),
+    _insert('    _identity_token = None\n    try:\n',
+            '    from cron.jobs import _wn_fire, _wn_merge_delivery\n'
+            '    _wn_token = _wn_fire.set((execution_id, {}))\n'),
+    _insert('            delivery_attempted, delivery_error = d.delivery_attempted, d.delivery_error',
+            '            if _wn_fire.get()[1]:\n'
+            '                logger.warning("WeChat Native tool delivery failed job=%s execution=%s reason=%s",\n'
+            '                               job["id"], execution_id, "、".join(_wn_fire.get()[1]))\n'
+            '                d.delivery_error = _wn_merge_delivery(d.delivery_error)\n'
+            '                d.should_deliver = True\n'),
+    _insert('        clear_cancel(execution_id)\n        exit_cron_execution(_identity_token)',
+            '        _wn_fire.reset(_wn_token)\n'),
+)
+_MANAGE_EDITS = {
+    "tools/cronjob_tools.py": (
+        ('        updated, refused = consent.save_edit(job, updates, asked=a["approve"],',
+         '        updated, refused = consent.save_edit(job, updates, _wn_defer=True, asked=a["approve"],'),
+        _insert('    if refused:\n        return tool_error(refused, success=False)\n    _notify_provider_jobs_changed_safe()',
+                '    if callable(updated):\n        updated = updated()\n'),
+    ),
+    "tools/cronjob_consent.py": (
+        ('def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool,',
+         'def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool, _wn_defer=False,'),
+        ('return cron_jobs.update_job(job["id"], updates, shown_next_run=shown_next_run), None',
+         'return cron_jobs.update_job(job["id"], updates, shown_next_run=shown_next_run, _wn_defer=_wn_defer), None'),
+    ),
+    # A later successful drain of the separate automatic report must not
+    # clear the tool failure recorded on this same canonical completion.
+    "cron/delivery_outcome.py": (
+        _insert('        if status == "delivery_queued":',
+                '        if status == "delivery_failed" and job.get("last_delivery_error") and not delivery_error:\n'
+                '            return True\n'),
+        _insert('            resolve_delivery_incidents(job["id"])',
+                '            if "_wn_delivery" in job or "_wn_tools" in job:\n'
+                '                from cron.executions import get_execution\n'
+                '                if (get_execution(execution_id) or {}).get("delivery_outcome") == "failed":\n'
+                '                    return\n'),
+    ),
+}
 _SCHEDULER_EDITS = {
     "cron/scheduler.py": ("def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:\n", _TOOLSETS),
     "cron/scheduler_prompt.py": ("    prompt = _CRON_HINT + _run_time_line(job) + prompt\n", _HINT),
@@ -566,26 +675,42 @@ _SCHEDULER_EDITS = {
 # Keep one verified upstream shape. New releases with identical sources work
 # automatically. Changed inputs require a reviewed compatibility update.
 _FILES = {
+    "agent/interrupt_control.py": (
+        "8b22e2070690dc67b9dc062a7f9df80a0b86a96c6692ca38fee87b96f8921e2c",
+        _GROUP_EDITS["agent/interrupt_control.py"],
+    ),
+    "cron/delivery_outcome.py": (
+        "8b1d2d093a9eab4d31fec1048459b387ed8878cbae7238a800838e43621b2872",
+        _MANAGE_EDITS["cron/delivery_outcome.py"],
+    ),
+    "tools/cronjob_consent.py": (
+        "b50d1a594dfa2cc2b684d91899c3f0b8be07b7b997446e4e8f7d9ed5e24fc142",
+        _MANAGE_EDITS["tools/cronjob_consent.py"],
+    ),
+    "tools/cronjob_tools.py": (
+        "fc8086e84bab9fe680781e69163d2898c48835dcda32f2b0a37745ecb3609400",
+        _MANAGE_EDITS["tools/cronjob_tools.py"],
+    ),
     "cron/jobs.py": (
-        "e091a310655fad002984b5c1801a1c0867f4ba9151e98f61822231e2f7c030a1",
+        "4823c9921e5ec30951c7c932aaf732b81f2ab5d9a498720f189381414552c0d9",
         _JOBS,
     ),
     "cron/job_definition.py": (
-        "2bf1769a798114905fb8e01a59b0c491738adce3127a545c86fc085a7fbfc11f", ((_DRAFT_BEFORE, _DRAFT_AFTER),),
+        "f5d52a0cff1517d5d318d1147f2509961130e7a4e1dff437dbccf53862ab483a", ((_DRAFT_BEFORE, _DRAFT_AFTER),),
     ),
     "cron/scheduler_delivery.py": (
-        "6998285915dbd3675e06bceec6ad4cffc5c6028ef36faec1f77b234f4708a296", _DELIVERY,
+        "22dadd4617ce12d3b5a9833f12b5be9592a7afa71afdad97b8a6b4437efd911e", _DELIVERY,
     ),
     "cron/scheduler.py": (
-        "6ca9a11ad6db104df99757f03c066e22095384ac90890ac7c47c5a34c2740030",
-        (_SCHEDULER_EDITS["cron/scheduler.py"], _DIRECT),
+        "2d4a5c53bd532d2f1b415ed061ee8afa1c38d16830c34792cfeea8e84171854d",
+        (_SCHEDULER_EDITS["cron/scheduler.py"], _DIRECT, *_FIRE_EDITS),
     ),
     "cron/scheduler_prompt.py": (
-        "110e4b174edb8a9a7fba1d97e4093295c0b251d602017dbeaf10c32028cefcae",
+        "7b3f7bccc5111995064eb0753e0080def46ef8d31ec14095df4a117a76ceb837",
         (_SCHEDULER_EDITS["cron/scheduler_prompt.py"],),
     ),
     "hermes_cli/web_server_cron.py": (
-        "53488fd7d6af66baa987f54e4d167ea8639f44447490618be61e369b4fe8608b", (
+        "ad9544d97564076846ba62219a639cabd83e6f6600e49bed643547b6c9cb7eec", (
             (_WEB_CALL, _WEB),
             ('        **job,\n        "profile": profile,',
              '        **{k: v for k, v in job.items() if k not in ("_wn_delivery", "_wn_tools", "_wn_manual")},\n'
@@ -597,11 +722,11 @@ _FILES = {
         (_PROJECT_EDITS["gateway/session_recovery.py"],),
     ),
     "gateway/run_turn.py": (
-        "b4eafcecc8088930e056635144a10dadf65acb15c7bae6f32c8934c28a481105",
+        "82afced1ca3a1fc7fbaa8f8df852259021f55d6a2d06ca13ec43c7e6c907472a",
         _GROUP_EDITS["gateway/run_turn.py"],
     ),
     "gateway/session_execution.py": (
-        "e0f7d9eb3f9f6299282aa2c32447d694349d1bbfc52eee50f350644f565118e0",
+        "c2866d9738bc1aeb8d8c36b74ca90e99dcc29cb9ccd714a670a0be2e166a38be",
         _GROUP_EDITS["gateway/session_execution.py"],
     ),
     "tui_gateway/methods_projects.py": (
@@ -637,7 +762,8 @@ def _read_source(source: Path, name: str) -> bytes:
                 data = data.replace(after.encode(), before.encode(), 1)
             return data
         if name == "cron/scheduler.py":
-            data = data.replace(_DIRECT[1].encode(), _DIRECT[0].encode(), 1)
+            for before, after in reversed((_DIRECT, *_FIRE_EDITS)):
+                data = data.replace(after.encode(), before.encode(), 1)
         before, after = reversible[name]
         for prefix, size, digest in _OLDER_EDITS.get(name, ()):
             pos = data.find(prefix)
@@ -669,8 +795,8 @@ def _generate(source: Path, names) -> dict[str, str]:
 def stage(source: Path, output: Path, *, only: str = "all") -> None:
     if only not in ("all", "cron", "projects"):
         raise ValueError("Unknown overlay group")
-    # Docker-Hermes mounts exactly four files for the isolated cron check
-    # and two for projects. Only a full build installs the scheduler and group edits.
+    # The isolated Cron check includes consent and delivery settlement.
+    # A full build also installs scheduler, project and agent edits.
     names = [name for name in _FILES if only == "all"
              or (only == "projects" and name in _PROJECT_EDITS)
              or (only == "cron" and name not in (_PROJECT_EDITS.keys() | _SCHEDULER_EDITS.keys() | _GROUP_EDITS.keys()))]

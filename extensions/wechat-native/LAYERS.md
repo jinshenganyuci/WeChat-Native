@@ -12,15 +12,16 @@
 
 根目录旧 Python 模块名转到同一个实现模块，避免同一插件实例出现两套状态、锁或连接对象。未授权、未配对、已暂停或非主档案时不启动微信工作进程。主档案绑定发生变化会使旧发送权限失效，缺少媒体大小限制时拒绝下载。好友没有专属档案时不回落到管理员。Hermes 理解上下文并提交结构化操作，插件不按当轮文字判断发送意图或重写收件人。
 
-## 十个运行时文件
+## 十四个运行时文件
 
 完整构建一次校验全部文件的 SHA-256，确认修改位置唯一并编译通过后再输出。上游发布时动态选择最新稳定版，只要文件内容仍然匹配即可继续。若内容变化则停在对应检查中，核对新实现后更新指纹和补丁。
 
-- 定时检查使用 `--only cron`，仅输出 Docker-Hermes 独立检查挂载的四个文件。`cron/jobs.py`、`cron/job_definition.py`、`cron/scheduler_delivery.py` 和 `hermes_cli/web_server_cron.py` 处理任务授权、执行快照和结果投递。
+- 定时检查使用 `--only cron`，输出 Docker-Hermes 独立检查挂载的七个文件。`cron/jobs.py`、`cron/job_definition.py`、`cron/scheduler_delivery.py` 和 `hermes_cli/web_server_cron.py` 处理任务授权、执行快照和结果投递。另需 tools/cronjob_consent.py 和 tools/cronjob_tools.py 在正常编辑接口释放外层锁后完成收件人核验，cron/delivery_outcome.py 保留同一次执行的工具发送失败。
 - 完整构建还会安装两个调度模块。`cron/scheduler.py` 为已签名的微信任务加入 `wechat_send` 工具集（含内置 MCP），保留显式空名单和全局禁用设置。`cron/scheduler_prompt.py` 说明条件推送、避免重复投递和 `[SILENT]` 的用法。独立定时测试通过同一生成器校验两个模块的上游摘要，在内存中加载受影响的函数。整镜像测试直接运行安装后的模块。
 - 运行时检查使用 `--only projects`，覆盖 `gateway/session_recovery.py` 和 `tui_gateway/methods_projects.py`。只为主档案的新微信会话设置项目。独立档案的会话平铺，旧自动项目通过宿主会话版本检查迁移，不删除会话。
 - 0.15.0 完整构建增加 `gateway/run_turn.py` 并在模型收到工具前作最终校验，防止隐式插件或宿主默认工具混入。还增加 `gateway/session_execution.py`，防止群会话继承启动档案的预填消息、外部记忆以及启动目录的项目规则。群档案自己的 `SOUL.md` 仍然生效。
-- 完整验证从 `/opt/wn-upstream/` 的上游备份重新生成十个文件，逐项对照镜像中的运行时。使用显式安装清单时，须包括 `gateway/run_turn.py` 和 `gateway/session_execution.py`，建议同时备份原件。仅在校验器能精确撤销已知修改、核对原始 SHA-256 时，才可对缺少上游备份的文件使用逆向复核。两个独立检查仍按原有文件清单执行，无法替代整镜像验证。
+- agent/interrupt_control.py 让原生插话机制在合并时复核微信授权，随用户行传入本轮验证的图片。gateway/session_execution.py 将实际运行中的智能体绑定给本次微信消息。
+- 完整验证从 `/opt/wn-upstream/` 的上游备份重新生成十四个文件，逐项对照镜像中的运行时。使用显式安装清单时，须包括 `gateway/run_turn.py` 和 `gateway/session_execution.py`，建议同时备份原件。仅在校验器能精确撤销已知修改、核对原始 SHA-256 时，才可对缺少上游备份的文件使用逆向复核。定时和项目独立检查分别覆盖七个和两个文件，无法替代整镜像验证。
 
 ## 群专属档案
 

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import inspect
+import json
 from pathlib import Path
 from runpy import run_path
 from tempfile import TemporaryDirectory
@@ -30,7 +31,7 @@ def _scheduler_under_test():
         # imported prompt function. Never patch or reload a deployed module.
         return scheduler
 
-    # Docker-Hermes' isolated cron check mounts only four runtime files. Use
+    # Docker-Hermes' isolated cron check mounts only the cron subset. Use
     # the real generator and both pristine, digest-checked scheduler modules
     # for the two remaining edits. Compile just their affected functions in
     # private copies of the host namespaces to avoid repeating startup effects.
@@ -259,6 +260,27 @@ class CronOverlayTests(unittest.TestCase):
         self.assertEqual(jobs.update_job(unrelated["id"], {"prompt": "changed others"})["deliver"],
                          ["all", "feishu"])
         self.verified.assert_not_called()
+
+    def test_real_manage_interface_releases_consent_lock_before_phone_lookup(self):
+        from tools.cronjob_tools import cronjob
+
+        job = self.create(deliver="wechat_native:wxid_example")
+        self.verified.reset_mock()
+        result = json.loads(cronjob("update", job_id=job["id"], prompt="edited via cronjob_manage"))
+        self.assertTrue(result.get("success"), result)
+        self.verified.assert_called_once()
+        self.assertEqual(jobs.get_job(job["id"])["prompt"], "edited via cronjob_manage")
+
+        def racing_edit(candidate, **kw):
+            self.seal(candidate, **kw)
+            jobs.update_job(job["id"], {"last_delivery_error": "concurrent"})
+
+        self.verified.side_effect = racing_edit
+        conflict = json.loads(cronjob("update", job_id=job["id"], prompt="stale"))
+        self.assertFalse(conflict["success"])
+        self.assertIn("changed while verifying", str(conflict))
+        self.assertEqual(jobs.get_job(job["id"])["prompt"], "edited via cronjob_manage")
+        self.assertEqual(jobs.get_job(job["id"])["last_delivery_error"], "concurrent")
 
     def test_phone_verification_is_outside_the_global_write_lock(self):
         job = self.create(deliver="wechat_native:wxid_example")

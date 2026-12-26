@@ -71,7 +71,7 @@ def context():
     return service, actor
 
 
-def run(args):
+def _invoke(args):
     from . import proactive
     try:
         service, actor = context()
@@ -88,3 +88,23 @@ def run(args):
         return {"error": "读取定时任务记录、手机配对状态或附件失败。"}
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return {"error": "定时任务或发送参数无效，无法完成微信调用。"}
+
+
+def report_send(result):
+    if result.get("state") != "sent":
+        # Fixed categories only. Tool errors can include file names or user text.
+        execution = native.current_cron_execution()
+        if execution and _bound(execution):
+            reason = {
+                "partial": "部分目标未送达", "unknown": "未能确认手机回执，请勿重复发送",
+                "denied": "微信拒绝投递", "choose": "未能确定收件人",
+                "conflict": "收件人发生变化", "failed": "发送失败",
+            }.get(result.get("state"), "任务授权或发送参数校验失败")
+            native.report_cron_failure(execution.execution_id, reason)
+
+
+def run(args):
+    result = _invoke(args)
+    if isinstance(args, dict) and args.get("action") == "send":
+        report_send(result)
+    return result

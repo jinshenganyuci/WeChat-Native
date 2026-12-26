@@ -152,6 +152,9 @@ class NewsJob(NamedTuple):
 
 
 NEWS_JOBS = (
+    NewsJob("TG_REJECT_AUTO", GUI_ROOM, "", True),
+    NewsJob("TG_REJECT_TOOL", GUI_ROOM, SEND_TOOL, True),
+    NewsJob("TG_REJECT_MCP", GUI_ROOM, MCP_SEND_TOOL, True, also_deliver=True),
     NewsJob("TG_NATIVE_ONCE", GUI_ROOM, "", False),
     NewsJob("TG_NATIVE_REPEAT", "wxid_li", "", True),
     NewsJob("TG_TOOL_ONCE", "wxid_li", SEND_TOOL, False),
@@ -259,9 +262,10 @@ def news_turn(choice, messages, tools, case, cursors, media):
             choice["message"]["content"] = "NEWS_CREATED" if "job_id" in result else "NEWS_CREATE_FAILED"
         else:
             args = {"action": "create", "schedule": "every 2h" if case.recurring else "in 2h",
-                    "name": case.channel, "prompt": case.prompt, "deliver": case.deliver, "wrap_response": "off"}
+                    "name": case.channel, "prompt": case.prompt, "deliver": case.deliver,
+                    "enabled_toolsets": ["fixture", SEND_TOOL], "wrap_response": "off"}
             offer_tool(choice, messages, tools, ROUTINE_TOOL, args, create_id, "NEWS_CREATE_DENIED",
-                       description="Schedule recurring or one-off agent tasks")
+                       description="Schedule reminders, follow-ups and checks: once, a few times, or recurring.")
         return
 
     read_id = "call_read_" + case.channel
@@ -280,6 +284,17 @@ def news_turn(choice, messages, tools, case, cursors, media):
             choice["message"]["content"] = update
             return
         extra = {"action": "send"} if case.send_tool == SEND_TOOL else {}
+        if case.channel.startswith("TG_REJECT_"):
+            # The model can finish with SILENT, or a successful automatic
+            # report. Neither means the independent tool push succeeded.
+            ident = "call_denied_" + case.channel
+            if tool_result(messages, ident) is None:
+                offer_tool(choice, messages, tools, case.send_tool,
+                           {**extra, "target": case.target, "text": update}, ident, "TOOL_UNAVAILABLE",
+                           description="")
+            else:
+                choice["message"]["content"] = "REPORT_" + case.channel if case.also_deliver else "[SILENT]"
+            return
         if case.dynamic:
             if "release" not in feed:
                 choice["message"]["content"] = "[SILENT]"
@@ -413,6 +428,9 @@ def model_endpoint(key, media, model_holds):
             if model not in allowed_models:
                 return self.send_error(400, "Wrong model for the active profile")
             reply = f"{model} received {markers[-1]}" if markers else "auxiliary response"
+            if (not primary and users and ROUTINE_REQUEST in str(users[-1])
+                    and "<job>" in str(users[-1]) and "APPROVE, DENY, or ESCALATE?" in str(users[-1])):
+                reply = f'APPROVE "{ROUTINE_REQUEST}"'
             if primary:
                 reply = next((value for trigger, value in replies.items() if trigger in str(users[-1])), reply)
                 last = str(users[-1])
@@ -422,7 +440,9 @@ def model_endpoint(key, media, model_holds):
                         return self.send_error(503, "Fixture timed out waiting for progress assertion")
                     reply = PROGRESS_RESPONSE + progress_prompt
             choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}
-            if sender == "group" and GROUP_RESOURCE in last:
+            if primary and "WN_LIVE_NOTE" in last:
+                choice["message"]["content"] = "WN_LIVE_OK"
+            elif sender == "group" and GROUP_RESOURCE in last:
                 drive_steps(choice, messages, tools, "group_download", [
                     (GROUP_TOOL, {"server": "alist_guest", "tool": "fs_download_url",
                                   "arguments": {"path": "/test.txt"}}, "test.txt"),
@@ -468,7 +488,7 @@ def model_endpoint(key, media, model_holds):
                 name, target = ROOM_SCHEDULES[request]
                 args = {"schedule": "in 1m", "prompt": ROOM_TASK, "name": "AGI_GROUP"}
                 if name == ROUTINE_TOOL:
-                    args.update(action="create", deliver=target, wrap_response="off")
+                    args.update(action="create", deliver=target, wrap_response="off", enabled_toolsets=["fixture"])
                 else:
                     if target is not None:
                         args["target"] = target
@@ -519,7 +539,7 @@ def model_endpoint(key, media, model_holds):
                     if local:
                         args.update(deliver="local", prompt=ROUTINE_LOCAL)
                     offer_tool(choice, messages, tools, ROUTINE_TOOL, args, call_id,
-                               "DELIVERY_ONCE_DENIED", description="Schedule recurring or one-off agent tasks")
+                               "DELIVERY_ONCE_DENIED", description="Schedule reminders, follow-ups and checks: once, a few times, or recurring.")
             elif primary and str(users[-1]).endswith(ROUTINE_LIST):
                 call_id = "call_keep_mcp"
                 if (result := tool_result(messages, call_id)) is not None:
@@ -564,7 +584,7 @@ def configure(home, url, person, key):
     if person == "admin":
         cfg = {
             "gateway": {"multiplex_profiles": True},
-            "approvals": {"destructive_slash_confirm": True},
+            "approvals": {"destructive_slash_confirm": True, "approvers": ["admin"], "timeout": 8},
             "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"],
                                                  "cron": ["memory", "fixture"], "cli": []},
             "agent": {"service_tier": "priority", "image_input_mode": "auto"},
@@ -1005,12 +1025,15 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
     authority = runner.session_authorities.launch
     loop = asyncio.get_running_loop()
     completed = asyncio.Queue()
+    confirmed = set()
 
     class Viewer:
         client_identity = {"name": f"hermes-{kind}", "kind": kind, "version": "1.0.8"}
 
         def write(self, frame, **_):
             event = frame.get("params", {})
+            if event.get("type") == "approval.request":
+                loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
             if event.get("type") == "message.complete":
                 loop.call_soon_threadsafe(completed.put_nowait, event["payload"])
             return True
@@ -1032,7 +1055,14 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
             aid = receipt["admission_id"]
             async with asyncio.timeout(90):
                 while (result := await completed.get()).get("admission_id") != aid:
-                    pass
+                    if result.get("kind") == "approval":
+                        case, = [job for job in NEWS_JOBS if job.request == text]
+                        assert result["approval_kind"] == "schedule" and "once" in result["choices"]
+                        assert result["command"] == f'<cronjob_manage> (schedule "{case.channel}")'
+                        await rpc("approval.respond", session_id=session["session_id"], choice="once",
+                                  execution_generation=result["execution_generation"], prompt_id=result["prompt_id"])
+                        assert case.channel not in confirmed
+                        confirmed.add(case.channel)
             row = authority.persistence.admissions.get(admission_id=aid)
             assert row.principal_id == host_owner_subject() and row.request_id == request_id
             if history_sid:
@@ -1161,6 +1191,8 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
                     answer = await turn(case.request)
                     assert answer == "NEWS_CREATED", (case.channel, answer, [sorted(r[4]) for r in calls[first:]])
                     assert len(phone.deliveries) == prior, "Scheduled update sent at creation"
+            assert confirmed == {job.channel for job in NEWS_JOBS if job.recurring == (kind == "desktop")}
+            print(f"PASS GUI schedule approvals {kind}", flush=True)
     finally:
         await connection.close()
 
@@ -1215,6 +1247,21 @@ async def exercise_news(runner, phone, service, calls):
                     marker = ("TG_UPDATE_" if fresh else "TG_EMPTY_") + case.channel
                     assert recent and all(r[1] == "admin" for r in recent) and marker in recent[-1][3], (
                         case.channel, marker, [sorted(r[4]) for r in recent])
+                    if fresh and case.channel.startswith("TG_REJECT_"):
+                        saved_job = jobs.get_job(job["id"])
+                        assert run["delivery_outcome"] == "failed", (case.channel, run)
+                        assert saved_job["last_status"] == "delivery_failed", (case.channel, saved_job["last_status"])
+                        assert "WeChat Native" in saved_job["last_delivery_error"]
+                        if case.send_tool:
+                            assert "tool delivery failed" in saved_job["last_delivery_error"]
+                        if case.also_deliver:
+                            assert queued["status"] == "delivered"
+                            assert_deliveries(phone, prior, "cron", [(case.target, "text", "REPORT_" + case.channel)])
+                        else:
+                            assert len(phone.deliveries) == prior
+                        print("PASS visible failed delivery", case.channel, flush=True)
+                        continue
+                    assert run["delivery_outcome"] != "failed", case.channel
                     expected = []
                     if fresh and case.dynamic:
                         expected = [(GUI_ROOM, "mention", MENTION_TEXT + marker),
@@ -1896,7 +1943,102 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
-    await exercise_room_routines(turn, runner, phone, service, calls, friend)
+    from approval import gate
+    from gateway.platforms.base import SendResult
+    answered = []
+
+    async def fixture_card(self, card):
+        # The synthetic phone plays the owner. Use the host's real, single-use
+        # approval queue and actor checks, scoped to these three test prompts.
+        assert self is adapter and card.kind == "schedule" and "once" in card.choices
+        assert card.chat_id == SOURCE_ROOM and card.session_key.startswith("agent:main:wechat_native:group:123@chatroom:")
+        rid, session = card.request_id, card.session_key
+        entry, = [row for row in gate.list_gateway_approvals(session) if row["request_id"] == rid]
+        name = "AGI_GROUP" if len(answered) < 2 else ROOM_NEWS.channel
+        assert entry["command"] == f'<cronjob_manage> (schedule "{name}")'
+        assert rid and rid not in answered
+        assert not gate.resolve_gateway_approval_card(session, "once", rid, actor_id="alice")
+        assert gate.resolve_gateway_approval_card(session, "once", rid, actor_id="admin") == 1
+        assert not gate.resolve_gateway_approval_card(session, "once", rid, actor_id="admin")
+        answered.append(rid)
+        print("PASS synthetic owner schedule card", name, flush=True)
+        return SendResult(success=True, message_id=rid)
+
+    # A plain WeChat reply ticket cannot carry an interim approval. Exercise
+    # the unmodified adapter first. An undeliverable card must save nothing.
+    from cron import jobs
+    prompt, = [q for q, spec in ROOM_SCHEDULES.items() if spec == (ROUTINE_TOOL, "origin")]
+    with patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"):
+        denied = await turn("admin", prompt, room=True, mention=True)
+        assert '"declined": true' in denied and '"success": false' in denied, denied
+        assert '"notify_failed": true' in denied or "did not answer" in denied, denied
+        assert not jobs.load_jobs()
+        print("PASS unavailable WeChat approval leaves no scheduled job", flush=True)
+
+    with patch.object(type(adapter), "_send_exec_approval_prompt", fixture_card):
+        await exercise_room_routines(turn, runner, phone, service, calls, friend)
+    assert len(answered) == 3
+    print("PASS three single-use owner approvals and member rejection", flush=True)
+    # Hold a real tool call while the pump admits three more phone events.
+    # The very next model request must carry both text corrections and the
+    # exact PNG. No extra model turn, independent reply or attachment refetch.
+    before = len(calls), len(phone.favorite_queries), len(phone.fetches)
+    release = phone.progress_favorite_hold = threading.Event()
+    work = asyncio.create_task(turn("admin", FAVORITES_QUERY))
+    async def wait_for(check, label):
+        end = time.monotonic() + 30
+        while not check():
+            assert time.monotonic() < end, label
+            await asyncio.sleep(.05)
+    try:
+        await wait_for(lambda: len(phone.favorite_queries) > before[1], "no held tool")
+        supplements = [phone.message("admin", "WN_LIVE_NOTE 结合刚才的问题"),
+                       phone.attachment("admin", "png"), phone.message("admin", "看截图第三行")]
+        dialog = adapter._conversations[("admin", "admin")]
+        await wait_for(lambda: len(dialog.active.submissions) == 3, "missing native steer")
+        assert not work.done()
+        # Hermes can describe a lazy tool before calling it. Count from
+        # the held execution, not from the initial tool discovery.
+        pre_release = len(calls)
+    finally:
+        release.set()
+        phone.progress_favorite_hold = None
+    answer = await work
+    assert answer == "WN_LIVE_OK", answer
+    recent = calls[before[0]:]
+    assert len(calls) == pre_release + 1 and len(phone.fetches) == before[2] + 1
+    assert all("WN_LIVE_NOTE" not in str(c[-1]) for c in recent[:-1])
+    blocks = recent[-1][-1]
+    assert isinstance(blocks, list) and "FAVORITES_RESULT" in recent[-1][3]
+    assert "看截图第三行" in str(blocks) and "请描述这张" not in str(blocks)
+    picture, = [b["image_url"]["url"] for b in blocks if b["type"] == "image_url"]
+    assert base64.b64decode(picture.partition(",")[2]) == phone.media["png"].payload
+    for item in supplements:
+        await wait_for(lambda: rows(state / "events.sqlite",
+            "SELECT state,raw IS NULL FROM wn_inbox WHERE seq=?", (item["seq"],)) == [("steered", 1)],
+            "incomplete steer")
+    assert sum("WN_LIVE_NOTE" in str(r) for r in rows(home / "state.db",
+               "SELECT content FROM messages WHERE role='user'")) == 1
+    print("PASS live tool-tail steering with two corrections and PNG in current turn", flush=True)
+    # A final model call can return without another tool boundary. The
+    # unread admission must regain its original reply ticket exactly once.
+    first, next_input = "WN_LAST_REQUEST", "WN_UNREAD_ONCE"
+    hold = model_holds[first] = threading.Event()
+    model_holds[next_input] = threading.Event()
+    model_holds[next_input].set()
+    index, posts = len(calls), len(phone.posts)
+    original = phone.message("admin", first)
+    try:
+        await wait_for(lambda: any(first in str(r[-1]) for r in calls[index:]), "missing final request")
+        late = phone.message("admin", next_input)
+        await wait_for(lambda: bool(adapter._conversations[("admin", "admin")].active.submissions),
+                       "late text not offered")
+    finally:
+        hold.set()
+    await wait_for(lambda: len(phone.posts) >= posts + 2, "unread steering input lost")
+    assert [r["reply_to_event_id"] for _, r in phone.posts[posts:]] == [original["event_id"], late["event_id"]]
+    assert sum(next_input in str(r[-1]) for r in calls[index:]) == 1
+    print("PASS unconsumed WeChat steer restored once on its own reply ticket", flush=True)
     await exercise_progress(turn, phone, progress, model_holds)
     await exercise_room_agent(turn, runner, phone, service, calls)
     assert "已撤销" in await turn("admin", "/撤销 alice")
@@ -2071,6 +2213,8 @@ async def run(home, state, url, key, calls, media, model_holds):
             secret = bytes.fromhex((Path(os.environ["WN_DEVICE"]) / "delivery.key").read_text())
             assert proof["signature"] == _delivery_signature(secret, key, request)
             assert key not in self.delivery_receipts, "A completed POST must not be retried"
+            if request["content"].get("text", "").startswith("TG_UPDATE_TG_REJECT_"):
+                raise PhoneError(403, "target_denied")
             self.deliveries.append(request)
             receipt = {"action_id": f"signed-{len(self.deliveries)}", "binding": self.binding, "state": "sent"}
             self.delivery_receipts[key] = receipt

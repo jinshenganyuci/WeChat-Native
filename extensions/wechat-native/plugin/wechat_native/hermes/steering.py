@@ -1,0 +1,117 @@
+"""Ticketed, non-interrupting supplements for one authenticated WeChat turn."""
+import asyncio
+from contextvars import copy_context
+import logging
+
+from ..compat import native
+from ..core.access import command_text
+from . import favorites, restricted
+from .inbound import prepare_inbound
+
+log = logging.getLogger("wechat_native")
+
+
+class Dialog:
+    def __init__(self):
+        self.entry = asyncio.Condition()
+        self.waiting = {}
+        self.active = None
+        self.users = 0
+
+    def can_offer(self, seq):
+        # When a turn ends during an image download, unread submissions
+        # regain their original places ahead of a later /new or fresh text.
+        for earlier, window in self.waiting.items():
+            if earlier == seq:
+                return True
+            if window is None or window is not self.active:
+                return False
+        return False
+
+
+class Window:
+    def __init__(self, adapter, event, token, service, stop):
+        self.adapter, self.event, self.token = adapter, event, token
+        self.service, self.stop = service, stop
+        self.loop = asyncio.get_running_loop()
+        self.ready, self.done = asyncio.Event(), asyncio.Event()
+        self.agent = None
+        self.submissions = {}
+
+    def bind(self, agent, source, session):
+        # SessionExecution may run in the agent executor. Preserve Hermes'
+        # routed profile context for vision, never the submitting task's.
+        self.loop.call_soon_threadsafe(self._open, agent, source, session, copy_context())
+
+    def _open(self, agent, source, session, context):
+        if self.ready.is_set():
+            return
+        self.agent, self.source, self.session, self.context = agent, source, session, context
+        self.ready.set()
+
+    def close(self):
+        self.done.set()
+        self.ready.set()
+        for receipt in self.submissions:
+            # withdraw_steer returns True only for unread buffered/taken-back
+            # input. A dispatched but unconfirmed request must never be replayed.
+            self.submissions[receipt] = not self.agent.withdraw_steer(receipt)
+            receipt.live, receipt.images = None, ()
+
+    async def _images(self, fields):
+        runner = self.adapter.gateway_runner
+        paths, text = fields["media_urls"], fields["text"]
+        scope = dict(source=self.source, session_key=self.session)
+        mode = await asyncio.to_thread(runner._decide_image_input_mode, **scope)
+        if mode == "native":
+            parts, skipped = await asyncio.to_thread(native.build_native_content_parts, text, paths)
+            images = [p for p in parts if p.get("type") == "image_url"]
+            if skipped or len(images) != len(paths):
+                raise ValueError("Incomplete image input")
+            return text, images
+        model, settings = await asyncio.to_thread(runner._resolve_session_agent_runtime, **scope)
+        with native.scoped_runtime_main({**(settings or {}), "model": model}):
+            enriched = await runner._enrich_message_with_vision(text, paths)
+        for path in paths:
+            enriched = enriched.replace(path, "[微信图片]")
+        return enriched, []
+
+    async def offer(self, event, token, prepared):
+        data = event["data"]
+        if (token.partition(".")[0] != self.token.partition(".")[0]
+                or data["kind"] not in ("image", "native_gif", "text")
+                or (data["kind"] == "text" and (command_text(data).lstrip().startswith("/")
+                    or restricted.is_reset(data) or favorites.is_command(event)))):
+            return None, prepared
+        await self.ready.wait()
+        if self.done.is_set() or not self.agent or getattr(self.agent, "api_mode", "") == "codex_app_server":
+            return None, prepared
+
+        def live():
+            return (not self.done.is_set() and not self.stop.is_set()
+                    and self.adapter.service is self.service
+                    and self.service.route(event) == token and self.service.route(self.event) == self.token)
+
+        if not await asyncio.to_thread(live):
+            return None, prepared
+        service = self.service
+        profile, owner = await asyncio.to_thread(service.access.destination, event, token)
+        ticket = self.adapter._tickets.get(self.event["event_id"])
+        if (not ticket or not ticket.matches(self.source) or (profile, owner) != (ticket.profile, ticket.owner)
+                or data["sender_id"] != self.source.user_id or data["conversation"]["id"] != ticket.chat):
+            return None, prepared
+        if prepared is None:
+            async with self.adapter._fetches:
+                prepared = await asyncio.to_thread(prepare_inbound, service.phone, event,
+                                                   service.profiles.path(profile), allowed=live)
+        text, images = prepared["text"], []
+        if prepared.get("media_urls"):
+            text, images = await self.context.run(asyncio.create_task, self._images(prepared))
+        if not await asyncio.to_thread(live) or self.done.is_set():
+            return None, prepared
+        receipt = native.steer_ticket(images, live)
+        if not self.agent.steer(text, ticket=receipt):
+            return None, prepared
+        self.submissions[receipt] = False
+        log.info("steer_submitted seq=%s kind=%s", event["seq"], data["kind"])
+        return receipt, prepared

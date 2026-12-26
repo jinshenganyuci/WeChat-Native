@@ -8,6 +8,8 @@ from importlib import import_module
 
 
 _MODULES = {
+    'agent.image_routing': ('build_native_content_parts',),
+    'agent.auxiliary_client': ('scoped_runtime_main',),
     'agent.prompt_builder': ('load_soul_md',),
     'agent.context_references': ('inert_references',),
     'agent.delegation_context': ('is_delegated_child_context',),
@@ -109,3 +111,13 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(set(globals()).union(_ORIGIN))
+
+
+def report_cron_failure(execution_id, reason):
+    record = getattr(import_module('cron.jobs'), '_wn_send_failed', None)
+    if record:
+        record(execution_id, reason)
+
+
+def steer_ticket(images, live):
+    return import_module('agent.interrupt_control').WeChatSteer(images, live)

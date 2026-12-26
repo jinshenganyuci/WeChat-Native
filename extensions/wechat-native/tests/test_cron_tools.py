@@ -80,6 +80,23 @@ class CronToolsTests(unittest.TestCase):
     def call(self, target="wxid_friend", **kwargs):
         return json.loads(proactive._tool({"action": "send", "target": target, "text": "频道更新", **kwargs}))
 
+    def test_denied_send_is_recorded_even_if_a_model_then_returns_silent(self):
+        self.snapshot["prompt"] = "changed after signing"
+        with patch.object(native, "report_cron_failure") as failed:
+            self.assertIn("error", self.call())
+            failed.assert_called_once_with(self.eid, "任务授权或发送参数校验失败")
+            self.assertIn("error", cron_tools.run({"action": "search", "target": "小李"}))
+            failed.assert_called_once()
+        self.send.assert_not_called()
+
+    def test_partial_unknown_and_success_result_tracking(self):
+        with patch.object(native, "report_cron_failure") as failed:
+            for state in ("partial", "unknown", "sent"):
+                with patch.object(proactive, "_run", return_value={"state": state, "message": "PRIVATE"}):
+                    self.assertEqual(self.call()["state"], state)
+            self.assertEqual(failed.call_count, 2)
+            self.assertNotIn("PRIVATE", str(failed.call_args_list))
+
     def test_signed_friend_and_group_can_push_without_gui_or_code(self):
         for target, route in (("wxid_friend", "local"), ("555@chatroom", "wechat_native:555@chatroom")):
             with self.subTest(target=target):

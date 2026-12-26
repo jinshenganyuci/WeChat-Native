@@ -42,13 +42,32 @@ def _address_is_current(service, actual, owner):
     return any(r["id"] == actual and r["type"] == kind for r in lookup(service, actual))
 
 
-def _tag(service, active_owner, target, job):
-    from ..compat.native import JOB_DEFINITION_FIELDS, _normalize_job_record
-    # Include every authored field (including the complete ordered route lists)
-    # and exclude mutable scheduler counters, status and presentation fields.
+# Wire schemas are deliberately independent of the installed scheduler. A
+# missing optional host field must not append a new null to every old proof.
+_V108 = frozenset("""
+    name prompt skills skill model provider base_url script no_agent monitor_script
+    monitor_url context_from schedule deliver origin enabled_toolsets workdir
+    attach_to_session reasoning_effort failure_deliver timezone grace_minutes
+    jitter_seconds catch_up wrap_response interpreter
+""".split())
+_DEFAULTED = "enabled_toolsets_defaulted"
+_V111 = _V108 | {_DEFAULTED}
+
+
+def _fields(job, legacy):
+    from ..compat.native import JOB_DEFINITION_FIELDS
+
+    # Unknown, populated definition fields are signed too, including false,
+    # zero and []. Never try a smaller schema that drops a supplied value.
+    fields = _V108 if legacy else _V111
+    extra = (JOB_DEFINITION_FIELDS | {"owner_plugin"}) - fields - {"schedule_display"}
+    return fields | {k for k in extra if job.get(k) is not None}
+
+
+def _tag(service, active_owner, target, job, *, legacy=False):
+    from ..compat.native import _normalize_job_record
     normalized = _normalize_job_record(job)
-    authored = {key: normalized.get(key) for key in
-                ((JOB_DEFINITION_FIELDS - {"schedule_display"}) | {"interpreter"})}
+    authored = {key: normalized.get(key) for key in _fields(normalized, legacy)}
     material = ["routine-job-v1", service.phone.binding, active_owner, target,
                 normalized.get("id"), normalized.get("created_at"), authored,
                 (normalized.get("repeat") or {}).get("times")]
@@ -64,13 +83,20 @@ class Grant:
     room_id: str = ""
 
 
-def _owner_tag(service, owner, key, room_id, job):
+def _owner_tag(service, owner, key, room_id, job, *, legacy=False):
     # The creation room is independent of automatic destinations and origin
     # metadata. Keep the original signed material for all non-room tasks.
     material = [key, _OWNER_SCOPE]
     if room_id:
         material.append(room_id)
-    return _tag(service, owner, material, job)
+    return _tag(service, owner, material, job, legacy=legacy)
+
+
+def _matches(proof, sign, *args):
+    job = args[-1]
+    if hmac.compare_digest(proof, sign(*args)):
+        return True
+    return job.get(_DEFAULTED) is None and hmac.compare_digest(proof, sign(*args, legacy=True))
 
 
 def _owner_record(key, tag, room_id):
@@ -101,39 +127,39 @@ def _definition_grant(service, job, owner):
             or not isinstance(room_id, str) or (room_id and not _ROOM.fullmatch(room_id))):
         return None
     if (record == _owner_record(key, tag, room_id)
-            and hmac.compare_digest(tag, _owner_tag(service, owner, key, room_id, job))):
+            and _matches(tag, _owner_tag, service, owner, key, room_id, job)):
         return Grant(tag, routes, failures, room_id=room_id)
     if key == _AUTH and isinstance(record, str) and len(routes) == 1:
         # Previous native grants authenticated the same owner (default GUI,
         # dashboard or verified admin DM), but signed a single automatic route.
         # Verify that exact material. It does not constrain independent tools.
         actual = owner if routes[0] == "owner" else routes[0]
-        if hmac.compare_digest(tag, _tag(service, owner, actual, job)):
+        if _matches(tag, _tag, service, owner, actual, job):
             return Grant(tag, routes, failures, legacy_receipt=True)
     if (key == _TOOLS and type(record) is dict and record.keys() == {"targets", "tag"}
             and type(record["targets"]) is list and len(record["targets"]) == 1
             and valid_target(record["targets"][0])):
         # Only verified GUI/dashboard owners could issue v0.11 tool grants.
         # Verify the original signature before recognizing that provenance.
-        if hmac.compare_digest(tag, _tag(service, owner, [_TOOLS, record["targets"]], job)):
+        if _matches(tag, _tag, service, owner, [_TOOLS, record["targets"]], job):
             return Grant(tag, (), ())
     return None
 
 
-def _action_definition(job):
+def _action_definition(job, *, legacy=False):
     """Fields that affect what an already claimed occurrence may do."""
-    from ..compat.native import JOB_DEFINITION_FIELDS, _normalize_job_record
+    from ..compat.native import _normalize_job_record
     normalized = _normalize_job_record(job)
-    fields = (JOB_DEFINITION_FIELDS - _CLOCK) | {"id", "created_at", "interpreter"}
+    fields = (_fields(normalized, legacy) - _CLOCK) | {"id", "created_at", "interpreter"}
     return {key: normalized.get(key) for key in fields}
 
 
-def _manual_tag(service, owner, verified, job):
+def _manual_tag(service, owner, verified, job, *, legacy=False):
     stamp, prompt = job.get("manual_run_at"), job.get("manual_run_prompt")
     if not (isinstance(stamp, str) and stamp and isinstance(prompt, str) and prompt):
         raise ValueError("缺少本次运行的时间或临时要求。")
     material = ["routine-manual-v1", service.phone.binding, owner, verified.room_id,
-                _action_definition(job), stamp, prompt]
+                _action_definition(job, legacy=legacy), stamp, prompt]
     return dispatch.authorization_tag(service, _json(material))
 
 
@@ -208,7 +234,7 @@ def _verify(service, job, owner):
     if verified and job.get("manual_run_prompt"):
         proof = job.get(_MANUAL)
         if not (isinstance(proof, str) and _TAG.fullmatch(proof)
-                and hmac.compare_digest(proof, _manual_tag(service, owner, verified, job))):
+                and _matches(proof, _manual_tag, service, owner, verified, job)):
             return None
     return verified
 

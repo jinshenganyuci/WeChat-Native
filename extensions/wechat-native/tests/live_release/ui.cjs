@@ -42,7 +42,8 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const expected = step === 'upgrade' ? '0.16.0' : '0.16.1'
+  const builtin = '0.17.0'
+  const expected = step === 'upgrade' ? builtin : (process.env.WN_TEST_UPGRADE || builtin)
   const publicServices = ['alist_guest', 'shiyun_uc', 'shiyun_quark', 'tg_channels', 'video2gif']
   await until(async () => {
     try {
@@ -52,7 +53,7 @@ async function test(browser) {
         data: {provider: 'basic', username: 'fixture', password: read('tmp/login').trim()}})
       if (!result.ok()) return false
       const state = await api('updates/status')
-      return state.builtin === '0.16.0' && state.running === expected && state.current === expected
+      return state.builtin === builtin && state.running === expected && state.current === expected
     } catch { return false }
   }, step + ' gateway not ready', 240000)
   console.log('RUNNING', expected, step)
@@ -126,7 +127,7 @@ async function test(browser) {
     return
   }
   if (step === 'rollback') {
-    await mutation('updates/rollback', '回滚到 v0.16.0')
+    await mutation('updates/rollback', '回滚到 v' + builtin)
     return
   }
   assert.equal(step, 'create')

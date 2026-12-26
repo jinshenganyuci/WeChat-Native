@@ -49,12 +49,15 @@ def _handler(name):
             # Capture the originating turn here, never at plugin registration.
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wechat-mcp") as worker:
                 result = worker.submit(anyio.run, _exchange, name, args, copy_context()).result()
-            return json.dumps(result, ensure_ascii=False)
         except Exception:
             # A transport error may have happened after submission. Never fall back
             # to another delivery path or include the caller's arguments in errors.
-            return json.dumps({"state": "unknown", "message": "无法核实微信 MCP 调用结果，请先核实，避免重复发送。"},
-                              ensure_ascii=False)
+            result = {"state": "unknown", "message": "无法核实微信 MCP 调用结果，请先核实，避免重复发送。"}
+        if name == "send" and result.get("state") != "sent":
+            # The SDK can reject invalid arguments before invoking the handler.
+            from . import cron_tools
+            cron_tools.report_send(result)
+        return json.dumps(result, ensure_ascii=False)
 
     return call
 

@@ -51,6 +51,10 @@ case $mode in
             python3 -B /extension/runtime/cron_patch.py /opt/hermes /output
             node --test /extension/ui/wechat-routes.test.mjs'
         runtime_paths=(
+            agent/interrupt_control.py
+            cron/delivery_outcome.py
+            tools/cronjob_consent.py
+            tools/cronjob_tools.py
             cron/jobs.py
             cron/job_definition.py
             cron/scheduler.py

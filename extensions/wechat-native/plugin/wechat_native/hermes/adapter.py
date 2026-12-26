@@ -16,7 +16,7 @@ from ..compat.native import ProfileRoute
 from . import activation, favorites, group_resources, owner_room, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
-from . import restricted
+from . import restricted, steering
 from ..core.progress import ProgressTurn
 from .service import Service, AccessError
 
@@ -195,23 +195,63 @@ class NativeAdapter(BasePlatformAdapter):
                     runner.config.profile_routes = [entry for entry in runner.config.profile_routes if entry is not route]
                 raise
 
-    async def _dispatch(self, event, token, service, stop):
-        # Queue consecutive attachments in the same chat. Hermes' text
-        # interruption/coalescing would otherwise discard one origin ticket.
-        dialog = (event["data"]["sender_id"], event["data"]["conversation"]["id"])
-        progress = ProgressTurn(service, event, token, stop)
-        queue = self._conversations.setdefault(dialog, [asyncio.Lock(), 0])
-        queue[1] += 1
-        try:
-            async with queue[0]:
-                await self._handle_turn(event, token, service, stop, progress)
-        finally:
-            queue[1] -= 1
-            if not queue[1]:
-                self._conversations.pop(dialog, None)
-            await progress.close()
+    def bind_steering(self, agent, source, session):
+        dialog = self._conversations.get((source.user_id, source.chat_id))
+        active = dialog.active if dialog else None
+        ticket = self._tickets.get(source.message_id)
+        if active and ticket and ticket.event is active.event and ticket.matches(source):
+            active.bind(agent, source, session)
 
-    async def _handle_turn(self, event, token, service, stop, progress):
+    async def _dispatch(self, event, token, service, stop):
+        key = (event["data"]["sender_id"], event["data"]["conversation"]["id"])
+        dialog = self._conversations.setdefault(key, steering.Dialog())
+        dialog.users += 1
+        seq = event["seq"]
+        dialog.waiting[seq] = None
+        prepared = None
+        try:
+            while not stop.is_set():
+                # Only admission is serialized. Later messages can join the
+                # current task while it is inside a long tool batch.
+                async with dialog.entry:
+                    await dialog.entry.wait_for(lambda: dialog.can_offer(seq))
+                    window = dialog.active
+                    if window is None:
+                        dialog.active = steering.Window(self, event, token, service, stop)
+                        del dialog.waiting[seq]
+                        dialog.entry.notify_all()
+                        break
+                    try:
+                        receipt, prepared = await window.offer(event, token, prepared)
+                    except Exception as exc:
+                        log.warning("steer_fallback seq=%s reason=%s", event["seq"], type(exc).__name__)
+                        receipt = None
+                    # Only accepted input may be followed into this window.
+                    # Commands, other media and rotated leases remain barriers.
+                    dialog.waiting[seq] = window if receipt else None
+                    dialog.entry.notify_all()
+                await window.done.wait()
+                if receipt and window.submissions[receipt]:
+                    return "steered"
+            else:
+                return
+            progress = ProgressTurn(service, event, token, stop)
+            try:
+                await self._handle_turn(event, token, service, stop, progress, prepared)
+            finally:
+                active, dialog.active = dialog.active, None
+                active.close()
+                await progress.close()
+        finally:
+            if seq in dialog.waiting:
+                async with dialog.entry:
+                    del dialog.waiting[seq]
+                    dialog.entry.notify_all()
+            dialog.users -= 1
+            if not dialog.users:
+                self._conversations.pop(key, None)
+
+    async def _handle_turn(self, event, token, service, stop, progress, prepared=None):
         while not stop.is_set():
             runner = self.gateway_runner
             if (runner and runner.adapters.get(self.platform) is self and self._message_handler
@@ -285,7 +325,7 @@ class NativeAdapter(BasePlatformAdapter):
                     kind = event["data"]["kind"]
                     if kind not in ("text", "quote"):
                         progress.set_stage("voice" if kind == "voice" else "receiving")
-                    fields = await asyncio.to_thread(
+                    fields = prepared or await asyncio.to_thread(
                         prepare_inbound, service.phone, event, service.profiles.path(profile), allowed=allowed,
                         resolve_quote=lambda: service.pump.quoted_media(event, token, owner=ticket.owner)
                         if service.pump else None)

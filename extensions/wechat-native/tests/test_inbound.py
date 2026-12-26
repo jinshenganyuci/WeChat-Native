@@ -293,6 +293,7 @@ class InboundTests(unittest.TestCase):
                 self.event["data"].update(kind=kind, text="/new")
                 event = self.prepare()
                 self.assertEqual(event.message_type, MessageType.PHOTO)
+                self.assertEqual(event.text, "[微信GIF 动图]" if fmt == "GIF" else "[微信图片]")
                 self.assertIsNone(event.get_command())
                 images, voice, audio, video = GatewayRunner._classify_inbound_media(event, False)
                 self.assertFalse(voice or audio or video)

@@ -101,7 +101,7 @@ def _private(path: Path) -> int:
 
 class Pump:
     def __init__(self, db_path: Path, phone: Phone, route: Callable[[dict], str | None],
-                 reply: Callable[[dict, str], str | None | Future[None]], *,
+                 reply: Callable[[dict, str], str | None | Future[str | None]], *,
                  cleanup_media: Callable[[Path], None] | None = None):
         self.phone, self.route, self.reply = phone, route, reply
         self.admit, self.preflight = route, None
@@ -111,7 +111,7 @@ class Pump:
         self._writer: int | None = None
         self._initial = True
         self.on_ready = None
-        self._pending: dict[int, Future[None]] = {}
+        self._pending: dict[int, Future[str | None]] = {}
         self._wake = threading.Event()
         self._closed = threading.Event()
         self._stop: threading.Event | None = None
@@ -372,12 +372,13 @@ class Pump:
             if not future.done():
                 continue
             failed = future.cancelled() or future.exception() is not None
+            state = "reply_unknown" if failed else "steered" if future.result() == "steered" else "ignored"
             # A turn can fail after staging, or after the phone already
             # accepted its response. Its completion must never undo either.
             with self.db:
                 self.db.execute("""UPDATE wn_inbox SET state=?,raw=NULL,grant=NULL
                     WHERE scope=? AND seq=? AND state='reply_unknown'""",
-                    ("reply_unknown" if failed else "ignored", self.scope, seq))
+                    (state, self.scope, seq))
             del self._pending[seq]
 
     def _ready(self):

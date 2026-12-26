@@ -81,6 +81,35 @@ class NativeRoutinesTests(unittest.TestCase):
     def send(self, *, text="测试", files=(), target=None, **kwargs):
         return routines.deliver(self.adapter, self.job, target or self.target, text, files, **kwargs)
 
+    def test_verified_108_111_and_future_optional_fields(self):
+        # Literal producer schema, independent of this plugin and the installed host.
+        v108 = set("""name prompt skills skill model provider base_url script no_agent monitor_script
+            monitor_url context_from schedule deliver origin enabled_toolsets workdir attach_to_session
+            reasoning_effort failure_deliver timezone grace_minutes jitter_seconds catch_up wrap_response
+            interpreter""".split())
+        v111 = v108 | {"enabled_toolsets_defaulted"}
+        sys.modules["cron.job_definition"].JOB_DEFINITION_FIELDS = v111 | {"future_permission"}
+        for fields in (v108, v111):
+            for key in (routines._AUTH, routines._TOOLS):
+                job = dict(self.job, deliver="wechat_native" if key == routines._AUTH else "local",
+                           enabled_toolsets=["wechat_send"])
+                material = ["routine-job-v1", self.phone.binding, self.own, [key, "owner-v2"],
+                            job["id"], job["created_at"], {k: job.get(k) for k in fields}, 1]
+                proof = hmac.digest(b"only a test", routines._json(material), hashlib.sha256).hex()
+                job[key] = proof if key == routines._AUTH else {"scope": "owner", "tag": proof}
+                self.assertTrue(routines.grant(self.s, job))
+                self.assertTrue(routines.grant(self.s, dict(job, future_permission=None, last_status="ok")))
+                for change in (dict(prompt="edited"), dict(deliver="wechat_native:filehelper"),
+                               dict(failure_deliver="wechat_native"), dict(enabled_toolsets=[]),
+                               dict(enabled_toolsets_defaulted=True), dict(future_permission=False),
+                               dict(future_permission=[]), dict(profile="friend"), dict(owner_plugin="other"),
+                               dict(script="other.py"), dict(repeat={"times": 2})):
+                    self.assertIsNone(routines.grant(self.s, dict(job, **change)), change)
+        self.job.update(enabled_toolsets_defaulted=True, future_permission=["a"])
+        self.signed()
+        self.assertTrue(routines.grant(self.s, self.job))
+        self.assertIsNone(routines.grant(self.s, dict(self.job, future_permission=None)))
+
     def test_accepted_ids_and_rejected_unparsed_lanes(self):
         for value in ("owner", "filehelper", "wxid_user", "room_9@chatroom"):
             self.assertTrue(routines.valid_target(value))

@@ -128,7 +128,7 @@ import { hasWechat, isWechatRoute } from './wechat-routes'"""),
         ),
     ),
     "app/routines/routine-detail.tsx": (
-        "f1ba8acd0c33b869bea14f29fcff5389f931f9c7be1d4ec8dd7de892c6a5267b",
+        "1901bb2bdccb7b4bb51c332b9ac19244e5b5d5fd28cfcdb5797f9f33922be9fe",
         (
             ("import type { RoutineActions } from './use-routine-actions'",
              """import type { RoutineActions } from './use-routine-actions'

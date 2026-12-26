@@ -231,7 +231,7 @@ def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=Fal
             message_type, mime, inlined = MessageType.PHOTO, media["mime_type"], False
             _check_image(path, kind, mime)
             noun = "GIF 动图" if kind == "native_gif" else "图片"
-            text = f"请描述这张微信{noun}中可见的内容。若无法识别，请直接说明。"
+            text = f"[微信{noun}]"
         # Publish flat in the routed cache so Hermes can expire it normally.
         # Linking cannot overwrite an existing event. The staging link goes
         # away on context exit. Keep the original name only as display data.

@@ -12,11 +12,12 @@ from urllib.parse import urlsplit
 HERMES = Path('/opt/hermes')
 EXTENSION = Path(__file__).resolve().parents[1]
 BACKED_UP_CRON_FILES = {
+    'cron/delivery_outcome.py', 'tools/cronjob_consent.py', 'tools/cronjob_tools.py',
     'cron/jobs.py', 'cron/job_definition.py', 'cron/scheduler_delivery.py', 'hermes_cli/web_server_cron.py',
 }
 SCHEDULER_FILES = {'cron/scheduler.py', 'cron/scheduler_prompt.py'}
 PROJECT_FILES = {'gateway/session_recovery.py', 'tui_gateway/methods_projects.py'}
-GROUP_FILES = {'gateway/run_turn.py', 'gateway/session_execution.py'}
+GROUP_FILES = {'agent/interrupt_control.py', 'gateway/run_turn.py', 'gateway/session_execution.py'}
 RUNTIME_FILES = BACKED_UP_CRON_FILES | SCHEDULER_FILES | PROJECT_FILES | GROUP_FILES
 
 
