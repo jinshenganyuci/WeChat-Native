@@ -5,6 +5,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { RefreshCw, Search, ShieldCheck } from '@/lib/icons'
 
+export function refreshWechatProfiles() {
+  void import('@/store/profile').then(({ refreshProfiles }) => refreshProfiles()).catch(() => undefined)
+  void import('@/store/fleet-roster').then(({ refreshFleetRoster }) => refreshFleetRoster({ force: true })).catch(() => undefined)
+}
+
 type Room = { room: string; nickname: string }
 type Grant = Room & { profile: string; model: string }
 type Directory = { items: Room[]; next_cursor: string }
@@ -164,10 +169,7 @@ export function WechatGroups({ state, route, stillTargeted, disabled, onChanging
       if (current !== seq.current) return
       if (!(kind === 'bind' ? result.profile && result.profile !== 'default' :
         kind === 'model' ? result.model : result.revoked === true)) throw new Error()
-      if (kind !== 'model' && stillTargeted()) {
-        void import('@/store/profile').then(({ refreshProfiles }) => refreshProfiles()).catch(() => undefined)
-        void import('@/store/fleet-roster').then(({ refreshFleetRoster }) => refreshFleetRoster({ force: true })).catch(() => undefined)
-      }
+      if (kind !== 'model' && stillTargeted()) refreshWechatProfiles()
       setNotice({ bind: '已开启群智能体。可在「群资源服务」中直接绑定并放行已有服务。', model: '已保存群模型。',
         revoke: '已撤销群授权并删除群专属档案和历史会话。' }[kind])
     } catch (err) {

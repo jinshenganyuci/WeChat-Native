@@ -14,6 +14,10 @@ const updates = vi.fn()
 const rest = vi.fn()
 const restart = vi.fn()
 const watch = vi.fn()
+const refreshProfiles = vi.fn()
+const refreshFleetRoster = vi.fn()
+vi.mock('@/store/profile', () => ({ refreshProfiles }))
+vi.mock('@/store/fleet-roster', () => ({ refreshFleetRoster }))
 
 vi.mock('@/api/client', async () => {
   const { atom } = await import('nanostores')
@@ -697,6 +701,26 @@ async function openGroupServices() {
   fireEvent.click(await screen.findByRole('button', { name: '群资源服务' }))
   await screen.findByRole('button', { name: '自定义添加（高级）' })
 }
+
+it('refreshes agent names after a friend binding succeeds', async () => {
+  api.mockResolvedValueOnce(paired)
+  const initial = { ...groupState, friends_enabled: true, bindings: [] }
+  rest.mockImplementation((_plugin, path) => {
+    if (path === '/contacts') return { items: [{ is_friend: true, target: { type: 'contact', id: 'wx_friend' }, remark: 'Friend' }] }
+    if (path === '/bind') return { profile: 'friend' }
+    return initial
+  })
+  render(<WechatNative />)
+  const search = await screen.findByLabelText('搜索微信好友')
+  fireEvent.change(search, { target: { value: 'wx_friend' } })
+  fireEvent.keyDown(search, { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('button', { name: '授权' }))
+  expect(refreshProfiles).not.toHaveBeenCalled()
+  fireEvent.click(await screen.findByRole('button', { name: '确认授权' }))
+  await screen.findByText('已保存好友与智能体的绑定。')
+  await waitFor(() => expect(refreshProfiles).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(refreshFleetRoster).toHaveBeenCalledWith({ force: true }))
+})
 
 describe('Dedicated WeChat group profiles', () => {
   const owner = { connectionId: 'test-a', profile: 'default' }

@@ -48,4 +48,4 @@ own
 (cd build/lab && docker compose -p "$name" down --timeout 75)
 test "$(docker network inspect "$name" -f '{{index .Labels "wn.live"}} {{len .Containers}}')" = "$name 0"
 docker network rm "$name"
-echo 'PASS v1.1.1 0.17.0 host integration, five default resources, profiles, WebUI, sessions, resources, reboot and regrant'
+echo 'PASS v1.1.2 0.18.0 host integration, five default resources, profiles, WebUI, sessions, resources, reboot and regrant'

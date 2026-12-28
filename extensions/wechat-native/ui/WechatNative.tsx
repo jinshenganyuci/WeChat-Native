@@ -17,7 +17,7 @@ import { $gatewayRestarting, runGatewayRestart, watchGatewayRestartOutcome } fro
 
 import { connectionTargetKey } from '../../../electron/connection-target'
 import { useSettingsOwner } from '../settings/profile-scope'
-import { type GroupState, WechatGroups } from './WechatGroups'
+import { type GroupState, refreshWechatProfiles, WechatGroups } from './WechatGroups'
 
 type Friend = { wxid: string; nickname?: string; remark?: string }
 type Contact = Omit<Friend, 'wxid'> & { target: { id: string; type: string }; is_friend: boolean }
@@ -1297,6 +1297,8 @@ function Manager({ route, stillTargeted }: OwnerMcpProps) {
     try {
       await pluginRest(plugin, '/' + kind, { method: 'POST', body, timeoutMs: 30000 })
       if (current !== generation.current) return
+      // A new friend profile can reach the sidebar before its display name reaches the agent list.
+      if (kind === 'bind' && stillTargeted()) refreshWechatProfiles()
       await refresh({ revoke: '已撤销该好友的访问权限。', bind: '已保存好友与智能体的绑定。', owner: '管理员已设置。' }[kind])
     } catch {
       if (current === generation.current) {

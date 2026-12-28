@@ -42,13 +42,13 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const builtin = '0.17.0'
+  const builtin = '0.18.0'
   const expected = step === 'upgrade' ? builtin : (process.env.WN_TEST_UPGRADE || builtin)
   const publicServices = ['alist_guest', 'shiyun_uc', 'shiyun_quark', 'tg_channels', 'video2gif']
   await until(async () => {
     try {
       const status = await (await request.get(url + '/api/status', {timeout: 4000})).json()
-      if (!status.gateway_running || status.version !== '1.1.1') return false
+      if (!status.gateway_running || status.version !== '1.1.2') return false
       const result = await request.post(url + '/auth/password-login', {headers,
         data: {provider: 'basic', username: 'fixture', password: read('tmp/login').trim()}})
       if (!result.ok()) return false

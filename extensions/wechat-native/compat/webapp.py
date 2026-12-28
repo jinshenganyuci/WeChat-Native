@@ -67,8 +67,8 @@ _SNAPSHOT_EDITS = (
     ...(row.source === 'wechat_native' && row.chat_type === 'group' ? { chat_type: 'group' } : {}),"""),
 )
 VIEWS = {
-    _SIDEBAR: ('73919531f424454805d9fcdde12a42a1a39da08089236983f2c1d0313c1beeef', _BADGE_EDITS),
-    _SNAPSHOT: ('6ec7aae31edb9f1fad8f8cb886288cd9bc3e94e8a23809f95e8aac5650ced396', _SNAPSHOT_EDITS),
+    _SIDEBAR: ('e7628344fe01526f70d08b54ca0c918666dbc54526b7b3c6545a2d25048e7f81', _BADGE_EDITS),
+    _SNAPSHOT: ('81ee612b3e05b5f0e4e9d93cd49fda5cddd6c28f5477a2d38f9570d854cfdd1c', _SNAPSHOT_EDITS),
     "app/messaging/portal-view.tsx": (
         "73ff21b502bece16ff396cc757d3d057ed2dc6b1c4841963936106952600e929",
         (

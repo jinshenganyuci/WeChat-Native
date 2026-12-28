@@ -684,7 +684,7 @@ _FILES = {
         _MANAGE_EDITS["cron/delivery_outcome.py"],
     ),
     "tools/cronjob_consent.py": (
-        "b50d1a594dfa2cc2b684d91899c3f0b8be07b7b997446e4e8f7d9ed5e24fc142",
+        "2704ea09a61fb30a5372654910074636daf1ff4dc8d3214f0570a64ff00217cd",
         _MANAGE_EDITS["tools/cronjob_consent.py"],
     ),
     "tools/cronjob_tools.py": (
@@ -692,7 +692,7 @@ _FILES = {
         _MANAGE_EDITS["tools/cronjob_tools.py"],
     ),
     "cron/jobs.py": (
-        "4823c9921e5ec30951c7c932aaf732b81f2ab5d9a498720f189381414552c0d9",
+        "217838b685fd685e5a65e8e8dfb47847e8a265e5e7722b4064f3daa6fbdcb11b",
         _JOBS,
     ),
     "cron/job_definition.py": (
@@ -706,7 +706,7 @@ _FILES = {
         (_SCHEDULER_EDITS["cron/scheduler.py"], _DIRECT, *_FIRE_EDITS),
     ),
     "cron/scheduler_prompt.py": (
-        "7b3f7bccc5111995064eb0753e0080def46ef8d31ec14095df4a117a76ceb837",
+        "d3514a55b5ca45aafb3f44a8743dd5a335e4c2aceab79399e2a261b83f75e4d6",
         (_SCHEDULER_EDITS["cron/scheduler_prompt.py"],),
     ),
     "hermes_cli/web_server_cron.py": (
@@ -726,7 +726,7 @@ _FILES = {
         _GROUP_EDITS["gateway/run_turn.py"],
     ),
     "gateway/session_execution.py": (
-        "c2866d9738bc1aeb8d8c36b74ca90e99dcc29cb9ccd714a670a0be2e166a38be",
+        "7ac9496ed4f094abef45021c2b5865a61225d7b6af2ef39f9e009503440abec5",
         _GROUP_EDITS["gateway/session_execution.py"],
     ),
     "tui_gateway/methods_projects.py": (
