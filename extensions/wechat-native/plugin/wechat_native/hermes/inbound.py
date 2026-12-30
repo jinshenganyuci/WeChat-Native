@@ -232,6 +232,14 @@ def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=Fal
             _check_image(path, kind, mime)
             noun = "GIF 动图" if kind == "native_gif" else "图片"
             text = f"[微信{noun}]"
+            if group:
+                # A fresh, validated phone object, never a model-supplied path.
+                # Do not publish these bytes in a cache shared by other speakers.
+                if path.stat().st_size > 20 << 20:
+                    raise InboundError("本次群识图支持 20 MiB 以内的图片。")
+                if allowed is not None and not allowed():
+                    raise PhoneError(0, "cancelled")
+                return dict(text=text, message_type=MessageType.TEXT, _group_picture=path.read_bytes())
         # Publish flat in the routed cache so Hermes can expire it normally.
         # Linking cannot overwrite an existing event. The staging link goes
         # away on context exit. Keep the original name only as display data.
@@ -305,6 +313,8 @@ def _quoted_attachment(phone, event, home, allowed, resolve_quote):
     except (KeyError, TypeError, ValueError, AttributeError):
         fields["reply_to_text"] += " " + _ERRORS["invalid_media"]
         return fields
+    if "_group_picture" in attachment:
+        return dict(fields, _group_picture=attachment["_group_picture"])
     # Keep the actual question instead of replacing it with an automatic
     # image-description request. Quoted text files stay inert just like previews.
     if (data.get("room_grant") is True and ref["kind"] == "file"

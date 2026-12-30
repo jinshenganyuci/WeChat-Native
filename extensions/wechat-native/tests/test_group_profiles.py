@@ -115,6 +115,55 @@ class GroupProfilesTests(unittest.TestCase):
                             "TELEGRAM_BOT_TOKEN=fixture-channel\n")
         env_path.chmod(0o600)
 
+    def test_warm_prompt_removes_unselected_actions_and_instructions(self):
+        from wechat_native.hermes import restricted
+        from hermes_cli.config import read_user_config_raw, atomic_config_replace
+
+        name = self.name
+        self.profiles.create_group(name)
+        agent = SimpleNamespace(_build_api_kwargs=lambda msgs: msgs)
+        ticket = SimpleNamespace(profile=name, group=True)
+        path = self.profiles.path(name) / "config.yaml"
+        raw = read_user_config_raw(path)
+        for tools in (["vision","image_gen","web"], ["web"], ["vision"], ["image_gen"], []):
+            raw["platform_toolsets"]["cli"] = tools
+            atomic_config_replace(path, raw)
+            restricted.bind(agent, self.profiles, ticket, [GROUP_TOOL])
+            prompt = agent._build_api_kwargs([{"role":"system","content":"stale"}])[0]["content"]
+            self.assertNotIn("stale", prompt)
+            for action, op in (("vision","vision_analyze"), ("image_gen","image_generate"), ("web","web_search")):
+                self.assertEqual(op in prompt, action in tools)
+                self.assertEqual(op in ticket.capabilities, action in tools)
+
+    def test_existing_room_gets_defaults_once_and_settings_never_reenable_tools(self):
+        from hermes_cli.config import read_user_config_raw, atomic_config_replace
+        name = self.name
+        identity = self.profiles.create_group(name)
+        home = self.profiles.path(name)
+        path = home / "config.yaml"
+        raw = read_user_config_raw(path)
+        raw.pop("wechat_group_actions_version")
+        raw["platform_toolsets"]["cli"] = []
+        atomic_config_replace(path, raw)
+        with self.assertRaises(AccessError):
+            self.profiles.seed_room_actions(name, "not-the-id")
+        self.assertEqual(read_user_config_raw(path), raw)
+        self.profiles.seed_room_actions(name, identity)
+        raw = read_user_config_raw(path)
+        self.assertEqual(set(raw["platform_toolsets"]["cli"]), {"web","vision","image_gen"})
+        for selection in (["web","terminal","memory","session_search"], ["vision"], ["image_gen"], []):
+            raw["platform_toolsets"]["cli"] = selection
+            atomic_config_replace(path, raw)
+            self.profiles.seed_room_actions(name, identity)
+            self.assertEqual(self.profiles.group_actions(name), set(selection) & {"web","vision","image_gen"})
+            self.assertEqual(read_user_config_raw(path), raw)
+        raw["platform_toolsets"]["cli"] = ["web","image_gen","vision"]
+        raw["agent"]["disabled_toolsets"] = ["image_gen"]
+        atomic_config_replace(path, raw)
+        self.assertEqual(self.profiles.group_actions(name), {"web","vision"})
+        with patch("wechat_native.hermes.group_actions._provider", side_effect=ValueError):
+            self.assertEqual(self.profiles.group_actions(name), {"web"})
+
     def test_publish_failure_leaves_no_visible_or_partial_profile(self):
         def interrupted(stage, home, error):
             self.assertFalse(home.exists())
@@ -167,7 +216,7 @@ class GroupProfilesTests(unittest.TestCase):
             cfg = read_user_config_raw(home / "config.yaml")
             self.assertEqual(cfg.get("mcp_servers", {}), {})
             self.assertEqual(cfg.get("wechat_group_mcp", {}), {})
-            self.assertEqual(cfg["platform_toolsets"], {"cli": [], "wechat_native": []})
+            self.assertEqual(cfg["platform_toolsets"], {"cli": [] if profile == "wx-public" else ["image_gen", "vision", "web"], "wechat_native": []})
             self.assertNotIn("owner private", (home / "SOUL.md").read_text())
             self.assertEqual((home / ".env").stat().st_mode & 0o777, 0o600)
             expected = {"OPENAI_API_KEY": "fixture-model"}
@@ -244,7 +293,9 @@ class GroupProfilesTests(unittest.TestCase):
         self.assertFalse(entries["yundian_nas"]["eligible"])
         scope = hermes_home_key(home)
         with bind_profile_scope(home, hydrate_secrets=False):
-            self.assertEqual(self.profiles.group_toolsets(self.name), [])
+            self.assertEqual(self.profiles.group_actions(self.name), {"web", "vision", "image_gen"})
+            with self.assertRaises(AccessError):  # no registry broker yet
+                self.profiles.group_toolsets(self.name)
             self.profiles.approve_mcp(self.name, "shiyun_uc", entries["shiyun_uc"]["fingerprint"], True, group=True)
             self.assertEqual(set(self.profiles.group_mcp(self.name)), {"shiyun_uc"})
             self.assertIsNone(registry.get_toolset_for_tool(GROUP_TOOL))

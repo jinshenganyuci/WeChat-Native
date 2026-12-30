@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from ..core.access import AccessError
 from .friend_mcp import MCPApprovals, _key as _mcp_key
-from .friend_policy import friend_selection, group_selection, group_runtime_pin, runtime_pin
+from .friend_policy import friend_selection, group_selection, group_runtime_pin, runtime_pin, group_actions, seed_group_actions
 
 
 _SPEED = ("service_tier", "fast_auto_seconds", "reasoning_effort", "daybreak")
@@ -151,6 +151,7 @@ def _group_defaults(native, launch):
     # profile; image hints in persisted text are not trusted attachment IDs.
     cfg["vision"] = {"replay_recent_images": 0}
     cfg["wechat_group_mcp"] = {}
+    seed_group_actions(cfg)
     return cfg
 
 
@@ -472,6 +473,23 @@ class Profiles:
             raise AccessError("存量档案身份已变化，未自动修改")
         repair(self.path(name), display_label(label), _DEFAULT_PLUGINS)
 
+    def seed_room_actions(self, name, identity):
+        """Upgrade only a ledger-claimed room once, including a bound custom profile."""
+        from ..compat.native import user_config_edit, atomic_config_replace
+        from ..compat.native import read_user_config_raw
+        home = self.path(name)
+        _check_files(home, _DEFAULT_PLUGINS)
+        if read_user_config_raw(home / "config.yaml").get("wechat_group_actions_version"):
+            return
+        self.check_group(name)
+        path = home / "config.yaml"
+        with user_config_edit(path) as raw:
+            if name == "default" or self.identity(name, create=False) != identity:
+                raise AccessError("群档案身份已变化")
+            if not raw.get("wechat_group_actions_version"):
+                seed_group_actions(raw)
+                atomic_config_replace(path, raw)
+
     def check_friend(self, name):
         """Read-only preflight for binding and every dispatch. Never creates an identity.
 
@@ -567,9 +585,15 @@ class Profiles:
         home, cfg, tools, servers, rows = self._review(name)
         return runtime_pin(home, cfg, tools, servers)
 
+    def group_actions(self, name):
+        from .group_actions import configured
+        _, cfg, _, _, _ = self._review(name, group=True)
+        return configured(self.root, group_actions(cfg))
+
     def group_toolsets(self, name):
         home, cfg, tools, _, _ = self._review(name, group=True)
-        return group_runtime_pin(home, cfg, tools)
+        from .group_actions import configured
+        return group_runtime_pin(home, cfg, tools or configured(self.root, group_actions(cfg)))
 
     def group_mcp(self, name):
         """Only the trusted resource transport may consume these credential-bearing entries."""

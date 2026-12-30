@@ -42,7 +42,7 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const builtin = '0.18.0'
+  const builtin = process.env.WN_TEST_UPGRADE ? '0.18.0' : '0.18.1'
   const expected = step === 'upgrade' ? builtin : (process.env.WN_TEST_UPGRADE || builtin)
   const publicServices = ['alist_guest', 'shiyun_uc', 'shiyun_quark', 'tg_channels', 'video2gif']
   await until(async () => {
@@ -165,13 +165,21 @@ async function test(browser) {
   await p.keyboard.press('Control+End')
   await p.keyboard.insertText(' SOUL_TEST')
   await go('保存 SOUL.md')
+  await until(() => read('build/lab/data/profiles/' + group.profile + '/SOUL.md').includes('SOUL_TEST'),
+    'SOUL save did not persist')
+  await wait(2000)
   await go(/^隔离报账群$/)
   await click('AI 模型')
   await click('lab-tiny')
   await p.keyboard.press('Escape')
   await wait(650)
   await click('动作')
-  await p.getByRole('switch', {name: 'Vision / Image Analysis'}).click()
+  const vision = p.getByRole('switch', {name: 'Vision / Image Analysis'})
+  assert.equal(await vision.getAttribute('aria-checked'), 'true')
+  await vision.click()
+  await wait(1800)
+  if (process.env.WN_PUBLIC_FIXTURE) await send('DISABLED', 'alice')
+  await vision.click()
   await wait(1600)
   await go(/^隔离报账群$/)
   await click('语音')
@@ -205,6 +213,12 @@ async function test(browser) {
     console.log('LINKED', name)
   }
   await send('CAP_ON', 'alice')
+  if (process.env.WN_PUBLIC_FIXTURE) {
+    await send('PUBLIC_SEARCH', 'alice')
+    await send('PUBLIC_PAGE', 'alice')
+    await send('PUBLIC_DRAW', 'alice')
+    await send('PUBLIC_VISION', 'bob', 'qimage')
+  }
   await send('AUDIT_OWNER', 'owner')
   await send('FILE_A', 'alice')
   await until(() => read('logs/peer.log').includes('UPLOAD VERIFIED'), 'file receipt')

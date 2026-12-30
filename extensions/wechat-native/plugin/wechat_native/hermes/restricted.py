@@ -117,7 +117,19 @@ def bind(agent, profiles, ticket, toolsets):
             for active, kind in ((agent._memory_enabled, "memory"), (agent._user_profile_enabled, "user")):
                 if active:
                     sections.append(agent._memory_store.format_for_system_prompt(kind) or "")
-    scope = "我可以聊天、理解引用内容，并在模型支持时看图。"
+    scope = "我可以聊天、理解引用内容。" if ticket.group else "我可以聊天、理解引用内容，并在模型支持时看图。"
+    if ticket.group and "wechat_group_resources" in (toolsets or ()):
+        from .group_actions import describe
+        active = profiles.group_actions(ticket.profile)
+        capabilities = describe(active)
+        if capabilities:
+            scope += "本群可用功能有" + capabilities + "。"
+            sections.append("通过 wechat_group_resources 调用本群功能，server=builtin，tool 填操作名，"
+                            "arguments 填参数对象。空参数查看用法。若服务返回错误，如实说明，不编造结果。")
+            if "vision" in active:
+                sections.append("分析本轮附图时调用 vision_analyze，只能读取当前提供的图片。")
+            if "image_gen" in active:
+                sections.append("画图成功后图片随回复自动发送。")
     scope += "已放行的 MCP 服务有 " + "、".join(names) + "。" if names else "当前没有放行任何 MCP 服务。"
     object.__setattr__(ticket, "capabilities", scope)
     sections.append(scope)

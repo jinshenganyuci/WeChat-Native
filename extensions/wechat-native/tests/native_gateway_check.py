@@ -1631,7 +1631,11 @@ async def exercise_room_agent(turn, runner, phone, service, calls):
         assert f"{model} received {marker}" in answer, (marker, answer[:120])
         selected, = [c for c in calls[start:] if marker in c[2]]
         assert selected[:3] == (model, "group", [*history, marker]), selected[:3]
-        assert not selected[4] and "PRIVATE_MEMORY_" not in selected[3], (marker, selected[4])
+        # A group with zero approved MCPs still has the restricted web broker.
+        # The Desktop host can expose its deferred tool protocol instead.
+        assert selected[4] in ({GROUP_TOOL}, {"tool_search", "tool_describe", "tool_call"}), (marker, selected[4])
+        assert "PRIVATE_MEMORY_" not in selected[3] and "web_search" in selected[3]
+        assert "当前没有放行任何 MCP 服务" in selected[3]
         assert phone.posts[-1][1]["content"]["type"] == "quote"
         return selected
 

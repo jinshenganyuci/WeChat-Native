@@ -105,12 +105,23 @@ class Window:
                 prepared = await asyncio.to_thread(prepare_inbound, service.phone, event,
                                                    service.profiles.path(profile), allowed=live)
         text, images = prepared["text"], []
+        picture = prepared.get("_group_picture")
+        if picture and ticket.group:
+            if "vision" in await asyncio.to_thread(service.profiles.group_actions, profile):
+                text += "\n[本轮新增微信图片，可调用 vision_analyze]"
+            else:
+                picture = None
+                text += "\n[群识图未启用或服务未配置]"
         if prepared.get("media_urls"):
             text, images = await self.context.run(asyncio.create_task, self._images(prepared))
         if not await asyncio.to_thread(live) or self.done.is_set():
             return None, prepared
         receipt = native.steer_ticket(images, live)
+        if picture:
+            ticket.pictures.append(picture)
         if not self.agent.steer(text, ticket=receipt):
+            if picture:
+                ticket.pictures.pop()
             return None, prepared
         self.submissions[receipt] = False
         log.info("steer_submitted seq=%s kind=%s", event["seq"], data["kind"])

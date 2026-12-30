@@ -13,8 +13,12 @@ test "$(docker context inspect --format '{{.Endpoints.docker.Host}}')" = unix://
 export COMPOSE_PROJECT_NAME=wn-live-$(openssl rand -hex 6)
 export HERMES_IMAGE="$2"
 [[ $HERMES_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]
-revision=c4aeee96cb5fb736aabd6a863996e28e2e48e22f
+revision=a5ce8f229757b7374b18da312e0db8d188b7b106
 mkdir -p tmp logs build/lab/scripts
+if [[ -n ${WN_PUBLIC_FIXTURE:-} ]]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout tmp/feed.key -out tmp/feed.pem \
+      -subj '/CN=wn-test' -addext 'subjectAltName=DNS:html.duckduckgo.com,DNS:lab.openai.example.org,DNS:lab.web.example.org,DNS:api.github.com,DNS:raw.githubusercontent.com,DNS:codeload.github.com' 2>/dev/null
+fi
 printf '%s\n' "$COMPOSE_PROJECT_NAME" >tmp/name
 for file in compose.yaml scripts/init.sh; do
     git -C "$1" show "$revision:$file" >"build/lab/$file"
@@ -36,12 +40,20 @@ cfg = yaml.safe_load(path.read_text())
 name = os.environ["COMPOSE_PROJECT_NAME"]
 server = cfg["services"]["hermes"]
 server.pop("ports")
+if os.getenv("WN_PUBLIC_FIXTURE"):
+    # The test server lives only inside this disposable network namespace.
+    server["extra_hosts"] = {h: "93.184.216.34" for h in
+                             ("html.duckduckgo.com", "lab.openai.example.org", "lab.web.example.org")}
+    server["volumes"].append({"type":"bind","source":"./feed.pem","target":"/etc/ssl/cert.pem","read_only":True})
 server.update(restart="no", container_name=name, labels={"wn.live": name},
               image=os.environ["HERMES_IMAGE"], networks={"lab":{"ipv4_address":"10.233.115.2"}})
 server["environment"].update(WN_LIVE_SCOPE="authorized", HERMES_NO_TELEMETRY="1")
 cfg["networks"] = {"lab":{"external":True,"name":name}}
 path.write_text(yaml.safe_dump(cfg))
 PY
+    if [[ -n ${WN_PUBLIC_FIXTURE:-} ]]; then
+        cp ../../tmp/feed.pem .; chmod 644 feed.pem
+    fi
     bash scripts/init.sh fixture <../../tmp/login
 )
 python3 -B "$here/seed.py"

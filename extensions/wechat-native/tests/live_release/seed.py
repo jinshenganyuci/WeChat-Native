@@ -141,6 +141,8 @@ c.update(
 cfg.write_text(yaml.safe_dump(c, allow_unicode=True))
 with (home / ".env").open("a") as f:
     f.write("\nLAB_API_KEY=" + secrets.token_hex(24) + "\n")
+    if os.getenv("WN_PUBLIC_FIXTURE"):
+        f.write("OPENAI_API_KEY=" + secrets.token_hex(24) + "\nOPENAI_BASE_URL=https://lab.openai.example.org/v1\n")
     for _, key, _ in services.values():
         f.write(key + "=" + secrets.token_hex(24) + "\n")
 os.chmod(home / ".env", 0o600)

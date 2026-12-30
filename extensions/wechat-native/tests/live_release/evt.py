@@ -7,7 +7,7 @@ from pathlib import Path as P
 def evt(tag, sender="owner", mode="at", room="101@chatroom"):
     events = P("tmp/events")
     n = 1 + len(events.read_text().splitlines()) if events.exists() else 1
-    at = mode in ("at", "quote", "qfile")
+    at = mode in ("at", "quote", "qfile", "qimage")
     dm = mode == "dm"
     data = dict(
         direction="incoming",
@@ -31,9 +31,9 @@ def evt(tag, sender="owner", mode="at", room="101@chatroom"):
         )
         if mode == "ownerquote":
             data.update(owner_bot_quote="100100")
-    if mode == "qfile":
+    if mode in ("qfile", "qimage"):
         data.update(
-            kind="quote", quoted=dict(available=True, kind="file", message_id="100099"), quoted_media=True
+            kind="quote", quoted=dict(available=True, kind="image" if mode == "qimage" else "file", message_id="100099"), quoted_media=True
         )
     e = dict(
         type="message",

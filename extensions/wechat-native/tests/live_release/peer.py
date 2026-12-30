@@ -1,3 +1,4 @@
+from public import png
 import base64
 import datetime as dt
 import hashlib
@@ -118,6 +119,12 @@ class H(BaseHTTPRequestHandler):
             return self.send({}, 404)
         if path.startswith("events/") and path.endswith("/media"):
             log("SOURCE_MEDIA", path)
+            event_id = path.split("/")[1]
+            if any(i["event_id"] == event_id and i["data"].get("quoted", {}).get("kind") == "image"
+                   for i in events()):
+                return self.send(dict(event_id=event_id, kind="image", state="ready", media_id="m_" + "2"*32,
+                                      mime_type="image/png", quality="original", filename="photo.png",
+                                      bytes=len(png), sha256=hashlib.sha256(png).hexdigest()))
             return self.send(
                 dict(
                     event_id=path.split("/")[1],
@@ -132,14 +139,15 @@ class H(BaseHTTPRequestHandler):
                 )
             )
         if path.startswith("media/"):
-            digest = hashlib.sha256(data).hexdigest()
-            log("SOURCE_BYTES", len(data))
+            source = png if "m_" + "2"*32 in path else data
+            digest = hashlib.sha256(source).hexdigest()
+            log("SOURCE_BYTES", len(source))
             return self.send(
-                data,
+                source,
                 206,
                 "application/octet-stream",
                 **{
-                    "Content-Range": f"bytes 0-{len(data) - 1}/{len(data)}",
+                    "Content-Range": f"bytes 0-{len(source) - 1}/{len(source)}",
                     "ETag": '"' + digest + '"',
                     "X-Content-SHA256": digest,
                 },
@@ -233,8 +241,10 @@ class H(BaseHTTPRequestHandler):
             if m == "PATCH":
                 record[1] += b
             if path.endswith("complete"):
-                assert record[1] in (data, gif) and hashlib.sha256(record[1]).hexdigest() == record[0]["sha256"]
-                log("GIF VERIFIED" if record[1] == gif else "UPLOAD VERIFIED", len(record[1]), record[0]["sha256"])
+                assert hashlib.sha256(record[1]).hexdigest() == record[0]["sha256"]
+                assert record[1] in (data, gif) or record[1].startswith(b"\x89PNG")
+                label = "GIF" if record[1] == gif else "UPLOAD" if record[1] == data else "IMAGE"
+                log(label + " VERIFIED", len(record[1]), record[0]["sha256"])
                 return self.send({**record[0], "quality": "original", "media_id": "m_" + u[2:]})
             return self.send(
                 b"",
@@ -313,7 +323,18 @@ class H(BaseHTTPRequestHandler):
         reason = "stop"
         if role == "tool":
             log("TOOL", str(msgs[-1].get("content"))[:240])
-        if marker.startswith(("LAB_FILE", "LAB_AUDIT", "LAB_MODEL", "LAB_RESOURCE_")) and "tool_call" in tools:
+        public = {
+            "LAB_PUBLIC_SEARCH": ("web_search", {"query": "fixture"}, "PUBLIC_RESULT"),
+            "LAB_PUBLIC_PAGE": ("web_extract", {"url": "https://lab.web.example.org/info"}, "PAGE_RESULT"),
+            "LAB_PUBLIC_DRAW": ("image_generate", {"prompt": "a red square"}, "已暂存"),
+            "LAB_PUBLIC_VISION": ("vision_analyze", {"question": "What color?"}, "VISION_RESULT"),
+        }
+        if marker == "LAB_DISABLED" and "当前会话的真实权限" in str(msgs[0]):
+            assert "vision_analyze" not in str(msgs[0]) and "web_search" in str(msgs[0])
+            log("VISION DISABLED")
+        if marker in public:
+            assert all(k in str(msgs[0]) for k, _, _ in public.values())
+        if (marker in public or marker.startswith(("LAB_FILE", "LAB_AUDIT", "LAB_MODEL", "LAB_RESOURCE_"))) and "tool_call" in tools:
             name = "wechat_send" if "LAB_MODEL" in marker else "wechat_group_resources"
             wanted = (
                 [
@@ -340,6 +361,10 @@ class H(BaseHTTPRequestHandler):
                 except:
                     allowed = {}
                 log("DISCOVERY", list(allowed), marker)
+                if marker in public and name not in allowed:
+                    assert public[marker][2] in raw and "omit_me" not in raw and "/opt/" not in raw
+                    assert env["OPENAI_API_KEY"] not in raw
+                    log("PUBLIC VERIFIED", marker)
                 if marker.startswith("LAB_RESOURCE_") and name not in allowed:
                     tag = marker.removeprefix("LAB_RESOURCE_")
                     assert ("video.gif" if tag == "GIF" else "fixture-" + tag) in raw
@@ -357,6 +382,9 @@ class H(BaseHTTPRequestHandler):
                     if marker.startswith("LAB_RESOURCE_"):
                         _, _, server, op, fields = resources[marker.removeprefix("LAB_RESOURCE_")]
                         args = {"server": server, "tool": op, "arguments": fields}
+                    if marker in public:
+                        op, fields, _ = public[marker]
+                        args = {"server": "builtin", "tool": op, "arguments": fields}
                     if name == "wechat_send":
                         args = {"action": "room_model", "target": "101@chatroom", "model": "lab-economy"}
                     call = {"calls": [{"name": name, "arguments": args}]}

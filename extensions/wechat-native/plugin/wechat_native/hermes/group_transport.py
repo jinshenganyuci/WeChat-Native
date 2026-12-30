@@ -91,7 +91,7 @@ def _base(entry):
     return u
 
 
-def _public(u):
+def _public(u, *, resolve_fake=None):
     # Check every DNS answer, including mixed responses. Pass only a validated
     # numeric address to connect(), preserving the original Host and TLS SNI.
     _check(u.scheme == 'https' and u.port in (None, 443), _UNSAFE)
@@ -103,6 +103,10 @@ def _public(u):
         try:
             answers = socket.getaddrinfo(u.hostname, 443, type=socket.SOCK_STREAM)
             ips = [ipaddress.ip_address(answer[4][0]) for answer in answers]
+            # Only a validated hostname can opt into the group's DNS fallback.
+            # Never exempt literals, mixed replies or an actual LAN address.
+            if (resolve_fake and ips and all(i in ipaddress.ip_network("198.18.0.0/15") for i in ips)):
+                ips = resolve_fake(u.hostname)
         except (ValueError, OSError):
             raise ResourceError('无法解析公开下载地址。') from None
     _check(ips and all(i.is_global and not i.is_multicast and not i.is_reserved and

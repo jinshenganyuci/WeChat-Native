@@ -189,6 +189,15 @@ class InboundTests(unittest.TestCase):
 
                 self.phone.fetch_quoted_media.side_effect = download
                 resolved = QuotedMedia(self.event, lambda: True, via_quote=True)
+                if kind == "native_gif":
+                    fields = prepare_inbound(self.phone, self.event, self.home, allowed=lambda: True,
+                                             resolve_quote=lambda: resolved)
+                    self.assertEqual(fields.pop("_group_picture"), raw)
+                    self.assertEqual(fields["text"], request.replace("@", "＠"))
+                    self.assertEqual(fields["reply_to_message_id"], "200")
+                    self.assertNotIn("media_urls", fields)
+                    self.assertFalse(any((self.home / "cache/images").glob("**/*.gif")))
+                    continue
                 msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: resolved)
                 self.assertEqual(msg.text, request.replace("@", "＠"))
                 self.assertEqual(msg.reply_to_message_id, "200")

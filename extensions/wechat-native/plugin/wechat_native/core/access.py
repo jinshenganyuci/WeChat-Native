@@ -360,6 +360,8 @@ class Access:
                         WHERE prev.scope=c.scope AND prev.room=c.wxid)))''', (self.scope,)):
                 try:
                     self.profiles.repair(row['profile'], row['identity'], row['label'])
+                    if _ROOM.fullmatch(row['wxid']) and hasattr(self.profiles, 'seed_room_actions'):
+                        self.profiles.seed_room_actions(row['profile'], row['identity'])
                 except (AccessError, OSError, ValueError, TypeError, AttributeError) as exc:
                     log.warning("profile_repair_pending profile=%s reason=%s", row['profile'],
                                 str(exc) if isinstance(exc, AccessError) else type(exc).__name__)
@@ -566,6 +568,8 @@ class Access:
             # provisioning or PUT cannot expose that profile to another room.
             with db:
                 db.execute('INSERT OR IGNORE INTO wx_claim VALUES (?,?,?,?,?)', claim)
+            if hasattr(self.profiles, 'seed_room_actions'):
+                self.profiles.seed_room_actions(profile, identity)
             if selected and model:
                 self.profiles.set_group_model(profile, model)
             if old and old['profile'] == profile:

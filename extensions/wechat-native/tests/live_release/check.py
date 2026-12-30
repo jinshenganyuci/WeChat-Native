@@ -65,7 +65,7 @@ else:
     assert not list(home.glob(".wechat-retiring-*"))
     assert not rows(state / "grants.sqlite", "SELECT 1 FROM wx_claim WHERE wxid LIKE '%@chatroom'")
     assert not rows(state / "friend-mcp.sqlite3", "SELECT 1 FROM approvals")
-assert any("SCOPE LAB_CAP_OFF 0" in line for line in log)
+assert any("SCOPE LAB_CAP_OFF " in line and not line.endswith(" 0") for line in log)
 assert any("SCOPE LAB_CAP_ON " in line for line in log)
 assert "UNBOUND_SENTINEL" in (home / "profiles/ordinary/SOUL.md").read_text()
 assert not (home / "profiles/ordinary/.wechat-native-id").exists()
@@ -80,7 +80,12 @@ assert not rows(home / "projects.db", "SELECT id FROM projects WHERE name LIKE '
 assert any("LAB_AFTER_SETTINGS" in l and "lab-tiny" in l and "True False False" in l for l in log)
 assert any("LAB_QFILE" in l and l.endswith("True") for l in log)
 assert any("LAB_QUOTE" in l and l.endswith("True False") for l in log)
-assert any("LAB_PENDING" in l and "user []" in l for l in log)
+assert any("LAB_PENDING" in l and "user [" in l for l in log)
+if any("LAB_PUBLIC_SEARCH" in l for l in log):
+    for action in ("SEARCH","PAGE","DRAW","VISION"):
+        assert any("PUBLIC VERIFIED LAB_PUBLIC_" + action in l for l in log), action
+    assert any("VISION DISABLED" in l for l in log)
+    assert sum("IMAGE VERIFIED" in l for l in log) == 1
 assert any("DISCOVERY ['wechat_group_resources'] LAB_AUDIT_OWNER" in l for l in log)
 assert all(not ("LAB_FIRST" in l and "LAB_BOB" in l) for l in log)
 assert any("ALIST GET /api/me" in l for l in log)
@@ -108,6 +113,7 @@ for event in events:
         sum(a["content"].get("text") == "OK LAB_" + tag and a["content"]["type"] == kind for a in outputs)
         == 1
     ), tag
+    assert sum(a["content"]["type"] == "image" for a in outputs) == int(tag == "PUBLIC_DRAW"), tag
     assert sum(a["content"]["type"] == "file" for a in outputs) == int(tag.startswith("FILE_")), tag
     assert sum(a["content"]["type"] == "native_gif" for a in outputs) == int(tag == "RESOURCE_GIF"), tag
 

@@ -33,6 +33,7 @@ class Delivery:
     profile: str
     owner: bool
     thread: str
+    pictures: list = field(default_factory=list, init=False, compare=False, repr=False)
     capabilities: str = field(default="", init=False, compare=False, repr=False)
     progress: ProgressTurn | None = field(default=None, compare=False, repr=False)
 
@@ -343,6 +344,13 @@ class NativeAdapter(BasePlatformAdapter):
             if isinstance(modes, dict):
                 modes.pop(runner._voice_key_for_source(source), None)
             control = owner and source.chat_type == "dm" and event["data"]["kind"] == "text"
+            if ticket.group and "_group_picture" in fields:
+                picture = fields.pop("_group_picture")
+                if "vision" in await asyncio.to_thread(service.profiles.group_actions, profile):
+                    ticket.pictures.append(picture)
+                    fields["text"] += "\n[本轮附有微信图片，可调用 vision_analyze]"
+                else:
+                    fields["text"] += "\n[本群识图未启用或服务未配置，未提供图片内容]"
             msg = MessageEvent(**fields, source=source, user_id=source.user_id,
                                message_id=key, allow_gateway_control=control,
                                timestamp=datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00")))
@@ -367,6 +375,7 @@ class NativeAdapter(BasePlatformAdapter):
                 self._tickets.pop(key, None)
                 proactive.clear_card(ticket)
                 await group_resources.end(resources_token)
+                ticket.pictures.clear()
         except Exception as exc:
             log.warning("gateway dispatch failed (%s)", type(exc).__name__)
             raise
@@ -469,7 +478,7 @@ class NativeAdapter(BasePlatformAdapter):
         # Never override an unrelated tool, including a global or per-session
         # alias. The group pin also checks the final expanded toolset.
         if registry.get_entry(_GROUP_TOOL) is None:
-            if not profiles.group_mcp(ticket.profile):
+            if not profiles.group_mcp(ticket.profile) and not profiles.group_actions(ticket.profile):
                 return []
             group_resources.register_tool(SimpleNamespace(register_tool=scoped_register))
         broker = registry.snapshot_registration(_GROUP_TOOL, scope=scope)

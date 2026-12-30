@@ -57,6 +57,32 @@ def friend_selection(cfg, servers=()):
     return sorted(selected - disabled), sorted(servers - disabled)
 
 
+GROUP_ACTIONS = ("web", "image_gen", "vision")
+
+
+def group_actions(cfg):
+    """The desktop Actions picker stores CLI pins. Never execute the native aliases."""
+    pins = cfg.get("platform_toolsets") or {}
+    disabled = _names(cfg.get("agent", {}).get("disabled_toolsets", []))
+    if GROUP_TOOL in disabled:
+        return set()
+    if not cfg.get("wechat_group_actions_version"):
+        # Before 0.18.1 the selector had no effect on group chats.
+        selected = set(GROUP_ACTIONS)
+    else:
+        selected = _names(pins.get("cli", [])) & set(GROUP_ACTIONS)
+    return selected - disabled
+
+
+def seed_group_actions(cfg):
+    if cfg.get("wechat_group_actions_version"):
+        return
+    pins = cfg.setdefault("platform_toolsets", {})
+    selected = _names(pins.get("cli", []))
+    pins["cli"] = sorted(selected | group_actions(cfg))
+    cfg["wechat_group_actions_version"] = 1
+
+
 def group_selection(cfg, candidates):
     """A public room never invokes a native server alias, even after approval.
 

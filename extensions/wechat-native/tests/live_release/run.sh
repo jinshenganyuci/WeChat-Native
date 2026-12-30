@@ -22,6 +22,7 @@ peer=$!
 cleanup() {
     touch tmp/stop-peer
     wait "$peer" || true
+    if [[ -n ${public_peer:-} ]]; then wait "$public_peer" || true; fi
 }
 trap cleanup EXIT
 ui() {
@@ -32,6 +33,13 @@ if [[ -n ${WN_TEST_UPGRADE:-} ]]; then
     ui upgrade
     ui rollback
     ui upgrade
+fi
+if [[ -n ${WN_PUBLIC_FIXTURE:-} ]]; then
+    own
+    launch=(nsenter --target "$(docker inspect -f '{{.State.Pid}}' "$name")" --net)
+    "${launch[@]}" ip addr add 93.184.216.34/32 dev lo
+    "${launch[@]}" python3 -Bu "$here/public.py" >logs/public.log 2>&1 &
+    public_peer=$!
 fi
 ui create
 own
@@ -48,4 +56,4 @@ own
 (cd build/lab && docker compose -p "$name" down --timeout 75)
 test "$(docker network inspect "$name" -f '{{index .Labels "wn.live"}} {{len .Containers}}')" = "$name 0"
 docker network rm "$name"
-echo 'PASS v1.1.2 0.18.0 host integration, five default resources, profiles, WebUI, sessions, resources, reboot and regrant'
+echo 'PASS v1.1.2 0.18.1 host integration, five default resources, profiles, WebUI, sessions, resources, reboot and regrant'
