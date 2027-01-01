@@ -105,6 +105,7 @@ class Pump:
                  cleanup_media: Callable[[Path], None] | None = None):
         self.phone, self.route, self.reply = phone, route, reply
         self.admit, self.preflight = route, None
+        self.reply_pair = None
         self.binding = dict(phone.binding)
         self.scope = _digest("wechat_native", self.binding)
         self._guard = threading.Lock()
@@ -390,6 +391,34 @@ class Pump:
                 AND substr(prev.grant,1,instr(prev.grant,'.'))=substr(i.grant,1,instr(i.grant,'.')))
             ORDER BY i.seq LIMIT 1""", (self.scope, time.time())).fetchone()
 
+    def _companion(self, row, event):
+        # Desktop uploads can be committed AFTER their caption. Only two
+        # adjacent entries in the same native poll may share a private turn.
+        if not self.reply_pair or event["data"]["conversation"]["type"] != "contact":
+            return None
+        other = self.db.execute("""SELECT * FROM wn_inbox WHERE scope=? AND seq=?
+            AND state='accepted' AND expires>?""", (self.scope, row["seq"] + 1, time.time())).fetchone()
+        if other is None or other["grant"].partition(".")[0] != row["grant"].partition(".")[0]:
+            return None
+        following = json.loads(other["raw"])
+        first, second = event["data"], following["data"]
+        if (event["occurred_at"] != following["occurred_at"] or event["binding"] != following["binding"]
+                or first["sender_id"] != second["sender_id"] or first["conversation"] != second["conversation"]
+                or {first["kind"], second["kind"]} != {"text", "file"}):
+            return None
+        # Preserve the normal command path for /new, /voice, grants etc.
+        text = first if first["kind"] == "text" else second
+        if not text["text"].strip() or text["text"].lstrip().casefold().startswith(("/", "@file:", "@image:", "@url:")):
+            return None
+        try:
+            if self.preflight and not self.preflight(following, other["grant"]):
+                return None
+        except ProfileUnavailable:
+            return None  # The second event retains its independent retry budget.
+        if self.route(following) != other["grant"]:
+            return None
+        return following, other["grant"]
+
     def _generate(self):
         row = self._ready()
         if row is None:
@@ -417,14 +446,23 @@ class Pump:
                 return
         if not self._current(row):
             return
+        event = json.loads(row["raw"])
+        companion = self._companion(row, event)
+        last = seq + 1 if companion else seq
         # Generation can execute an administrative command. A process crash here
         # leaves a visible indeterminate outcome, never a second tool invocation.
         with self.db:
-            self.db.execute("DELETE FROM wn_profile_retry WHERE scope=? AND seq=?", (self.scope, seq))
+            self.db.execute("DELETE FROM wn_profile_retry WHERE scope=? AND seq BETWEEN ? AND ?",
+                            (self.scope, seq, last))
             self.db.execute("""UPDATE wn_inbox SET state='reply_unknown'
-                               WHERE scope=? AND seq=?""", (self.scope, seq))
+                               WHERE scope=? AND seq BETWEEN ? AND ?""", (self.scope, seq, last))
         try:
-            text = self.reply(json.loads(row["raw"]), row["grant"])
+            text = (self.reply_pair(event, row["grant"], companion) if companion
+                    else self.reply(event, row["grant"]))
+            if companion:
+                if not isinstance(text, Future):
+                    raise TypeError("A document pair requires asynchronous dispatch")
+                self._pending[last] = text
             if isinstance(text, Future):
                 self._pending[seq] = text
                 text.add_done_callback(lambda _, wake=self._wake: wake.set())
@@ -433,6 +471,8 @@ class Pump:
         except BaseException:
             with self.db:
                 self._finish(seq, "reply_unknown")
+                if companion:
+                    self._finish(last, "reply_unknown")
             raise
         with self.db:
             if not chunks:

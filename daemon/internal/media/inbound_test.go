@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http/httptest"
@@ -93,18 +95,31 @@ func (f *eventFixture) request(t *testing.T, s *Store, method, path string, want
 
 func TestIncomingReferencesAreBoundReadOnlyAndResumable(t *testing.T) {
 	s, d := newStoreFixture(t)
-	var pngData bytes.Buffer
-	if err := png.Encode(&pngData, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+	var pngData, jpegData bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	if err := png.Encode(&pngData, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := jpeg.Encode(&jpegData, img, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, src := range []*eventFixture{
 		attachmentFixture(d.Binding, "image", "image/png", "图片 1.png", pngData.Bytes()),
 		attachmentFixture(d.Binding, "native_gif", "image/gif", "动图.gif", formatTestGIF(t, 2)),
+		attachmentFixture(d.Binding, "native_gif", "image/png", "静态表情.png", pngData.Bytes()),
+		attachmentFixture(d.Binding, "native_gif", "image/jpeg", "自定义表情.jpg", jpegData.Bytes()),
+		attachmentFixture(d.Binding, "native_gif", "image/webp", "商店表情.webp", stickerBytes(t, animatedWebP)),
+		attachmentFixture(d.Binding, "file", "application/octet-stream", "operations.md", bytes.Repeat([]byte("# doc\n"), 1707)),
 		attachmentFixture(d.Binding, "file", "application/octet-stream", "项目 甲 #2 + & (附件).bin", []byte("0123456789")),
 		attachmentFixture(d.Binding, "video", "video/mp4", "视频.mp4", videoExample()),
 	} {
 		if !ValidAttachmentHeader(d.Binding, src.info) {
 			t.Fatal("valid attachment envelope rejected")
+		}
+		if src.in.Kind == "native_gif" && src.info.MIME != "image/gif" {
+			if _, _, err := s.create(model.NativeClient, incomingDeclaration(d.Binding, src.info)); !errors.Is(err, errFormat) {
+				t.Fatal("sticker encoding became an outbound GIF", src.info.MIME, err)
+			}
 		}
 		s, err := Open(filepath.Join(s.dir, src.in.Kind+filepath.Ext(src.info.Filename)))
 		if err != nil {
@@ -125,6 +140,10 @@ func TestIncomingReferencesAreBoundReadOnlyAndResumable(t *testing.T) {
 			strings.Contains(w.Body.String(), "local_id") || strings.Contains(w.Body.String(), s.dir) {
 			t.Fatalf("bad attachment metadata %v", result)
 		}
+		rows, err := s.load()
+		if err != nil || len(rows) != 1 || rows[strings.TrimPrefix(ref, "m_")].validate() != nil {
+			t.Fatal("non-legacy catalog declaration during upgrade", err)
+		}
 		s, err = Open(s.dir)
 		if err != nil {
 			t.Fatal(err)
@@ -134,6 +153,9 @@ func TestIncomingReferencesAreBoundReadOnlyAndResumable(t *testing.T) {
 			t.Fatal("lost response created another copy")
 		}
 		path := "media/" + ref
+		if got := src.request(t, s, "GET", path, 200, ""); !bytes.Equal(got.Body.Bytes(), src.data) {
+			t.Fatal("wrong original after restart")
+		}
 		w = src.request(t, s, "HEAD", path, 200, "")
 		if w.Body.Len() != 0 || w.Header().Get("ETag") != `"`+src.info.SHA256+`"` {
 			t.Fatal("missing strong ETag")
@@ -166,6 +188,50 @@ func TestIncomingReferencesAreBoundReadOnlyAndResumable(t *testing.T) {
 		if src.fetches != 1 {
 			t.Fatal("denied request reached the peer")
 		}
+	}
+}
+
+// Original 3x2 solid-color WebP samples (VP8, lossless, alpha and animated).
+const animatedWebP = "524946468600000057454250565038580a00000002000000020000010000414e494d06000000000000000000414e4d462a000000000000000000020000010000280000025650384c110000002f0240000007508f7217afff8188e87f0000414e4d4628000000000000000000020000010000280000005650384c0f0000002f024000000710d1fffe0722a2ff0100"
+
+func stickerBytes(t *testing.T, encoded string) []byte {
+	t.Helper()
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestStickerWebPBoundsAndContent(t *testing.T) {
+	for _, encoded := range []string{
+		"524946463800000057454250565038202c0000007001009d012a0300020001402625a0027401884000feeeff9dd27ea7fa2ffef60bfff760bfff760bfd6c0000",
+		"524946461e000000574542505650384c110000002f0240000007508f7217afff8188e87f0000",
+		"524946465a00000057454250565038580a00000010000000020000010000414c50480700000000dcdcdcdcdcdc00565038202c0000009001009d012a0300020001402625a00274ba00039800feeeff9f2291632b7ff7b05ffbd00ffbd00febe00000",
+		animatedWebP,
+	} {
+		data := stickerBytes(t, encoded)
+		if !validStickerWebP(bytes.NewReader(data), int64(len(data))) {
+			t.Fatalf("valid WebP rejected: %s", data[12:16])
+		}
+		if validStickerWebP(bytes.NewReader(data), int64(len(data)-1)) {
+			t.Fatal("truncated WebP accepted")
+		}
+	}
+	s, d := newStoreFixture(t)
+	const path = "events/" + mediaTestEvent + "/media"
+	for _, at := range []int{0, 4, 8, 12, 16, 20, 48, 52, 58, 68, 72, 76} {
+		data := stickerBytes(t, animatedWebP)
+		data[at] = 0xff // signature, length, frame, canvas bounds or codec
+		f := attachmentFixture(d.Binding, "native_gif", "image/webp", "sticker.webp", data)
+		f.request(t, s, "POST", path, 422, "")
+	}
+	for _, mime := range []string{"image/png", "image/jpeg", "image/webp"} {
+		f := attachmentFixture(d.Binding, "native_gif", mime, "wrong", formatTestGIF(t, 1))
+		f.request(t, s, "POST", path, 422, "")
+	}
+	if rows, err := s.load(); err != nil || len(rows) != 0 {
+		t.Fatal("invalid stickers occupied the media catalog", err)
 	}
 }
 

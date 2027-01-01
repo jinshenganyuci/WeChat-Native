@@ -33,12 +33,56 @@ func incomingDeclaration(b model.Binding, a model.Attachment) declaration {
 	return declaration{Binding: b, Kind: a.Kind, MIME: a.MIME, Bytes: a.Size, Filename: a.Filename, SHA256: a.SHA256}
 }
 
+// native_gif describes the WeChat sticker message, not its original encoding.
+// Only a native event can carry these additional encodings. Uploaded native
+// GIFs still use the strict GIF-only declaration and format checks.
+func otherSticker(mime string) bool {
+	return mime == "image/png" || mime == "image/jpeg" || mime == "image/webp"
+}
+
+func (d declaration) validateInbound() error {
+	if d.Kind == "native_gif" && otherSticker(d.MIME) {
+		if d.Bytes > MaxBytes {
+			return errLarge
+		}
+		return d.validateShape()
+	}
+	return d.validate()
+}
+
+// An older daemon validates every catalog entry at startup. Store new sticker
+// encodings as event-bound opaque blobs with a separate MIME attribute so it
+// can still open the index. Its event-kind check will refuse just that item.
+func (r record) catalogEntry() record {
+	if r.EventID != "" && r.Kind == "native_gif" && otherSticker(r.MIME) {
+		r.StickerMIME, r.Kind, r.MIME = r.MIME, "file", "application/octet-stream"
+	}
+	return r
+}
+
+func (r record) eventEntry() record {
+	if r.StickerMIME != "" {
+		r.Kind, r.MIME, r.StickerMIME = "native_gif", r.StickerMIME, ""
+	}
+	return r
+}
+
+func validInboundFormat(f *os.File, item record) bool {
+	if item.Kind == "native_gif" && otherSticker(item.MIME) {
+		if item.MIME == "image/webp" {
+			return validStickerWebP(f, item.Bytes)
+		}
+		return validFormat(f, "image", item.MIME)
+	}
+	return validFormat(f, item.Kind, item.MIME)
+}
+
 // ValidAttachmentHeader checks the IPC envelope before receiving any bytes.
 // The real digest arrives at end of stream and is checked again from disk.
 func ValidAttachmentHeader(b model.Binding, a model.Attachment) bool {
 	d := incomingDeclaration(b, a)
 	d.SHA256 = strings.Repeat("0", 64)
-	return a.State == "ready" && d.validate() == nil
+	return a.State == "ready" && d.validateInbound() == nil
 }
 
 func mediaInfo(id string, m record) map[string]any {
@@ -106,6 +150,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 		}
 		for key, row := range rows {
 			if row.Client == client && row.Binding == b && row.EventID == event {
+				row = row.eventEntry()
 				if row.Kind != in.Kind {
 					return model.ErrNotFound
 				}
@@ -138,7 +183,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 		if a.State != "ready" || a.Kind != in.Kind {
 			return errFormat
 		}
-		if err := d.validate(); err != nil {
+		if err := d.validateInbound(); err != nil {
 			return err
 		}
 		return s.transaction(func(rows index) error {
@@ -165,7 +210,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 			}
 			dst.f = f
 			rows[id] = record{declaration: d, Client: client, EventID: event,
-				Expires: s.now().UTC().Add(2 * time.Minute), Staging: true}
+				Expires: s.now().UTC().Add(2 * time.Minute), Staging: true}.catalogEntry()
 			return s.saveIndex(rows, true)
 		})
 	}
@@ -216,13 +261,13 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 	if !s.now().Before(item.Expires) {
 		return "", record{}, "", model.ErrNotFound
 	}
-	if err = item.validate(); err != nil {
+	if err = item.validateInbound(); err != nil {
 		return "", record{}, "", err
 	}
 	if err = verify(f, item); err != nil {
 		return "", record{}, "", err
 	}
-	if !validFormat(f, item.Kind, item.MIME) {
+	if !validInboundFormat(f, item) {
 		return "", record{}, "", errFormat
 	}
 	if err = f.Sync(); err != nil {
@@ -235,7 +280,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		row := rows[id]
+		row := rows[id].eventEntry()
 		d := item.declaration
 		d.SHA256 = row.SHA256
 		if !row.Staging || row.Client != client || row.EventID != event || d != row.declaration {
@@ -249,7 +294,7 @@ func (s *Store) stage(ctx context.Context, src EventSource, client string, b mod
 		if err != nil || !os.SameFile(staged, current) {
 			return errStorage
 		}
-		rows[id] = item
+		rows[id] = item.catalogEntry()
 		if err = s.save(rows); err != nil {
 			// A directory sync error can occur after the atomic rename.
 			// Cleanup below only removes a still-staging entry.

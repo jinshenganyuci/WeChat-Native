@@ -89,6 +89,7 @@ class PhoneTests(unittest.TestCase):
         self.assertEqual(self.phone.page(6), PAGE)
         fields, _ = self.request("GET", "events?after=6&limit=50")
         self.assertEqual(fields["X-Wechat-Room-Grants"], "1")
+        self.assertEqual(fields["X-WeChat-Direct-Quotes"], "1")
         self.assertEqual(self.conn.request.call_count, 1)
         self.reply({"binding": BINDING, "after": 7})
         self.phone.ack(7)

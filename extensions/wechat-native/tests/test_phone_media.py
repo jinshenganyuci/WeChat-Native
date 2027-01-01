@@ -1,9 +1,12 @@
 """Pinned transport contract. No network, live data or certificates are needed."""
 import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
@@ -82,6 +85,51 @@ class MediaTest(unittest.TestCase):
         self.conn.reset_mock()
         self.conn.getresponse.side_effect = responses
         return self.conn.request.call_args_list
+
+    def test_gateway_rediscovery_pending_uses_live_transport_generation(self):
+        """Old adapter is still serving a turn while discovery imports fresh classes."""
+        import wechat_native
+        from wechat_native.updates.loader import Sources
+
+        root = Path(wechat_native.__file__).parent
+        alias = "_media_rediscovery_fixture"
+        raw = b"# Playbook\n" + b"x" * 10229
+        for signed in (False, True):
+            with (self.subTest(signed=signed), patch.dict(sys.modules),
+                  patch.object(sys, "meta_path", list(sys.meta_path)),
+                  patch("wechat_native.phone.ssl.SSLContext")):
+                if signed:
+                    src = {f.relative_to(root).as_posix(): f.read_bytes()
+                           for part in ("core", "hermes") for f in (root / part).glob("*.py")}
+                    sys.meta_path.insert(0, Sources(alias, src))
+
+                def discover():
+                    for name in list(sys.modules):
+                        if name.startswith(alias + "."):
+                            del sys.modules[name]
+                    package = sys.modules[alias] = ModuleType(alias)
+                    package.__path__ = [] if signed else [str(root)]
+                    return import_module(alias + ".hermes.inbound"), import_module(alias + ".core.phone")
+
+                inbound, first = discover()
+                phone = first.Phone(ENDPOINT, self.home, BINDING, check_media_size=lambda size: None)
+                _, second = discover()
+                self.assertIsNot(first.PhoneError, second.PhoneError)
+                pending = Reply(dict(binding=BINDING, event_id=EVENT["event_id"], kind="file", state="pending"))
+                calls = self.wire(pending, pickup(raw, filename="example_playbook.md"), download(raw))
+                result = inbound._fetch(phone, EVENT, self.home, lambda: True)
+                self.assertEqual(result["path"].read_bytes(), raw)
+                self.assertEqual([c.args[0] for c in calls], ["POST", "POST", "GET"])
+                self.assertEqual(calls[0].args, calls[1].args)
+                self.assertIsNone(calls[0].kwargs["body"])
+                self.assertIsNone(calls[1].kwargs["body"])
+                # The upload side must catch the live connection's typed
+                # errors after discovery too, then resume the same handle.
+                calls = self.wire(Reply(CREATE, 201), TimeoutError(), offset(len(raw), 200), Reply(reference(raw)))
+                uploaded = phone.upload_media(result["path"], "file", DOC)
+                self.assertEqual(uploaded, dict(type="file", media_id=MEDIA, sha256=digest(raw)))
+                self.assertEqual([c.args[0] for c in calls], ["POST", "PATCH", "HEAD", "POST"])
+                self.assertEqual(calls[1].kwargs["body"], raw)
 
     def test_ambiguous_chunk_recovers_from_checkpoint_without_duplication(self):
         data = b"a" * _CHUNK + b"tail"
@@ -235,6 +283,24 @@ class MediaTest(unittest.TestCase):
             self.phone.fetch_quoted_media({**quoted, "data": {**quoted["data"], "mentions_verified": False}}, self.home)
         self.assertFalse(calls)
 
+    def test_direct_quote_only_posts_the_verified_outer_event(self):
+        data = b"# Playbook"
+        ref = dict(message_id="901", kind="file", available=True, event_id="untrusted", path="/untrusted")
+        outer = dict(direction="incoming", kind="quote", message_id="902", quoted_media=True,
+                     sender_id="friend", conversation=dict(type="contact", id="friend"), quoted=ref,
+                     mentions_self=False, mentions_verified=False, mentions_all=False, native_mentions=[])
+        calls = self.wire(pickup(data, filename="example.md"), download(data))
+        result = self.phone.fetch_quoted_media(dict(EVENT, data=outer), self.home)
+        self.assertEqual(result["path"].read_bytes(), data)
+        self.assertEqual(calls[0].args, ("POST", f"/v1/events/{EVENT['event_id']}/media"))
+        self.assertIsNone(calls[0].kwargs["body"])
+        calls = self.wire()
+        for changes in (dict(sender_id="someone_else"), dict(mentions_verified=True),
+                        dict(room_grant=True), dict(quoted_media=False), dict(native_mentions=["friend"])):
+            with self.assertRaisesRegex(PhoneError, "invalid_event"):
+                self.phone.fetch_quoted_media(dict(EVENT, data={**outer, **changes}), self.home)
+        self.assertFalse(calls)
+
     def test_fetch_resumes_with_strong_etag_and_verifies_before_publish(self):
         data = b"sample document"
         calls = self.wire(pickup(data), download(data, content=data[:3]), download(data, start=3))
@@ -260,6 +326,15 @@ class MediaTest(unittest.TestCase):
             result = self.phone.fetch_media(EVENT, self.home)
         self.assertEqual(result["path"].stat().st_mode & 0o7777, 0o600)
 
+    def test_transfer_denied_during_read_does_not_resume_or_publish(self):
+        denied = Reply({}, 503)
+        denied.headers["X-Error-Code"] = "scope_denied"
+        calls = self.wire(pickup(b"sample"), denied)
+        with self.assertRaisesRegex(PhoneError, "scope_denied"):
+            self.phone.fetch_media(EVENT, self.home)
+        self.assertEqual([c.args[0] for c in calls], ["POST", "GET"])
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_non_ready_never_fetches_bytes(self):
         for state, expected in (("pending", "media_pending"), ("unavailable", "media_unavailable"),
                                 ("too_large", "media_too_large"), ("thumbnail", "thumbnail_only")):
@@ -284,6 +359,25 @@ class MediaTest(unittest.TestCase):
             self.assertEqual(obj["path"].suffix, suffix)
             self.assertEqual(obj["filename"], DOC)
             self.assertEqual(obj["sha256"], digest(data))
+
+    def test_sticker_receive_codecs_do_not_relax_native_gif_sends(self):
+        event = dict(EVENT, data=dict(EVENT["data"], kind="native_gif"))
+        for raw, mime, suffix in ((b"\x89PNG\r\n\x1a\n", "image/png", ".png"),
+                                  (b"\xff\xd8\xff", "image/jpeg", ".jpg"),
+                                  (b"RIFF\x0c\x00\x00\x00WEBPVP8L\x00\x00\x00\x00", "image/webp", ".webp")):
+            with self.subTest(mime=mime):
+                self.wire(pickup(raw, kind="native_gif", filename="misleading.gif", mime_type=mime), download(raw))
+                obj = self.phone.fetch_media(event, self.home)
+                self.assertEqual(obj["path"].suffix, suffix)
+                self.assertEqual(obj["path"].read_bytes(), raw)
+                self.wire(pickup(raw, kind="native_gif", mime_type="image/gif"), download(raw))
+                with self.assertRaisesRegex(PhoneError, "invalid_media"):
+                    self.phone.fetch_media(event, self.home)
+                calls = self.wire()
+                self.source.write_bytes(raw)
+                with self.assertRaisesRegex(PhoneError, "invalid_media"):
+                    self.phone.upload_media(self.source, "native_gif", "mislabeled.gif")
+                self.assertFalse(calls)
 
     def test_video_wire_mime_and_size_cap(self):
         from wechat_native.transport_media import _size

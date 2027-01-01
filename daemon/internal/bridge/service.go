@@ -96,6 +96,9 @@ func (s *Service) Capabilities() []model.Capability {
 			for _, capability := range list {
 				if capability.Direction == "send" && capability.MaxBytes > 0 {
 					capability.Direction = "receive"
+					if capability.Name == "native_gif" {
+						capability.MIMETypes = []string{"image/gif", "image/png", "image/jpeg", "image/webp"}
+					}
 					list = append(list, capability)
 				}
 			}

@@ -7,6 +7,7 @@ import cc.nanci.hermes.m1.adapter.IncomingMedia.Missing;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -115,8 +116,8 @@ final class NativeDownload {
         }
     }
 
-    // k0.e resolves by attachment id before its local message fallback. Do not
-    // reuse an existing entry even if the file has the same name and size.
+    // k0.e resolves by attachment id before its local message fallback. A
+    // matching name and size alone never establish ownership of an entry.
     static String attachmentId(String id, String fallback) {
         if (id == null || id.isEmpty()) {
             if (fallback == null || fallback.isEmpty() || fallback.length() > 4096) return null;
@@ -125,7 +126,28 @@ final class NativeDownload {
         return id.matches("[A-Za-z0-9_+.=@:-]{1,512}") ? id : null;
     }
 
-    static void document(IncomingMedia.Verified media, Object app, String name, long size) throws Exception {
+    // The original event and a later quote have independent daemon grants.
+    // Coalesce grants for the same verified original while its queue state
+    // has not yet reached appattach. No file paths, XML or content are kept.
+    static final class Submissions {
+        private final Map<String, Long> active = new LinkedHashMap<>();
+
+        synchronized boolean claim(String account, NativeInbox.Header h, long now) {
+            String key = account + "/" + h.chat + "/" + h.local + "/" + h.server;
+            active.entrySet().removeIf(e -> now - e.getValue() >= 30000);
+            if (active.containsKey(key) || active.size() >= 256) return false;
+            active.put(key, now);
+            return true;
+        }
+
+        synchronized void refused(String account, NativeInbox.Header h) {
+            active.remove(account + "/" + h.chat + "/" + h.local + "/" + h.server);
+        }
+    }
+
+    private static final Submissions DOCUMENTS = new Submissions();
+
+    static synchronized void document(IncomingMedia.Verified media, Object app, String name, long size) throws Exception {
         CurrentStore.Login login = media.login;
         NativeInbox.Header h = media.header;
         Object row = media.row;
@@ -134,32 +156,39 @@ final class NativeDownload {
         Class<?> message = loader.loadClass(MESSAGE);
         // k0.Y parses j() (unstripped content). Refuse a different interpretation.
         String content = (String) message.getMethod("j").invoke(row);
-        if (content == null || content.length() > 512 * 1024) return;
+        if (content == null || content.length() > 512 * 1024) throw new Missing("unavailable");
         Object raw = payload.getMethod("v", String.class).invoke(null, content);
         if (raw == null || payload.getField("i").getInt(raw) != 6
                 || size != payload.getField("m").getLong(raw) || !name.equals(payload.getMethod("n").invoke(raw)))
-            return;
+            throw new Missing("unavailable");
         String ext = (String) payload.getField("p").get(raw);
-        if (present(ext) && !Media3240.filename(ext)) return;
+        if (present(ext) && !Media3240.filename(ext)) throw new Missing("unavailable");
         String id = mediaId(payload, app);
-        if (id == null || !id.equals(mediaId(payload, raw))) return;
+        if (id == null || !id.equals(mediaId(payload, raw))) throw new Missing("unavailable");
         Class<?> logic = loader.loadClass(APP + "k0");
         Method init = logic.getMethod("Y", String.class, message);
         Class<?> scene = loader.loadClass("q54.l0");
         Class<?> callback = loader.loadClass(MODEL + "v0");
         Method enqueue = loader.loadClass(MODEL + "t1").getMethod("g", loader.loadClass(MODEL + "o1"));
         Object network = loader.loadClass("o61.i9").getMethod("e").invoke(null);
-        // A stale row, another chat's media ID, a paused download or any other
-        // pre-existing attachment must remain untouched.
+        // WeChat may already have allocated the incoming row without starting
+        // a transfer. Never initialize twice. Both indexes and the selected
+        // download must identify this exact fresh, untouched destination.
         media.recheck();
-        if (Media3240.attachment(loader, h.chat, h.local, false) != null
-                || byMediaId(loader, id) != null || occupiedRow(loader, id) || !login.valid()) return;
-        // Same native setup as k0.e, including signature checks and destination
-        // allocation. Never overwrite its global in-flight scene or bypass a refusal.
-        if (!(boolean) init.invoke(null, id, row) || !login.valid()) return;
         Object created = Media3240.attachment(loader, h.chat, h.local, false);
+        Object indexed = byMediaId(loader, id);
+        if (created == null) {
+            if (indexed != null || occupiedRow(loader, id) || !login.valid())
+                throw new Missing("unavailable");
+            // Use the native initializer including its signature checks and
+            // destination allocation. A native refusal is final.
+            if (!(boolean) init.invoke(null, id, row) || !login.valid()) throw new Missing("unavailable");
+            created = Media3240.attachment(loader, h.chat, h.local, false);
+        }
         String path = destination(login, h, created, id, size);
-        if (path == null) return;
+        if (path == null) throw new Missing("pending");
+        if (indexed != null && !path.equals(destination(login, h, indexed, id, size)))
+            throw new Missing("unavailable");
         Object download = scene.getConstructor(long.class, String.class, String.class, callback)
                 .newInstance(h.local, h.chat, id, null);
         // The constructor can fall back to media ID. Validate the object it actually
@@ -167,9 +196,13 @@ final class NativeDownload {
         Object selected = field(scene, "g", download);
         if (!Long.valueOf(h.local).equals(field(scene, "m", download))
                 || !h.chat.equals(field(scene, "n", download))
-                || !path.equals(destination(login, h, selected, id, size))) return;
+                || !path.equals(destination(login, h, selected, id, size))) throw new Missing("unavailable");
         media.recheck();
-        enqueue.invoke(network, download);
+        if (!DOCUMENTS.claim(login.user, h, SystemClock.elapsedRealtime())) throw new Missing("pending");
+        if (Boolean.FALSE.equals(enqueue.invoke(network, download))) {
+            DOCUMENTS.refused(login.user, h);
+            throw new Missing("unavailable");
+        }
     }
 
     private static Object field(Class<?> owner, String name, Object instance) throws Exception {
@@ -212,18 +245,23 @@ final class NativeDownload {
     private static String destination(CurrentStore.Login login, NativeInbox.Header h, Object record,
                                       String id, long size) throws Exception {
         Class<?> f = login.loader.loadClass("tm.s");
-        if (record == null || !h.chat.equals(f.getField("field_msgInfoTalker").get(record))
+        if (!freshFor(f, h, record, id, size)) return null;
+        String path = (String) f.getField("field_fileFullPath").get(record);
+        if (!Media3240.documentPath(login, path) || ((boolean) login.loader.loadClass("com.tencent.mm.vfs.d7")
+                .getMethod("j", String.class).invoke(null, path) && Media3240.length(login.loader, path) != 0))
+            return null;
+        return path;
+    }
+
+    static boolean freshFor(Class<?> f, NativeInbox.Header h, Object record, String id, long size) throws Exception {
+        if (record == null || id == null || !h.chat.equals(f.getField("field_msgInfoTalker").get(record))
                 || h.local != f.getField("field_msgInfoId").getLong(record)
                 || !id.equals(f.getField("field_mediaSvrId").get(record))
                 || f.getField("field_isUpload").getBoolean(record)
-                || f.getField("field_type").getLong(record) != 6
-                || !fresh(size, f.getField("field_totalLen").getLong(record),
-                        f.getField("field_status").getLong(record), f.getField("field_offset").getLong(record),
-                        f.getField("field_netTimes").getLong(record))) return null;
-        String path = (String) f.getField("field_fileFullPath").get(record);
-        if (!Media3240.documentPath(login, path) || (boolean) login.loader.loadClass("com.tencent.mm.vfs.d7")
-                .getMethod("j", String.class).invoke(null, path)) return null;
-        return path;
+                || f.getField("field_type").getLong(record) != 6) return false;
+        return fresh(size, f.getField("field_totalLen").getLong(record),
+                f.getField("field_status").getLong(record), f.getField("field_offset").getLong(record),
+                f.getField("field_netTimes").getLong(record));
     }
 
     static boolean fresh(long expected, long size, long status, long offset, long attempts) {

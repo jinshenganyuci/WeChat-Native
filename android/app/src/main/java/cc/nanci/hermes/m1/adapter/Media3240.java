@@ -24,24 +24,22 @@ final class Media3240 {
     private Media3240() {}
 
     static String subtype(ClassLoader loader, Object row, long type) throws Exception {
-        if (type == 49) {
-            Object app = NativeReceipt.appMessage(loader, row);
-            if (app == null) return null;
-            return switch (loader.loadClass("oz0.r").getField("i").getInt(app)) {
-                case 6 -> "file";
-                case 8 -> "native_gif";
-                case 57 -> "quote";
-                default -> null;
-            };
-        }
-        if (type == 47) {
-            Object emoji = sticker(loader, row, type, manager(loader));
-            // w0() is the build's predicate for types 2 and 10. Check the format on fetch.
-            if (emoji != null && (boolean) loader.loadClass(EMOJI).getMethod("w0").invoke(emoji)) {
-                return "native_gif";
-            }
-        }
-        return null;
+        if (!NativeInbox.appType(type)) return null;
+        Object app = NativeReceipt.appMessage(loader, row);
+        return app == null ? null : subtype(type, loader.loadClass("oz0.r").getField("i").getInt(app));
+    }
+
+    static String subtype(long type, int nativeType) {
+        if (!NativeInbox.appType(type)) return null;
+        // Desktop and mobile senders can use different app-message flags.
+        // Only a native document payload is admissible under unfamiliar flags.
+        if (nativeType == 6 && type != NativeInbox.APP_QUOTE && type != 0x100031) return "file";
+        if (type != 49) return null;
+        return switch (nativeType) {
+            case 8 -> "native_gif";
+            case 57 -> "quote";
+            default -> null;
+        };
     }
 
     static Source image(IncomingMedia.Verified media, boolean first, File cache) throws Exception {
@@ -107,58 +105,89 @@ final class Media3240 {
         return loader.loadClass("m70.h").getMethod("Rj").invoke(service);
     }
 
-    private static Object sticker(ClassLoader loader, Object row, long type, Object manager) throws Exception {
-        String md5;
+    // Called only by IncomingMedia after checking the sender and the exact
+    // message, or a quoted source in the same conversation. Do not read the
+    // emoji store at inbox-scan time: the message often precedes the bytes.
+    static Source stickerSource(ClassLoader loader, Object row, long type, boolean first) throws Exception {
+        String key;
         if (type == 47) {
-            md5 = (String) loader.loadClass(MESSAGE).getMethod("B0").invoke(row);
-        } else {
+            // The image-path column can be empty. Reuse the native parser for
+            // this exact row, never the text embedded in a quote.
+            key = GalleryGif.resourceKey(loader, row);
+        } else if (type == 49 || type == 0x100031) {
             Object app = NativeReceipt.appMessage(loader, row);
             Class<?> payload = loader.loadClass("oz0.r");
             if (app == null || payload.getField("i").getInt(app) != 8) throw new Missing("unavailable");
-            md5 = (String) payload.getField("r").get(app);
-        }
-        if (md5 == null || !md5.matches("[a-fA-F0-9]{32}")) throw new Missing("unavailable");
-        Object emoji = loader.loadClass("db2.h").getMethod("N", String.class).invoke(manager, md5);
-        if (emoji != null && !md5.equalsIgnoreCase((String) loader.loadClass(EMOJI).getMethod("getMd5").invoke(emoji)))
+            key = (String) payload.getField("r").get(app);
+        } else {
             throw new Missing("unavailable");
-        return emoji;
-    }
-
-    static Source gif(ClassLoader loader, Object row, long type) throws Exception {
+        }
+        if (key == null || key.isEmpty()) throw new Missing("pending");
+        if (!GalleryGif.validKey(key)) throw new Missing("unavailable");
         Object manager = manager(loader);
-        return gifSource(loader, manager, sticker(loader, row, type, manager));
+        Object emoji = loader.loadClass("db2.h").getMethod("N", String.class).invoke(manager, key);
+        if (emoji == null) throw new Missing("pending");
+        if (!key.equalsIgnoreCase((String) loader.loadClass(EMOJI).getMethod("getMd5").invoke(emoji)))
+            throw new Missing("unavailable");
+        return emojiSource(loader, manager, emoji, true, first);
     }
 
+    // Outgoing gallery verification must continue to require a real GIF.
     static Source gifSource(ClassLoader loader, Object manager, Object emoji) throws Exception {
+        return emojiSource(loader, manager, emoji, false, false);
+    }
+
+    private static Source emojiSource(ClassLoader loader, Object manager, Object emoji,
+                                      boolean incoming, boolean first) throws Exception {
         if (emoji == null) throw new Missing("pending");
         Class<?> info = loader.loadClass(EMOJI);
         String group = (String) info.getMethod("getGroupId").invoke(emoji);
         if (group != null && !group.isEmpty() && !filename(group)) throw new Missing("unavailable");
         String path = (String) info.getMethod("c1").invoke(emoji);
+        if (path == null || path.isEmpty()) throw new Missing("pending");
         if (!under(path, root(loader, "emoji"))) throw new Missing("unavailable");
         long size = length(loader, path);
-        if (size <= 0) throw new Missing("pending");
+        // On the first authorized read, let WeChat's own manager resolve the
+        // resource even before its VFS cache is populated. Further cold-cache
+        // polls only inspect availability. Never download a message-supplied URL.
+        if (size <= 0 && !first) throw new Missing("pending");
         if (size > NativeJob.MAX_MEDIA_BYTES) throw new Missing("too_large");
-        // Plain GIFs can be verified and streamed without the renderer's byte array.
-        if (size >= 6 && ((int) info.getMethod("a2").invoke(emoji) & 1) == 0) {
+        if (size > 0 && size < 16) throw new Missing("pending");
+        if (size >= 16 && ((int) info.getMethod("a2").invoke(emoji) & 1) == 0) {
             try (BufferedInputStream in = new BufferedInputStream(open(loader, path), 32 * 1024)) {
-                in.mark(6);
-                byte[] head = new byte[6];
+                in.mark(16);
+                byte[] head = new byte[16];
                 new DataInputStream(in).readFully(head);
                 in.reset();
-                if (gifSignature(head)) {
+                StickerFormat format = StickerFormat.identify(head, size);
+                if (format != null && (incoming || format == StickerFormat.GIF)) {
                     MessageDigest md5 = MessageDigest.getInstance("MD5");
-                    AnimatedGif.Result gif = AnimatedGif.inspect(new DigestInputStream(in, md5));
+                    DigestInputStream scan = new DigestInputStream(in, md5);
+                    long count;
+                    if (format == StickerFormat.GIF) {
+                        count = inspectGif(scan, incoming);
+                    } else {
+                        byte[] block = new byte[32 * 1024];
+                        count = 0;
+                        for (int n; (n = scan.read(block)) != -1; ) {
+                            count += n;
+                            if (count > size || Thread.currentThread().isInterrupted()) throw new Missing("unavailable");
+                        }
+                    }
                     String expected = (String) info.getMethod("S0").invoke(emoji);
-                    if (gif.byteCount != size || !NativeReceipt.hex(md5.digest()).equalsIgnoreCase(expected))
-                        throw new Missing("unavailable");
-                    InputStream verified = new GifStream(open(loader, path), md5, expected);
-                    return new Source("wechat-animation.gif", "image/gif", size, verified);
+                    if (incoming && (expected == null || expected.isEmpty()))
+                        expected = (String) info.getMethod("getMd5").invoke(emoji);
+                    if (count != size || !NativeReceipt.hex(md5.digest()).equalsIgnoreCase(expected))
+                        throw new Missing(incoming ? "pending" : "unavailable");
+                    InputStream verified = new StickerStream(open(loader, path), md5, expected);
+                    return new Source(format.filename, format.mime, size, verified);
                 }
+            } catch (java.io.EOFException incomplete) {
+                throw new Missing("pending");
             }
         }
-        // Only WeChat handles its own wrapped emoji representation. This API
-        // allocates an array for the local data and may allocate a separate GIF.
+        // WeChat alone renders wrapped resources. Keep the returned original
+        // representation, including single-frame stickers and animated WebP.
         Runtime heap = Runtime.getRuntime();
         if (size > heap.maxMemory() - (heap.totalMemory() - heap.freeMemory()))
             throw new Missing("unavailable");
@@ -169,25 +198,40 @@ final class Media3240 {
             throw new Missing("unavailable");
         } catch (InvocationTargetException failure) {
             if (failure.getCause() instanceof OutOfMemoryError) throw new Missing("unavailable");
+            if (incoming && (size <= 0 || failure.getCause() instanceof java.io.FileNotFoundException))
+                throw new Missing("pending");
             throw failure;
         }
         if (data == null || data.length == 0) throw new Missing("pending");
-        AnimatedGif.inspect(new ByteArrayInputStream(data));
-        return new Source("wechat-animation.gif", "image/gif", data.length, new ByteArrayInputStream(data));
+        if (size <= 0) {
+            // The renderer may show a placeholder before a pack is ready.
+            // Without local resource bytes, require the exact message key.
+            String expected = (String) info.getMethod("getMd5").invoke(emoji);
+            if (!NativeReceipt.hex(MessageDigest.getInstance("MD5").digest(data)).equalsIgnoreCase(expected))
+                throw new Missing("pending");
+        }
+        StickerFormat format = StickerFormat.identify(data, data.length);
+        if (format == null || (!incoming && format != StickerFormat.GIF)) throw new Missing("unavailable");
+        if (format == StickerFormat.GIF) inspectGif(new ByteArrayInputStream(data), incoming);
+        return new Source(format.filename, format.mime, data.length, new ByteArrayInputStream(data));
     }
 
-    private static boolean gifSignature(byte[] head) {
-        return head.length == 6 && head[0] == 'G' && head[1] == 'I' && head[2] == 'F'
-                && head[3] == '8' && (head[4] == '7' || head[4] == '9') && head[5] == 'a';
+    private static long inspectGif(InputStream in, boolean incoming) throws IOException {
+        try {
+            return AnimatedGif.inspect(in).byteCount;
+        } catch (AnimatedGif.Rejected invalid) {
+            if (incoming && invalid.failure == AnimatedGif.Failure.TRUNCATED) throw new Missing("pending");
+            throw invalid;
+        }
     }
 
     // IncomingMedia.complete reads EOF before it commits the attachment. Confirm
     // the VFS data still matches this emoji even if the cache changed after the scan.
-    private static final class GifStream extends DigestInputStream {
+    private static final class StickerStream extends DigestInputStream {
         private final String expected;
         private boolean verified;
 
-        GifStream(InputStream in, MessageDigest digest, String expected) {
+        StickerStream(InputStream in, MessageDigest digest, String expected) {
             super(in, digest);
             this.expected = expected;
         }
@@ -254,7 +298,13 @@ final class Media3240 {
         }
         Class<?> fields = loader.loadClass("tm.s");
         if (fields.getField("field_totalLen").getLong(record) != size
-                || fields.getField("field_offset").getLong(record) != size) throw new Missing("pending");
+                || fields.getField("field_offset").getLong(record) != size) {
+            // Allocation is not evidence that the native download has started.
+            // Leave active, failed or paused transfers entirely to WeChat.
+            if (first && NativeDownload.freshFor(fields, h, record, NativeDownload.mediaId(payload, app), size))
+                NativeDownload.document(media, app, name, size);
+            throw new Missing("pending");
+        }
         // The UI title is the original name. The path may be disambiguated or opaque.
         String path = (String) fields.getField("field_fileFullPath").get(record);
         if (!documentPath(login, path)) throw new Missing("unavailable");

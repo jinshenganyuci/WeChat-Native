@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"mobileprobe/internal/model"
@@ -58,18 +59,33 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request, client string, 
 		fail(w, 409, "binding_mismatch")
 		return
 	}
-	for _, event := range page.Items {
+	rooms, directQuotes := roomAware(r), single(r.Header, "X-WeChat-Direct-Quotes") == "1"
+	if !directQuotes {
+		// Never edit the backend's stored event or a shared response slice.
+		page.Items = slices.Clone(page.Items)
+	}
+	for i, event := range page.Items {
 		if event.Binding != b {
 			fail(w, 409, "binding_mismatch")
 			return
 		}
 		// A pre-room client would interpret the owner's public @ as a
 		// default-profile command. Reject the page before exposing any data.
-		if event.Type == "message" && !roomAware(r) {
+		if event.Type == "message" && (!rooms || !directQuotes) {
 			var m model.Inbound
-			if json.Unmarshal(event.Data, &m) != nil || m.RoomGrant {
+			if json.Unmarshal(event.Data, &m) != nil || (!rooms && m.RoomGrant) {
 				backendError(w, model.ErrUnsupported)
 				return
+			}
+			// Clients predating direct quotes reject the whole page on this
+			// flag outside a room. Keep the preview, event identity and cursor.
+			if !directQuotes && m.QuotedMedia && m.Conversation.Type == "contact" {
+				m.QuotedMedia = false
+				page.Items[i].Data, err = json.Marshal(m)
+				if err != nil {
+					backendError(w, err)
+					return
+				}
 			}
 		}
 	}

@@ -26,7 +26,7 @@ func eligible(m model.Inbound) bool {
 	}
 	switch m.Conversation.Type {
 	case "contact":
-		return m.Conversation.ID == m.SenderID && len(m.NativeMentions) == 0 && !m.MentionsSelf && !m.MentionsAll
+		return m.Conversation.ID == m.SenderID && len(m.NativeMentions) == 0 && !m.MentionsSelf && !m.MentionsVerified && !m.MentionsAll
 	case "room":
 		if !model.ValidRoom(m.Conversation.ID) || !m.MentionsSelf || !m.MentionsVerified || m.MentionsAll ||
 			len(m.NativeMentions) == 0 || len(m.NativeMentions) > 512 {

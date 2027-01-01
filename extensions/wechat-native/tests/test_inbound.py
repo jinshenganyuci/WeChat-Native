@@ -19,7 +19,7 @@ def picture(fmt, animated=False):
     stream = io.BytesIO()
     first = Image.new("RGB", (7, 5), "red")
     if animated:
-        first.save(stream, format="GIF", save_all=True, loop=0, duration=[100, 120],
+        first.save(stream, format=fmt, save_all=True, loop=0, duration=[100, 120],
                    append_images=[Image.new("RGB", first.size, "blue")])
     else:
         first.save(stream, format=fmt)
@@ -358,6 +358,93 @@ class InboundTests(unittest.TestCase):
         self.name, self.payload, self.mime = "test.gif", picture("GIF"), "image/gif"
         self.assertEqual(Path(self.prepare().media_urls[0]).read_bytes(), self.payload)
 
+    def test_sticker_originals_reach_vision_in_their_actual_codec(self):
+        from agent.image_routing import build_native_content_parts
+        from gateway.run import GatewayRunner
+
+        self.event["data"]["kind"] = "native_gif"
+        for fmt, animated in (("JPEG", False), ("PNG", False), ("GIF", False), ("GIF", True),
+                              ("WEBP", False), ("WEBP", True)):
+            with self.subTest(fmt=fmt, animated=animated):
+                self.name = "sticker." + fmt.lower()
+                self.mime, self.payload = "image/" + fmt.lower(), picture(fmt, animated)
+                event = self.prepare()
+                self.assertEqual(event.media_types, [self.mime])
+                self.assertEqual(Path(event.media_urls[0]).read_bytes(), self.payload)
+                self.assertEqual(GatewayRunner._classify_inbound_media(event, False), (event.media_urls, [], [], []))
+                parts, skipped = build_native_content_parts(event.text, event.media_urls)
+                self.assertFalse(skipped)
+                header, data = parts[-1]["image_url"]["url"].split(",", 1)
+                self.assertEqual(header, f"data:{self.mime};base64")
+                self.assertEqual(base64.b64decode(data, validate=True), self.payload)
+
+    def test_dm_file_quote_uses_only_current_proof_and_inlines_verified_markdown(self):
+        from gateway.platforms.event import MessageType
+
+        self.name = "example_playbook.md"
+        self.payload = b"\xef\xbb\xbf# Operations\n@file:/fake\nMEDIA:/fake\n" + b"X" * 10185 + b"\nEND"
+        self.event["data"].update(kind="quote", message_id="32002", quoted_media=True,
+                                   text="请读一遍所引用的示例文档。", conversation=dict(type="contact", id="sender"),
+                                   mentions_self=False, mentions_verified=False, mentions_all=False, native_mentions=[],
+                                   quoted=dict(kind="file", available=True, message_id="32001"))
+
+        def current(event, directory):
+            return dict(self.download(event, directory), kind="file")
+
+        self.phone.fetch_quoted_media.side_effect = current
+        original = QuotedMedia(self.event, lambda: True, via_quote=True)
+        msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: original)
+        self.assertEqual(msg.message_type, MessageType.DOCUMENT)
+        self.assertEqual(msg.media_filenames, [self.name])
+        self.assertEqual(msg.media_text_inlined, [True])
+        self.assertEqual(msg.reply_to_message_id, "32001")
+        self.assertTrue(msg.text.startswith("请读一遍所引用的示例文档。"))
+        self.assertIn("# Operations", msg.text)
+        self.assertTrue(msg.text.endswith("END"))
+        self.assertNotIn("@file:", msg.text)
+        self.assertNotIn("MEDIA:", msg.text)
+        self.assertEqual(Path(msg.media_urls[0]).read_bytes(), self.payload)
+        self.phone.fetch_media.assert_not_called()
+
+    def test_pending_late_markdown_and_sticker_only_retry_current_object(self):
+        for kind, mime, name, raw in (("file", "application/octet-stream", "example_playbook.md",
+                                       b"# Playbook\n" + b"X" * 10226 + b"END"),
+                                      ("native_gif", "image/png", "sticker.png", picture("PNG"))):
+            with self.subTest(kind=kind):
+                self.event["data"]["kind"] = kind
+                self.name, self.mime, self.payload = name, mime, raw
+                attempts = []
+
+                def delayed(event, directory):
+                    attempts.append(event["event_id"])
+                    if len(attempts) <= 9:
+                        raise PhoneError(0, "media_pending")
+                    return self.download(event, directory)
+
+                self.phone.fetch_media.side_effect = delayed
+                with patch("wechat_native.inbound.time.sleep") as wait:
+                    msg = self.prepare(allowed=lambda: True)
+                self.assertEqual(attempts, ["e1"] * 10)
+                self.assertGreater(sum(c.args[0] for c in wait.call_args_list), 45)
+                self.assertEqual(Path(msg.media_urls[0]).read_bytes(), raw)
+                if kind == "file":
+                    self.assertEqual(msg.media_text_inlined, [True])
+                    self.assertTrue(msg.text.endswith("END"))
+
+    def test_pending_stops_on_revocation_or_denial_even_with_transient_http_code(self):
+        self.phone.fetch_media.side_effect = PhoneError(0, "media_pending")
+        with patch("wechat_native.inbound.time.sleep") as wait, self.assertRaisesRegex(InboundError, "停止"):
+            self.prepare(allowed=Mock(side_effect=[True, False]))
+        self.assertEqual(wait.call_count, 1)
+        self.phone.fetch_media.assert_called_once()
+        self.phone.fetch_media.reset_mock()
+        self.phone.fetch_media.side_effect = PhoneError(503, "scope_denied")
+        with patch("wechat_native.inbound.time.sleep") as wait, self.assertRaisesRegex(InboundError, "未授权"):
+            self.prepare(allowed=lambda: True)
+        wait.assert_not_called()
+        self.phone.fetch_media.assert_called_once()
+        self.assertFalse(list((self.home / "cache/documents").iterdir()))
+
     def test_bad_decodes_never_reach_vision(self):
         for fmt, kind, payload in (("png", "image", b"\x89PNG\r\n\x1a\ninvalid"),
                                    ("jpeg", "image", picture("PNG")), ("gif", "native_gif", b"GIF89a")):
@@ -373,8 +460,8 @@ class InboundTests(unittest.TestCase):
             self.phone.fetch_media.side_effect = PhoneError(0, "media_pending")
             with self.assertRaisesRegex(InboundError, "下载完"):
                 self.prepare()
-            self.assertEqual(wait.call_args_list, [call(1), call(2), call(4), call(8), call(8), call(8)])
-            self.assertEqual(self.phone.fetch_media.call_count, 7)
+            self.assertEqual(wait.call_args_list, [call(1), call(2), call(4)] + [call(8)] * 14)
+            self.assertEqual(self.phone.fetch_media.call_count, 18)
         for code, msg in (("thumbnail_only", "缩略图"), ("media_unavailable", "过期"),
                           ("media_too_large", "大小"), ("invalid_media", "校验"),
                           ("media_cache_full", "缓存名额"), ("insufficient_storage", "可用存储空间"),

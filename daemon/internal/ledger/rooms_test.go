@@ -171,7 +171,7 @@ func TestRoomMediaRecheckAndRevocation(t *testing.T) {
 			claim = s.ClaimTranscript
 		}
 		m, start, err := claim(native, b, id.EventID)
-		if err != nil || !m.RoomGrant || m.LocalID != items[i].LocalID || start != (m.Kind != "native_gif") || m.QuotedMedia != (i >= 2) {
+		if err != nil || !m.RoomGrant || m.LocalID != items[i].LocalID || !start || m.QuotedMedia != (i >= 2) {
 			t.Fatal("invalid native request", m, start, err)
 		}
 		if _, again, err := claim(native, b, id.EventID); err != nil || again {

@@ -61,8 +61,6 @@ func (s *Store) claimFetch(client string, b model.Binding, eventID string, trans
 		if transcript {
 			query = `UPDATE incoming SET transcript_claimed=1
 				WHERE client=? AND epoch=? AND event_id=? AND transcript_claimed=0`
-		} else if m.Kind != "image" && m.Kind != "file" && m.Kind != "video" {
-			return downloadClaim{message: m}, nil
 		}
 		res, err := tx.Exec(query, client, b.Epoch, eventID)
 		if err != nil {
@@ -100,12 +98,12 @@ func inboundMedia(tx *sql.Tx, now time.Time, client string, b model.Binding, eve
 	return model.Inbound{}, model.ErrNotFound
 }
 
-// A native mention on the outer group quote is required even for the owner.
-// The adapter will re-read that exact quote and same-room original before any
-// file access. A quoted message ID is never accepted from a remote client.
+// eligible requires a matching private sender or an authenticated native group
+// mention. A no-mention owner quote refers to an OUTGOING row, never an incoming
+// attachment. The adapter re-reads the exact quote and earlier incoming row in
+// that conversation. A quoted message ID alone is not a lookup credential.
 func quotedMediaKind(m model.Inbound) string {
-	if m.Kind != "quote" || m.Conversation.Type != "room" || !m.MentionsSelf || !m.MentionsVerified ||
-		m.OwnerBotQuote != "" || !eligible(m) || !nativeMessageID(m.MessageID) ||
+	if m.Kind != "quote" || m.OwnerBotQuote != "" || !eligible(m) || !nativeMessageID(m.MessageID) ||
 		!validQuote(m.Quoted) || !m.Quoted.Available || m.Quoted.MessageID == m.MessageID {
 		return ""
 	}

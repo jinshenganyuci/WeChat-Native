@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -118,7 +119,7 @@ func (l *captureLab) start(t *testing.T, ctx context.Context, w io.Writer) (stri
 		r.SenderID != "alice" || r.Target != "alice" || len(r.ID) != 32 || r.ID == l.event {
 		t.Fatal("fetch did not resolve native event")
 	}
-	if r.StartDownload == nil || *r.StartDownload != (!l.asked && l.kind != "native_gif") {
+	if r.StartDownload == nil || *r.StartDownload != !l.asked {
 		t.Fatal("wrong native download permission")
 	}
 	l.asked = true
@@ -199,6 +200,15 @@ func TestFetchBinaryMedia(t *testing.T) {
 }
 
 func TestFetchQuotedRoomFileFromTheOuterEvent(t *testing.T) {
+	fetchQuotedFile(t, true)
+}
+
+func TestFetchQuotedPrivateFileFromTheOuterEvent(t *testing.T) {
+	fetchQuotedFile(t, false)
+}
+
+func fetchQuotedFile(t *testing.T, room bool) {
+	t.Helper()
 	l := startIPC(t, t.TempDir())
 	c := l.pair(t)
 	hello := message{Op: "hello", Account: strings.Repeat("a", 64), UID: 99910355, Build: 3240,
@@ -223,6 +233,10 @@ func TestFetchQuotedRoomFileFromTheOuterEvent(t *testing.T) {
 		SenderID: "alice", Text: "整理一下这份文件", Conversation: model.Target{Type: "room", ID: "123@chatroom"},
 		NativeMentions: []string{"wxid_bot"}, MentionsSelf: true, MentionsVerified: true, QuotedMedia: true,
 		Quoted: &model.Quoted{MessageID: "501", Kind: "file", Available: true}}
+	if !room {
+		q.Conversation = model.Target{Type: "contact", ID: q.SenderID}
+		q.NativeMentions, q.MentionsSelf, q.MentionsVerified = nil, false, false
+	}
 	in := hookCommand(b, "incoming", "")
 	in.Items, _ = json.Marshal([]model.Inbound{q})
 	in.After = &q.LocalID
@@ -352,6 +366,53 @@ func TestPartialFetchDoesNotBlockQueuedSend(t *testing.T) {
 	}
 	if prep := exchange(t, l.c, hookCommand(l.b, "poll", ""), "prepare"); prep.ID != a.ActionID {
 		t.Fatal("queued send did not resume")
+	}
+}
+
+func TestStickerFetchMayBecomeReadyWithoutIssuingAnotherDownload(t *testing.T) {
+	l := newCapture(t, "native_gif")
+	directions := 0
+	for _, c := range l.Capabilities() {
+		if c.Name != "native_gif" {
+			continue
+		}
+		want := []string{"image/gif"}
+		if c.Direction == "receive" {
+			want = append(want, "image/png", "image/jpeg", "image/webp")
+		}
+		if !c.Enabled || !slices.Equal(c.MIMETypes, want) {
+			t.Fatal("incorrect sticker capability", c)
+		}
+		directions++
+	}
+	if directions != 2 {
+		t.Fatal("missing sticker send or receive capability")
+	}
+	ctx := context.Background()
+	id, done := l.start(t, ctx, io.Discard)
+	pending := hookCommand(l.b, "attachment", id)
+	pending.State = "pending"
+	exchange(t, l.c, pending, "recorded")
+	if got := <-done; got.err != nil || got.file.State != "pending" {
+		t.Fatal("sticker load should be polled", got)
+	}
+	var dst bytes.Buffer
+	id, done = l.start(t, ctx, &dst)
+	data, err := hex.DecodeString("524946461e000000574542505650384c110000002f0240000007508f7217afff8188e87f0000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := fileHeader(l.b, id, len(data))
+	header.Filename, header.MIME = "表情.webp", "image/webp"
+	exchange(t, l.c, header, "recorded")
+	l.piece(t, id, 0, data, "recorded")
+	finish := hookCommand(l.b, "finish", id)
+	sum := sha256.Sum256(data)
+	finish.SHA256 = hex.EncodeToString(sum[:])
+	exchange(t, l.c, finish, "recorded")
+	if got := <-done; got.err != nil || got.file.State != "ready" || got.file.Kind != "native_gif" ||
+		got.file.MIME != header.MIME || !bytes.Equal(dst.Bytes(), data) {
+		t.Fatal("lost sticker after native load", got)
 	}
 }
 

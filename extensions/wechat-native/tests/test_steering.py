@@ -57,6 +57,30 @@ class SteeringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.offer(msg))
         self.assertIsNone(self.agent._drain_pending_steer())
 
+    async def test_steer_only_complete_inline_file_without_local_path(self):
+        msg = self.phone.message("alice", "file")
+        msg["data"]["kind"] = "file"
+        fields = dict(text="report contents", media_urls=["/secret/cache/path.md"],
+                      media_text_inlined=[False], media_filenames=["report.md"])
+        self.assertIsNone(await self.offer(msg, fields))
+        self.assertIsNone(self.agent._drain_pending_steer())
+        fields["media_text_inlined"] = [True]
+        self.assertIsNotNone(await self.offer(msg, fields))
+        text = self.agent._drain_pending_steer()
+        self.assertIn("report.md", text)
+        self.assertIn("report contents", text)
+        self.assertNotIn("/secret/", text)
+        self.window.close()
+
+    async def test_pair_grant_must_remain_current_during_steer(self):
+        event = self.phone.message("alice", "caption")
+        other = self.phone.message("alice", "file")
+        other["data"]["kind"] = "file"
+        result, _ = await self.window.offer(event, self.service.route(event), {"text": "private"},
+                                            (other, "lease.revoked"))
+        self.assertIsNone(result)
+        self.assertIsNone(self.agent._drain_pending_steer())
+
     async def test_buffered_and_returned_steers_are_available_for_followup_exactly_once(self):
         a = await self.offer(self.phone.message("alice", "one"))
         text = self.agent._drain_pending_steer()

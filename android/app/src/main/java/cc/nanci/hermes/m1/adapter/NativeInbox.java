@@ -49,6 +49,28 @@ public final class NativeInbox {
 
     private NativeInbox() {}
 
+    static boolean appType(long type) {
+        return type > 0 && type <= Integer.MAX_VALUE && (type & 0xffff) == 49;
+    }
+
+    // The message table can lead the indexed native message or its file metadata.
+    // Re-read an unsettled page on the next poll, without blocking the worker or
+    // advancing the cursor past the row. One retry per page, even if many shared
+    // links are malformed. No payloads or approvals survive between scans.
+    static final class PageRetry {
+        private long through;
+        private String account;
+
+        synchronized boolean defer(String self, long local, long last) {
+            if (self.equals(account) && local <= through) return false;
+            account = self;
+            through = last;
+            return true;
+        }
+    }
+
+    private static final PageRetry FILE_RETRY = new PageRetry();
+
     // The two namespaces stay disjoint. In particular, never turn a room
     // membership into a private sender grant or coerce JSON numbers to IDs.
     public static Set<String> grants(int count, IntFunction<Object> value, boolean room) throws IOException {
@@ -104,20 +126,40 @@ public final class NativeInbox {
                     });
             Map<String, Boolean> friends = new HashMap<>();
             int used = 0;
+            Header only = null;
             for (Header h : headers) {
                 if (h.local <= checkpoint) throw new IOException("inbox_order");
+                // A private incoming file may not have a server id yet. Never
+                // synthesize one or request a body from an unaddressed room.
+                boolean retry = h.waitingForServer(self, people);
+                JSONObject event = null;
                 if (h.admitted(loader, self, people, friends)) {
                     String kind = h.kind();
-                    if (kind == null) kind = IncomingMedia.classify(loader, self, h);
-                    JSONObject event = supported(kind, phase2, voiceText) ? read(loader, self, h, kind) : null;
-                    if (event != null && "quote".equals(kind)) event = quote(loader, self, h, event);
-                    if (event != null) {
-                        int length = event.toString().getBytes(StandardCharsets.UTF_8).length + 1;
-                        if (length > MAX_BYTES) throw new IOException("inbox_size");
-                        if (used + length > MAX_BYTES) break; // Retry this row in the next batch.
-                        used += length;
-                        items.put(event);
+                    if (kind == null || "file".equals(kind)) {
+                        IncomingMedia.Classification candidate = IncomingMedia.classify(loader, self, h);
+                        retry = candidate.incomplete();
+                        kind = candidate.kind();
                     }
+                    event = supported(kind, phase2, voiceText) ? read(loader, self, h, kind) : null;
+                    if (event != null && "quote".equals(kind)) event = quote(loader, self, h, event);
+                }
+                if (retry && FILE_RETRY.defer(self, h.local, headers.get(headers.size() - 1).local)) {
+                    // A PC upload may be preceded in local-id order by its
+                    // caption. Keep just this single-sender text batch together.
+                    if (only != null && only.chat.equals(h.chat) && only.sender.equals(h.sender)) {
+                        items = new JSONArray();
+                        checkpoint = after;
+                    }
+                    break;
+                }
+                if (event != null) {
+                    int length = event.toString().getBytes(StandardCharsets.UTF_8).length + 1;
+                    if (length > MAX_BYTES) throw new IOException("inbox_size");
+                    if (used + length > MAX_BYTES) break; // Retry this row in the next batch.
+                    used += length;
+                    only = h.type == 1 && (items.length() == 0 || (only != null && only.chat.equals(h.chat)
+                            && only.sender.equals(h.sender))) ? h : null;
+                    items.put(event);
                 }
                 checkpoint = h.local;
                 if (items.length() == MAX_ITEMS) break;
@@ -207,14 +249,12 @@ public final class NativeInbox {
                 });
     }
 
-    /**
-     * Resolve the quoted incoming row's real room sender from the exact native
-     * row. Display names and sender fields embedded in the quote payload are
-     * deliberately ignored.
-     */
+    /** The exact incoming row, never the quote card, supplies the room prefix
+     * or (for a DM) the sole other participant. */
     static Header quotedSource(ClassLoader loader, String self, String chat, long local, long server,
                                long type) throws Exception {
-        if (!NativeTarget.room(chat) || local <= 0 || server <= 0 || type <= 0) return null;
+        if (!(NativeTarget.room(chat) || NativeDirectory.personal(chat, self))
+                || local <= 0 || server <= 0 || type <= 0) return null;
         return CurrentStore.read(loader, self, QUOTED,
                 new String[]{Long.toString(local), Long.toString(server), chat, Long.toString(type)},
                 rows -> quotedHeader(rows, self, chat, local, server, type));
@@ -224,7 +264,7 @@ public final class NativeInbox {
                                long type) throws Exception {
         if (!rows.next() || rows.number(0) != local || rows.number(1) != server
                 || !chat.equals(rows.text(2)) || rows.number(3) != type) return null;
-        String sender = rows.text(4);
+        String sender = NativeTarget.room(chat) ? rows.text(4) : chat;
         if (!NativeDirectory.personal(sender, self)) return null;
         Header source = new Header(local, server, chat, type, sender, rows.number(5), null);
         return rows.next() ? null : source;
@@ -264,8 +304,13 @@ public final class NativeInbox {
         }
 
         boolean candidate(String self, Set<String> people) {
-            return local > 0 && server > 0 && (kind() != null || type == 47 || type == 49)
+            return local > 0 && server > 0 && (kind() != null || appType(type))
                     && NativeDirectory.personal(sender, self) && (roomGrant || people.contains(sender));
+        }
+
+        boolean waitingForServer(String self, Set<String> people) {
+            return local > 0 && server == 0 && !room && (type == 49 || "file".equals(kind()))
+                    && NativeDirectory.personal(sender, self) && people.contains(sender);
         }
 
         // The native incoming row identifies this sender in this room. Do not
@@ -285,9 +330,10 @@ public final class NativeInbox {
             if (type == 34) return "voice";
             if (type == 43 || type == 62) return "video";
             if (type == APP_QUOTE) return "quote";
-            // Generic sticker (47) and link/share (49) are ambiguous. Do not
-            // claim they carry an animation or a downloadable attachment.
-            if (type == 0x100031) return "native_gif";
+            // native_gif is the sticker wire kind. A 47 row is already a sticker
+            // even when its emoji cache entry has not been populated yet. Its
+            // real MIME is determined only by an authorized attachment fetch.
+            if (type == 47 || type == 0x100031) return "native_gif";
             if (type == 0x41000031) return "file";
             return null;
         }

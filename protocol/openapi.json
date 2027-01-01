@@ -662,9 +662,12 @@
           },
           {
             "$ref": "#/components/parameters/RoomGrants"
+          },
+          {
+            "$ref": "#/components/parameters/DirectQuotes"
           }
         ],
-        "description": "M2 产生 action.changed。M3 的独立客户端还可收到 message 和 message.revoked。事件按客户端和当前绑定隔离，从 after=0 或本地持久位置恢复。GET 和 SSE 均不确认消费。",
+        "description": "M2 产生 action.changed。M3 的独立客户端还可收到 message 和 message.revoked。事件按客户端和当前绑定隔离，从 after=0 或本地持久位置恢复。GET 和 SSE 均不确认消费。 客户端通过 X-WeChat-Direct-Quotes: 1 声明支持私聊引用取件。缺失、重复或值无效时，仅隐藏私聊事件的 quoted_media 标记，保留引用摘要、事件身份和游标。此声明不替代群授权协商。",
         "x-m2": "handler",
         "x-m3": "handler",
         "x-m4": "handler",
@@ -1867,7 +1870,7 @@
       "post": {
         "operationId": "resolveEventMedia",
         "summary": "按已授权入站事件取件，返回状态或只读媒体引用",
-        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。使用手机入账七天内仍获授权的原始媒体事件，或带 quoted_media=true 的群引用事件。后者用当前引用事件的外层 event_id 取同群更早的入站原件，可取图片、动图、文件或视频，响应 kind 对应 quoted.kind。原件无需单独入账。不得提交 quoted.message_id、预览、路径或发送者。撤权、事件过期、未知事件、语音或缺少受信来源均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。",
+        "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。使用手机入账七天内仍获授权的原始媒体事件，或带 quoted_media=true 的引用事件。后者用当前引用事件的外层 event_id 取同一会话更早的入站原件。私聊要求原件与引用的发件人相同，群聊要求当前引用有已核实的原生 @。可取图片、表情、文件或视频，响应 kind 对应 quoted.kind。原件无需单独入账。不得提交 quoted.message_id、预览、路径或发送者。撤权、事件过期、未知事件、语音或缺少受信来源均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。",
         "x-quoted-media": {
           "since": "0.14.0",
           "peer-requires": [
@@ -1878,8 +1881,12 @@
           ],
           "event-flag": "data.quoted_media",
           "lookup": "outer_quote_event_id",
-          "source": "earlier_incoming_same_room",
-          "requires-original-event": false
+          "source": {
+            "room": "earlier_incoming_same_room",
+            "contact": "earlier_incoming_same_contact_same_sender"
+          },
+          "requires-original-event": false,
+          "direct-client-header": "X-WeChat-Direct-Quotes"
         },
         "x-required-scope": "media.read",
         "x-required-client": "wechat-native",
@@ -2669,6 +2676,16 @@
         "schema": {
           "$ref": "#/components/schemas/EventId"
         }
+      },
+      "DirectQuotes": {
+        "name": "X-WeChat-Direct-Quotes",
+        "in": "header",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "const": "1"
+        },
+        "description": "仅用于事件分页的兼容协商，不授予访问权。旧客户端未声明支持时仍能收到私聊引用消息。"
       }
     },
     "responses": {
@@ -3575,6 +3592,53 @@
                 "mime_types": false
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "native_gif"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "send",
+                    "receive"
+                  ]
+                },
+                "mime_types": {
+                  "minItems": 1
+                }
+              },
+              "if": {
+                "properties": {
+                  "direction": {
+                    "const": "receive"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "mime_types": {
+                    "items": {
+                      "$ref": "#/components/schemas/InboundStickerMime"
+                    }
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "mime_types": {
+                    "items": {
+                      "const": "image/gif"
+                    }
+                  }
+                }
+              }
+            }
           }
         ]
       },
@@ -4280,7 +4344,7 @@
           "quoted_media": {
             "type": "boolean",
             "const": true,
-            "description": "仅由支持本功能的手机守护进程和 Hook 对原生 @ 机器人的群引用事件核实后提供。缺省时不能用该引用事件直接取原件。"
+            "description": "由守护进程和 Hook 核实更早的入站原件。群聊仅限原生 @ 分身的引用，私聊仅限同一发件人在同一会话内的引用。缺省时不能凭该事件直接取件。"
           },
           "quoted": {
             "$ref": "#/components/schemas/QuotedMessage"
@@ -4313,12 +4377,12 @@
               "conversation": {
                 "properties": {
                   "type": {
-                    "const": "room"
+                    "enum": [
+                      "room",
+                      "contact"
+                    ]
                   }
                 }
-              },
-              "mentions_self": {
-                "const": true
               },
               "quoted": {
                 "properties": {
@@ -4335,6 +4399,11 @@
                   }
                 }
               }
+            },
+            "not": {
+              "required": [
+                "owner_bot_quote"
+              ]
             }
           }
         },
@@ -5165,7 +5234,7 @@
             },
             "allOf": [
               {
-                "$ref": "#/components/schemas/MediaFormat"
+                "$ref": "#/components/schemas/EventMediaFormat"
               }
             ],
             "description": "按原始文件下载，并核对收到的完整长度和 SHA-256。仅对来源事件有效，不能用作上传 ID 或发送附件。"
@@ -5935,6 +6004,35 @@
           }
         ],
         "description": "新客户端提供完整管理员签名。微信来源还提供原始事件 ID。旧客户端仅可使用真实的本人私聊事件。"
+      },
+      "InboundStickerMime": {
+        "type": "string",
+        "enum": [
+          "image/gif",
+          "image/png",
+          "image/jpeg",
+          "image/webp"
+        ]
+      },
+      "EventMediaFormat": {
+        "description": "入站 native_gif 表示微信表情，按完整原件的实际格式返回 MIME。上传和发送原生 GIF 仍只接受 image/gif。",
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "native_gif"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "mime_type": {
+              "$ref": "#/components/schemas/InboundStickerMime"
+            }
+          }
+        },
+        "else": {
+          "$ref": "#/components/schemas/MediaFormat"
+        }
       }
     }
   },

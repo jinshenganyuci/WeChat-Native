@@ -137,19 +137,26 @@ def quoted_media_attested(data):
     ref = data.get("quoted")
     sender = data.get("sender_id")
     mentions = data.get("native_mentions")
-    return (data.get("quoted_media") is True and data.get("kind") == "quote"
-            and "owner_bot_quote" not in data
-            and isinstance(chat, dict) and chat.get("type") == "room"
-            and isinstance(chat.get("id"), str)
-            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", chat["id"]) is not None
+    if (data.get("quoted_media") is not True or data.get("kind") != "quote"
+            or data.get("direction") != "incoming" or "owner_bot_quote" in data
+            or not _person(sender) or data.get("mentions_all") is not False
+            or not isinstance(chat, dict) or not isinstance(ref, dict)
+            or ref.get("available") is not True or not isinstance(ref.get("kind"), str)
+            or ref["kind"] not in OUTBOUND_MEDIA_KINDS
+            or not _native_message_id(ref.get("message_id")) or not _native_message_id(data.get("message_id"))
+            or ref["message_id"] == data["message_id"]):
+        return False
+    # The current quote event is the only lookup credential. The phone
+    # verifies the actual original, its conversation and sender locally.
+    if chat == {"type": "contact", "id": sender}:
+        return ("room_grant" not in data and mentions == []
+                and data.get("mentions_self") is False and data.get("mentions_verified") is False)
+    return (chat.get("type") == "room" and isinstance(chat.get("id"), str)
+            and _ROOM.fullmatch(chat["id"]) is not None
             and data.get("mentions_self") is True and data.get("mentions_verified") is True
-            and data.get("mentions_all") is False and _person(sender)
             and isinstance(mentions, list) and 1 <= len(mentions) <= 512
             and all(_person(x) for x in mentions) and len(set(mentions)) == len(mentions)
-            and mentions != [sender] and isinstance(ref, dict) and ref.get("available") is True
-            and isinstance(ref.get("kind"), str) and ref["kind"] in OUTBOUND_MEDIA_KINDS
-            and _native_message_id(ref.get("message_id")) and _native_message_id(data.get("message_id"))
-            and ref["message_id"] != data["message_id"])
+            and mentions != [sender])
 
 
 def owner_bot_quote(data):

@@ -12,6 +12,7 @@ FAVORITE_QUERY = "/favorites/query"
 FAVORITE_ADD = "/favorites"
 M4_MEDIA = {"image", "native_gif", "file"}
 PHASE2_MEDIA = {"video"}
+STICKER_TYPES = {"image/gif", "image/png", "image/jpeg", "image/webp"}
 MAX_MEDIA_BYTES = (1 << 31) - 1
 EVENT_WINDOW_SECONDS = 7 * 24 * 60 * 60
 
@@ -185,6 +186,8 @@ def check_m3(doc):
             and group["mentions_verified"]["const"] is True and group["mentions_self"]["const"] is True
             and group["mentions_all"]["const"] is False and group["native_mentions"]["minItems"] == 1
             and room_rule["else"]["properties"]["native_mentions"]["maxItems"] == 0
+            and all(room_rule["else"]["properties"][k]["const"] is False
+                    for k in ("mentions_verified", "mentions_self", "mentions_all"))
             and mention["not"] == {"required": ["owner_bot_quote"]}
             and room_rule["else"]["not"] == {"required": ["owner_bot_quote"]}
             and bot_quote["required"] == ["owner_bot_quote"]
@@ -300,9 +303,7 @@ def check_m4(doc):
     require(re.fullmatch(digest, "a" * 64) and not re.fullmatch(digest, "a" * 63), "full SHA-256")
     for schema in (ready, schemas["UploadRequest"], schemas["Media"]):
         fields = schema["properties"]
-        require(resolve(doc, fields["bytes"])["minimum"] == 1
-                and any(resolve(doc, item) == schemas["MediaFormat"] for item in schema["allOf"]),
-                "bounded media and matching MIME")
+        require(resolve(doc, fields["bytes"])["minimum"] == 1, "positive media length")
         name = resolve(doc, fields["filename"])
         require(name["x-max-utf8-bytes"] == 255 and re.fullmatch(name["pattern"], "中文 #1 (草稿).pdf")
                 and not re.fullmatch(name["pattern"], "../escape"), "safe original basename")
@@ -336,7 +337,15 @@ def check_phase2_media(doc):
                 and resolve(doc, fields["bytes"])["maximum"] == MAX_MEDIA_BYTES
                 and "duration_ms" not in fields, "media size envelope and derived duration")
         rules = [resolve(doc, item) for item in schema["allOf"]]
-        require(rules == [schemas["MediaFormat"]], "apply current media formats only")
+        expected = "EventMediaFormat" if schema is incoming else "MediaFormat"
+        require(rules == [schemas[expected]], "distinct receive and upload media formats")
+    event_format = schemas["EventMediaFormat"]
+    sticker = schemas["InboundStickerMime"]
+    require(event_format["if"] == {"properties": {"kind": {"const": "native_gif"}}}
+            and resolve(doc, event_format["then"]["properties"]["mime_type"]) is sticker
+            and sticker["type"] == "string" and set(sticker["enum"]) == STICKER_TYPES
+            and resolve(doc, event_format["else"]) is schemas["MediaFormat"],
+            "only received stickers expand the MIME list")
     branches = schemas["MediaFormat"]["oneOf"]
     formats = {s["properties"]["kind"]["const"]: s for s in branches}
     require(formats.keys() == kinds and len(branches) == len(kinds)
@@ -415,25 +424,37 @@ def check_phase2_quote(doc):
             and unavailable["then"]["properties"]["kind"]["const"] == "unknown"
             and set(opaque["if"]["properties"]["kind"]["not"]["enum"]) == {"text", "quote"}
             and opaque["then"]["not"]["required"] == ["text"], "redact unavailable or media quote body")
-    # A room with mentions_self=true can only take the native mention branch
-    # validated in check_m3. The preview itself remains display-only.
+    # Excluding owner_bot_quote leaves only the real mention branch in a room.
+    # check_m3 also requires a private event to have no mention fields set.
     marker = message["properties"]["quoted_media"]
-    media = message["dependentSchemas"]["quoted_media"]["properties"]
+    evidence = message["dependentSchemas"]["quoted_media"]
+    media = evidence["properties"]
     original = media["quoted"]["properties"]
     require(marker["type"] == "boolean" and marker["const"] is True
             and "quoted_media" not in message["required"]
             and media["kind"]["const"] == "quote" and media["message_id"]["pattern"] == id_pattern
-            and media["conversation"]["properties"]["type"]["const"] == "room"
-            and media["mentions_self"]["const"] is True
+            and set(media["conversation"]["properties"]["type"]["enum"]) == {"room", "contact"}
+            and "mentions_self" not in media
+            and evidence["not"] == {"required": ["owner_bot_quote"]}
             and original["available"]["const"] is True
             and set(original["kind"]["enum"]) == M4_MEDIA | PHASE2_MEDIA,
-            "only verified native room mentions with available media may carry quoted_media")
+            "only native room mentions or same-contact quotes can reference incoming media")
     route = doc["paths"][EVENT_MEDIA]["post"]["x-quoted-media"]
     require(route["since"] == "0.14.0"
             and set(route["peer-requires"]) == {"m3", "m4", "phase2", "quoted_media"}
             and route["event-flag"] == "data.quoted_media" and route["lookup"] == "outer_quote_event_id"
-            and route["source"] == "earlier_incoming_same_room" and route["requires-original-event"] is False,
+            and route["source"] == {"room": "earlier_incoming_same_room",
+                                    "contact": "earlier_incoming_same_contact_same_sender"}
+            and route["requires-original-event"] is False,
             "quoted media uses only the current outer event and a verified earlier incoming row")
+    header = doc["components"]["parameters"]["DirectQuotes"]
+    users = [(path, method) for path, ops in doc["paths"].items() for method, op in ops.items()
+             for param in op.get("parameters", []) if resolve(doc, param) is header]
+    require(users == [("/events", "get")]
+            and route["direct-client-header"] == header["name"] == "X-WeChat-Direct-Quotes"
+            and header["in"] == "header" and header["required"] is False
+            and header["schema"] == {"type": "string", "const": "1"},
+            "only event pages negotiate the optional private quoted-media flag")
 
 
 def check_transcript(doc):
@@ -493,7 +514,7 @@ def check_m5(doc):
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
     send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron",
                  "owner_dm_direct", "owner_room_direct"}
-    require(names.keys() == directions.keys() | send_only | {"favorites_owner", "room_grants", "friend_requests"}
+    require(names.keys() == directions.keys() | send_only | {"favorites_owner", "room_grants", "friend_requests", "native_gif"}
             and names["friend_requests"] == names["favorites_owner"]
             and len(rules) == len(names)
             and all(names[k]["properties"] == {"direction": {"const": "send"},
@@ -504,8 +525,14 @@ def check_m5(doc):
             and all(names[k]["properties"] == {"direction": {"const": "receive"},
                                                "max_bytes": False, "mime_types": False}
                     for k in ("voice", "room_grants"))
-            and all(names[k]["properties"]["direction"]["enum"] == directions[k]
-                    for k in ("video", "quote")), "capability directions")
+            and all(names[k]["properties"]["direction"]["enum"] == ["send", "receive"]
+                    for k in ("video", "quote", "native_gif")), "capability directions")
+    sticker = names["native_gif"]
+    require(sticker["if"] == {"properties": {"direction": {"const": "receive"}}}
+            and resolve(doc, sticker["then"]["properties"]["mime_types"]["items"])
+                is doc["components"]["schemas"]["InboundStickerMime"]
+            and sticker["else"]["properties"]["mime_types"]["items"] == {"const": "image/gif"},
+            "receiving stickers never extends native GIF upload capabilities")
     video = names["video"]["properties"]
     require(capability["properties"]["max_bytes"]["maximum"] == MAX_MEDIA_BYTES
             and video["max_bytes"]["maximum"] == MAX_MEDIA_BYTES

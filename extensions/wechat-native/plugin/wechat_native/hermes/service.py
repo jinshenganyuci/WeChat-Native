@@ -141,6 +141,7 @@ class Service:
                         lambda event, token: self.receive(event, token, dispatch),
                         cleanup_media=self.spool.discard)
             pump.admit, pump.preflight = self.admit, self.access.preflight
+            pump.reply_pair = getattr(dispatch, "reply_pair", None)
             self.pump = pump
             try:
                 if rec:

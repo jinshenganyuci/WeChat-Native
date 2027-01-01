@@ -13,9 +13,13 @@ import secrets
 import stat
 import time
 import unicodedata
+from typing import TYPE_CHECKING
 
-from .phone import Phone, PhoneError, _action_id, _require
+from .phone_status import PhoneError, _action_id, _require
 from .private_file import prepare_private_file
+
+if TYPE_CHECKING:
+    from .phone import Phone
 
 _CHUNK = 1 << 20
 _READ = 128 << 10
@@ -25,8 +29,11 @@ _MAX_LENGTH = (1 << 31) - 1
 _MIME = {"file": ("application/octet-stream", "application/pdf", "text/plain"),
          "image": ("image/jpeg", "image/png"), "native_gif": ("image/gif",),
          "video": ("video/mp4",)}
+# Native sticker messages have one event kind, independent of the original
+# codec. Outgoing native GIF actions still require an actual GIF.
+_RECEIVE_MIME = {**_MIME, "native_gif": (*_MIME["native_gif"], *_MIME["image"], "image/webp")}
 _SUFFIX = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
-           "video/mp4": ".mp4"}
+           "image/webp": ".webp", "video/mp4": ".mp4"}
 _PROBE = 24  # MP4 extended header, major brand and version.
 _UNAVAILABLE = {"pending": "media_pending", "thumbnail": "thumbnail_only",
                 "unavailable": "media_unavailable", "too_large": "media_too_large"}
@@ -65,23 +72,27 @@ def _mp4(magic):
             and magic[start:start + 4] != b"qt  ")
 
 
-def _mime(kind, magic):
+def _mime(kind, magic, *, incoming=False):
     if kind == "file":
         return "application/octet-stream"
-    if kind == "image":
+    if kind == "image" or (kind == "native_gif" and incoming):
         if magic.startswith(b"\xff\xd8\xff"):
             return "image/jpeg"
         if magic.startswith(b"\x89PNG\r\n\x1a\n"):
             return "image/png"
     if kind == "native_gif" and magic.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
+    if (kind == "native_gif" and incoming and magic.startswith(b"RIFF") and magic[8:12] == b"WEBP"
+            and magic[12:16] in (b"VP8 ", b"VP8L", b"VP8X")):
+        return "image/webp"
     if kind == "video" and _mp4(magic):
         return "video/mp4"
     raise PhoneError(422, "invalid_media")
 
 
-def _reference(obj, kind):
-    _require(obj.get("kind") == kind and obj.get("mime_type") in _MIME[kind]
+def _reference(obj, kind, *, incoming=False):
+    allowed = _RECEIVE_MIME if incoming else _MIME
+    _require(obj.get("kind") == kind and obj.get("mime_type") in allowed[kind]
              and obj.get("quality") == "original"
              and isinstance(obj.get("media_id"), str) and re.fullmatch("m_[0-9a-f]{32}", obj["media_id"])
              and isinstance(obj.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", obj["sha256"]),
@@ -102,7 +113,10 @@ def _check_cancel(cancelled):
 
 
 def _transient(exc):
-    return exc.code == "transport" or exc.status in (500, 502, 503, 504)
+    # A service/proxy 5xx may be transient. Explicit permission, binding
+    # and media denials are final even if the status code is misleading.
+    return exc.code == "transport" or (exc.status in (500, 502, 503, 504)
+           and exc.code in ("http", "service_not_ready", "wechat_not_ready", "not_ready"))
 
 
 def _transfer(phone, source, size, upload_id, checkpoint, cancelled, declaration):
@@ -236,7 +250,7 @@ def _download(phone, obj, dest):
     _require(offset == size and actual.hexdigest() == digest, "invalid_media")
     if obj["kind"] != "file":
         dest.seek(0)
-        _require(_mime(obj["kind"], dest.read(_PROBE)) == obj["mime_type"], "invalid_media")
+        _require(_mime(obj["kind"], dest.read(_PROBE), incoming=True) == obj["mime_type"], "invalid_media")
 
 
 def _save(phone, obj, directory):
@@ -291,7 +305,7 @@ def fetch(phone: Phone, event, directory, *, quoted=False):
         if state in _UNAVAILABLE:
             raise PhoneError(0, _UNAVAILABLE[state])
         _require(state == "ready")
-        _reference(obj, kind)
+        _reference(obj, kind, incoming=True)
         # Apply the caller's download budget before anything reaches disk.
         try:
             phone.validate_media_size(obj["bytes"])

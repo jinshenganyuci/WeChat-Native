@@ -73,7 +73,7 @@ func TestQuotedMediaUsesOnlyTheAuthorizedOuterEvent(t *testing.T) {
 				t.Fatal("quoted media authorized a transcript", err)
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				if _, start, err := s.ClaimDownload(native, b, event.EventID); err != nil || start != (attempt == 0 && kind != "native_gif") {
+				if _, start, err := s.ClaimDownload(native, b, event.EventID); err != nil || start != (attempt == 0) {
 					t.Fatal("incorrect native download permission", attempt, start, err)
 				}
 			}
@@ -90,8 +90,46 @@ func TestQuotedMediaUsesOnlyTheAuthorizedOuterEvent(t *testing.T) {
 	}
 }
 
+func TestPrivateMediaAndFollowingTextPreserveSeparateIdentities(t *testing.T) {
+	for _, kind := range []string{"file", "image", "video", "native_gif"} {
+		t.Run(kind, func(t *testing.T) {
+			s, b, _ := setup(t)
+			grant(t, s, b, "friend")
+			gen := beginMediaInbox(t, s, b, 10)
+			original := mediaDM("401", 11, kind)
+			next := incomingDM("402", "friend")
+			next.LocalID, next.Text = 12, "请整理刚才的附件"
+			quote := mediaDM("403", 13, "quote")
+			quote.Text, quote.QuotedMedia = "附件呢？", true
+			quote.Quoted = &model.Quoted{MessageID: original.MessageID, Kind: kind, Available: true}
+			other := quote
+			other.MessageID, other.LocalID, other.Conversation.ID = "404", 14, "another"
+			if err := s.AcceptScannedInbox(b, 10, gen, 14, []model.Inbound{original, next, quote, other}, QuoteOwner{}, true); err != nil {
+				t.Fatal(err)
+			}
+			page, err := s.Events(native, b, 0, 8)
+			if err != nil || len(page.Items) != 3 || page.NextAfter != 3 {
+				t.Fatal("dropped event or accepted cross-chat quote", len(page.Items), err)
+			}
+			if err = s.Ack(native, b, 3); err != nil {
+				t.Fatal(err)
+			}
+			cannotRead(t, s, native, b, page.Items[1].EventID, model.ErrNotFound)
+			for i, expected := range map[int]model.Inbound{0: original, 2: quote} {
+				got, start, err := s.ClaimDownload(native, b, page.Items[i].EventID)
+				if err != nil || !start || got.LocalID != expected.LocalID || got.MessageID != expected.MessageID ||
+					got.Kind != kind || got.Conversation != original.Conversation || got.QuotedMedia != (i == 2) {
+					t.Fatal("lost immutable native identity", got, err)
+				}
+			}
+			grant(t, s, b)
+			cannotRead(t, s, native, b, page.Items[2].EventID, model.ErrNotFound)
+		})
+	}
+}
+
 func TestQuotedMediaProofCannotComeFromAnUnscopedImport(t *testing.T) {
-	for _, mode := range []string{"direct", "unscoped", "legacy", "missing-original-proof", "private", "unknown", "voice", "unmentioned-owner"} {
+	for _, mode := range []string{"direct", "unscoped", "legacy", "missing-original-proof", "private-legacy", "private-missing-proof", "unknown", "voice", "unmentioned-owner"} {
 		t.Run(mode, func(t *testing.T) {
 			s, b, _ := setup(t)
 			p := testDeliveryPolicy(s, b)
@@ -102,9 +140,10 @@ func TestQuotedMediaProofCannotComeFromAnUnscopedImport(t *testing.T) {
 			quote.LocalID, quote.Kind, quote.Text = 11, "quote", "请看这份原件"
 			quote.Quoted = &model.Quoted{MessageID: "315", Kind: "file", Available: true}
 			quote.QuotedMedia = true
-			if mode == "private" {
+			if mode == "private-legacy" || mode == "private-missing-proof" {
 				quote.Conversation = model.Target{Type: "contact", ID: "friend"}
 				quote.NativeMentions, quote.MentionsSelf, quote.MentionsVerified = nil, false, false
+				quote.QuotedMedia = mode == "private-legacy"
 			} else if mode == "unknown" {
 				quote.Quoted.Kind, quote.Quoted.Available = "unknown", false
 			} else if mode == "voice" {
@@ -123,7 +162,7 @@ func TestQuotedMediaProofCannotComeFromAnUnscopedImport(t *testing.T) {
 				err = s.AcceptInbox(b, 10, gen, 11, []model.Inbound{quote})
 			default:
 				scan := s.InboxOwner(b, []string{"friend"})
-				err = s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, scan, mode != "legacy")
+				err = s.AcceptScannedInbox(b, 10, gen, 11, []model.Inbound{quote}, scan, mode != "legacy" && mode != "private-legacy")
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -335,7 +374,10 @@ func TestDownloadClaimSingleIssuer(t *testing.T) {
 	if m, start, err := s.ClaimDownload(native, b, file); err != nil || !start || m.LocalID != 2 {
 		t.Fatal("independent file not granted", m, start, err)
 	}
-	// Read-only GIFs and interrupted prior downloads must not get a permit.
+	if m, start, err := s.ClaimDownload(native, b, p.Items[2].EventID); err != nil || !start || m.Kind != "native_gif" {
+		t.Fatal("uncached sticker not granted a native load", m, start, err)
+	}
+	// Interrupted prior downloads must not get a second permit.
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -319,9 +319,16 @@ def news_turn(choice, messages, tools, case, cursors, media):
 
 
 def fixtures(home):
+    from PIL import Image
     from test_inbound import picture
 
     images = home / "cache/images"
+    sticker = io.BytesIO()
+    Image.new("RGB", (23, 19), "green").save(sticker, "PNG")
+    # Unique first and last lines catch previews and silent truncation. Never
+    # copy the operator's document or use a live skill directory as a fixture.
+    tail = b"\nPLAYBOOK_END_4097"
+    playbook = (b"# PLAYBOOK_START_4097\n" + b"- Check the synthetic fixture.\n" * 350)[:10240 - len(tail)] + tail
     with tempfile.TemporaryDirectory() as raw:
         mp4, wav = (Path(raw) / name for name in ("sample.mp4", "tone.wav"))
         ffmpeg = [shutil.which("ffmpeg") or "/usr/local/bin/ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -340,6 +347,9 @@ def fixtures(home):
         "jpeg": Attachment(images / "示例 1.jpg", "image", "image/jpeg", picture("JPEG")),
         "png": Attachment(images / "示例 2.png", "image", "image/png", picture("PNG")),
         "gif": Attachment(home / "cache/scratch/x-gif.aB34567Z/动画 #3.gif", "native_gif", "image/gif", picture("GIF", True)),
+        "sticker": Attachment(images / "静态贴纸.png", "native_gif", "image/png", sticker.getvalue()),
+        "playbook": Attachment(home / "cache/documents/example_playbook.md", "file",
+                               "application/octet-stream", playbook),
         "binary": Attachment(home / "cache/documents/图表 #5 + 批次.bin", "file", "application/octet-stream",
                              bytes(range(256)) * 17),
         "file": Attachment(home / "cache/documents/报价 #4 & 明细 +.txt", "file", "application/octet-stream",
@@ -655,6 +665,53 @@ def denied_tool_turn(calls, start, sender, tool):
     assert all(r[1] == sender and tool not in r[4] for r in recent), (sender, tool)
 
 
+def current_text(content):
+    if isinstance(content, list):
+        return "".join(p["text"] for p in content if p["type"] == "text")
+    return content
+
+
+async def exercise_dm_files(turn, phone, calls, home, state):
+    """Assert the bytes and human instructions in the current inference request."""
+    doc = phone.media["playbook"]
+    assert len(doc.payload) == 10 * 1024
+    for first in ("text", "file"):
+        prompt = f"请把运维规范融入示例技能，先读附件正文。批次 {first}"
+        index, fetched, posted = len(calls), len(phone.fetches), len(phone.posts)
+        await turn("admin", prompt, file_pair=first)
+        anchor, other = phone.events[-2:]
+        assert anchor["data"]["kind"] == first
+        assert anchor["seq"] + 1 == other["seq"] and phone.acks[-1] >= other["seq"]
+        assert phone.fetches[fetched:] == [("playbook", home / "cache" / "documents")]
+        assert len(calls) == index + 1 and calls[-1][1] == "admin", (first, len(calls) - index)
+        text = current_text(calls[-1][-1])
+        assert text.count(prompt) == 1 and text.count(doc.payload.decode()) == 1, (first, len(text))
+        assert doc.path.name in text, first
+        assert [r["reply_to_event_id"] for _, r in phone.posts[posted:]] == [anchor["event_id"]]
+        records = rows(state / "events.sqlite",
+                       "SELECT state,raw IS NULL FROM wn_inbox WHERE seq BETWEEN ? AND ? ORDER BY seq",
+                       (anchor["seq"], other["seq"]))
+        assert records == [("sent", 1), ("steered", 1)], (first, records)
+    print("PASS owner DM 10 KiB Markdown and its instruction in both native row orders", flush=True)
+
+    # The phone has the exact native file, but its ID has never appeared as
+    # an event. Recover by the verified quote, never by filename or proximity.
+    original = "5111222333444555666"
+    assert all(e["data"]["message_id"] != original for e in phone.events)
+    phone.incoming[original] = "playbook"
+    ref = dict(message_id=original, kind="file", available=True)
+    prompt = "请读一遍所引用的示例文档。"
+    index, fetched, quoted = len(calls), len(phone.fetches), len(phone.quote_fetches)
+    await turn("admin", prompt, quoted=ref, quoted_media=True)
+    assert phone.quote_fetches[quoted:] == [phone.events[-1]["event_id"]]
+    assert phone.fetches[fetched:] == [("playbook", home / "cache" / "documents")]
+    assert len(calls) == index + 1 and calls[-1][1] == "admin"
+    text = current_text(calls[-1][-1])
+    assert prompt in text and doc.payload.decode() in text and doc.path.name in text
+    assert "没有找到同一会话中仍可访问的原件" not in text
+    print("PASS owner DM native file quote without an earlier plugin inbox row", flush=True)
+
+
 async def exercise_media(turn, phone, calls, home, friend):
     before = len(calls), len(phone.posts)
     notice = await turn("admin", "thumbnail", attachment=True)
@@ -663,7 +720,7 @@ async def exercise_media(turn, phone, calls, home, friend):
 
     # Inspect the actual OpenAI request's current turn, never a path, a prior
     # turn's pixels or an adapter's intermediate MessageEvent.
-    for key in ("jpeg", "png", "gif", "file"):
+    for key in ("jpeg", "png", "gif", "sticker", "file"):
         sample = phone.media[key]
         sender, profile = ("alice", friend) if key == "file" else ("admin", home)
         first, fetched = len(calls), len(phone.fetches)
@@ -751,6 +808,7 @@ async def exercise_media(turn, phone, calls, home, friend):
         await turn(sender, "voice", room=True, attachment=True, ignored=True)
         await turn(sender, "这个文件我看过了", room=True, quoted=ref, ignored=True)
     print("PASS ordinary room messages immediately after native mentions stay outside Hermes")
+    print("PASS static PNG sticker and animated GIF reach the model with original bytes", flush=True)
 
     for sample in phone.media.values():
         sample.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1850,10 +1908,22 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     adapter = next(adapter for p, adapter in runner.adapters.items() if p.value == PLATFORM)
 
     async def turn(sender, text, *, room=False, mention=False, ignored=False, attachment=False, quoted=None,
-                   quoted_media=False, owner_bot_quote=None, replay=False, expect_progress=False):
+                   quoted_media=False, owner_bot_quote=None, replay=False, expect_progress=False, file_pair=None):
         start = len(phone.posts)
         before = len(calls), len(phone.fetches), len(phone.uploads), len(phone.transcripts)
-        if quoted is not None:
+        if file_pair is not None:
+            # Expose one indivisible phone poll to the worker, like two inbox
+            # rows committed by the daemon in the same native batch.
+            with phone.page_lock:
+                if file_pair == "text":
+                    event = phone.message(sender, text)
+                    other = phone.attachment(sender, "playbook")
+                else:
+                    assert file_pair == "file"
+                    event = phone.attachment(sender, "playbook")
+                    other = phone.message(sender, text)
+                other["occurred_at"] = event["occurred_at"]
+        elif quoted is not None:
             event = phone.add(message_kind="quote", message_id=str(8000000 + len(phone.events)),
                               text=text, quoted=quoted, sender_id=sender,
                               conversation=dict(type="room", id="123@chatroom") if room else dict(type="contact", id=sender),
@@ -2013,6 +2083,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
         atomic_config_write(friend / "config.yaml", cfg)
         await turn("alice", "MEDIA_TODO_" + str(enabled))
         assert calls[-1][1] == "alice" and bool(calls[-1][4]) == enabled, ("tool policy", enabled, calls[-1][4])
+    await exercise_dm_files(turn, phone, calls, home, state)
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
     await exercise_favorites(turn, phone, calls, ordinary_tools)
@@ -2096,9 +2167,9 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
         await exercise_room_routines(turn, runner, phone, service, calls, friend)
     assert len(answered) == 3
     print("PASS three single-use owner approvals and member rejection", flush=True)
-    # Hold a real tool call while the pump admits three more phone events.
-    # The very next model request must carry both text corrections and the
-    # exact PNG. No extra model turn, independent reply or attachment refetch.
+    # Hold a real tool call while the pump admits supplemental phone events.
+    # The next model request must carry the corrections, original PNG and
+    # full document. No extra turn, independent reply or attachment refetch.
     before = len(calls), len(phone.favorite_queries), len(phone.fetches)
     release = phone.progress_favorite_hold = threading.Event()
     work = asyncio.create_task(turn("admin", FAVORITES_QUERY))
@@ -2113,6 +2184,10 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
                        phone.attachment("admin", "png"), phone.message("admin", "看截图第三行")]
         dialog = adapter._conversations[("admin", "admin")]
         await wait_for(lambda: len(dialog.active.submissions) == 3, "missing native steer")
+        supplements.append(phone.attachment("admin", "playbook"))
+        await wait_for(lambda: len(dialog.active.submissions) == 4, "missing document steer")
+        supplements.append(phone.message("admin", "把这份文档也一起考虑"))
+        await wait_for(lambda: len(dialog.active.submissions) == 5, "missing text following document")
         assert not work.done()
         # Hermes can describe a lazy tool before calling it. Count from
         # the held execution, not from the initial tool discovery.
@@ -2123,11 +2198,16 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     answer = await work
     assert answer == "WN_LIVE_OK", answer
     recent = calls[before[0]:]
-    assert len(calls) == pre_release + 1 and len(phone.fetches) == before[2] + 1
+    assert len(calls) == pre_release + 1
+    assert [key for key, _ in phone.fetches[before[2]:]] == ["png", "playbook"]
     assert all("WN_LIVE_NOTE" not in str(c[-1]) for c in recent[:-1])
     blocks = recent[-1][-1]
     assert isinstance(blocks, list) and "FAVORITES_RESULT" in recent[-1][3]
     assert "看截图第三行" in str(blocks) and "请描述这张" not in str(blocks)
+    text = current_text(blocks)
+    assert text.count(phone.media["playbook"].payload.decode()) == 1
+    assert phone.media["playbook"].path.name in text and "把这份文档也一起考虑" in text
+    assert str(home / "cache" / "documents") not in text
     picture, = [b["image_url"]["url"] for b in blocks if b["type"] == "image_url"]
     assert base64.b64decode(picture.partition(",")[2]) == phone.media["png"].payload
     for item in supplements:
@@ -2137,6 +2217,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     assert sum("WN_LIVE_NOTE" in str(r) for r in rows(home / "state.db",
                "SELECT content FROM messages WHERE role='user'")) == 1
     print("PASS live tool-tail steering with two corrections and PNG in current turn", flush=True)
+    print("PASS live tool-tail steering with complete Markdown and follow-up text", flush=True)
     # A final model call can return without another tool boundary. The
     # unread admission must regain its original reply ticket exactly once.
     first, next_input = "WN_LAST_REQUEST", "WN_UNREAD_ONCE"
@@ -2233,6 +2314,7 @@ async def run(home, state, url, key, calls, media, model_holds):
     class Handset(Synthetic):
         def __init__(self):
             super().__init__()
+            self.page_lock = threading.Lock()
             self.media = media
             self.incoming = {}
             self.fetches = []
@@ -2249,6 +2331,10 @@ async def run(home, state, url, key, calls, media, model_holds):
             self.reject_progress = False
             self.progress_favorite_hold = None
             self.transcript = TranscriptLink(self).transcript
+
+        def page(self, after, limit=200):
+            with self.page_lock:
+                return super().page(after, limit)
 
         def add(self, *args, **kwargs):
             if kwargs.get("conversation", {}).get("id") in getattr(self, "rooms", ()):
@@ -2372,7 +2458,12 @@ async def run(home, state, url, key, calls, media, model_holds):
             current = self.events[event["seq"] - 1]
             assert current == event and current["data"]["quoted_media"] is True
             assert event["binding"] == self.binding
-            assert current["data"]["mentions_self"] and current["data"]["mentions_verified"]
+            data = current["data"]
+            if data["conversation"]["type"] == "room":
+                assert data["mentions_self"] and data["mentions_verified"]
+            else:
+                assert data["conversation"] == {"type": "contact", "id": data["sender_id"]}
+                assert not data["mentions_self"] and not data["mentions_verified"]
             ref = current["data"]["quoted"]
             self.quote_fetches.append(current["event_id"])
             return self._fetch_sample(ref["kind"], self.incoming[ref["message_id"]], directory)

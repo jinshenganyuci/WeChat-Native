@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from .phone import PhoneError
-from ..core.transport_media import _PROBE, _mime, _size
+from ..core.transport_media import _PROBE, _mime, _size, _transient
 
 
 class InboundError(Exception):
@@ -69,8 +69,10 @@ log = logging.getLogger("wechat_native")
 _CACHE = {"image": ("images", "image_cache"), "native_gif": ("images", "image_cache"),
           "file": ("documents", "document_cache"),
           "video": ("videos", "video_cache")}
-_QUOTED_KINDS = {"text": "文字", "quote": "回复", "image": "图片", "native_gif": "动图",
+_QUOTED_KINDS = {"text": "文字", "quote": "回复", "image": "图片", "native_gif": "表情",
                  "file": "文件", "voice": "语音", "video": "视频"}
+_IMAGE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG"}
+_STICKER_FORMATS = {**_IMAGE_FORMATS, "image/gif": "GIF", "image/webp": "WEBP"}
 
 
 def _cache(home: Path, kind: str) -> Path:
@@ -105,41 +107,60 @@ def _fetch(phone, event, directory, allowed, *, via_quote=False):
     # The first request can start one native download. Larger documents
     # often outlive the first few polls. Re-open only the same event.
     kind = event["data"]["quoted"]["kind"] if via_quote else event["data"]["kind"]
-    large = kind in ("file", "video")
-    delays = (1, 2, 4, 8, 8, 8, None) if large else (1, 2, 4, 8, None)
+    # A single native fetch may already have taken 55 seconds. Give deferred
+    # downloads a bounded chance to finish, independently of transport errors.
+    budget = {"file": 120, "video": 120, "native_gif": 90}.get(kind, 45)
+    delays = (1, 2, 4) + (8,) * ((budget - 7) // 8) + (None,)
     started = time.monotonic()
-    for delay in delays:
+    failures = 0
+    for attempt, delay in enumerate(delays, 1):
         if allowed is not None and not allowed():
             raise PhoneError(0, "cancelled")
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         try:
             fetch = phone.fetch_quoted_media if via_quote else phone.fetch_media
-            return fetch(event, directory)
+            media = fetch(event, directory)
         except PhoneError as exc:
-            transient = exc.code == "transport" or exc.status in (502, 503, 504)
-            if (delay is None or (exc.code != "media_pending" and not transient)
-                    or time.monotonic() - started + delay > 45):
+            transient = _transient(exc)
+            failures += int(transient)
+            if (delay is None or (exc.code != "media_pending" and not transient) or failures > 4
+                    or time.monotonic() - started + delay > budget):
+                log.warning("inbound_media kind=%s quoted=%s attempts=%d result=%s", kind, via_quote, attempt,
+                            exc.code if exc.code in _ERRORS else "unknown")
                 raise
+            if attempt == 1:
+                log.info("inbound_media kind=%s quoted=%s result=%s", kind, via_quote,
+                         "retry" if transient else "pending")
+            # Don't hold a download slot for the full backoff after revocation.
+            while allowed is not None and delay > 2:
+                time.sleep(2)
+                if not allowed():
+                    raise PhoneError(0, "cancelled")
+                delay -= 2
             time.sleep(delay)
+        else:
+            log.info("inbound_media kind=%s quoted=%s attempts=%d result=ready elapsed_ms=%d",
+                     kind, via_quote, attempt, int((time.monotonic() - started) * 1000))
+            return media
 
 
 def _check_image(path, kind, mime):
     from PIL import Image
 
-    allowed = {"image/gif": "GIF"} if kind == "native_gif" else {"image/jpeg": "JPEG", "image/png": "PNG"}
+    allowed = _STICKER_FORMATS if kind == "native_gif" else _IMAGE_FORMATS
     if mime not in allowed:
         raise PhoneError(0, "invalid_media")
     try:
         # Decode without rewriting. Hermes receives the original bytes, with
-        # every GIF frame and its duration intact.
+        # every animation frame and its duration intact.
         with Image.open(path, formats=[allowed[mime]]) as image:
             image.load()
-            if kind == "native_gif" and image.is_animated:
+            if kind == "native_gif" and getattr(image, "is_animated", False):
                 image.seek(1)
                 image.load()
     except (OSError, EOFError, SyntaxError, ValueError, Image.DecompressionBombError):
-        raise InboundError("微信 GIF 无法解码。请重新发送 GIF 原件。" if kind == "native_gif"
+        raise InboundError("微信表情无法解码。请重新发送原件。" if kind == "native_gif"
                            else "微信图片无法解码，请重新发送 JPEG 或 PNG 原图。") from None
 
 
@@ -160,7 +181,7 @@ def _document(path, media, *, group=False):
         if body.strip() and not any(ord(c) < 32 and c not in "\t\r\n" for c in body):
             # The gateway expands @file, @url and plugin references in event.text.
             # Only authored chat messages can request such expansions.
-            return f"{text}\n\n{inert_references(body)}", "text/plain", True
+            return f"{text}\n\n{inert_references(body)}".replace("MEDIA:", "MEDIA："), "text/plain", True
     if group:
         from .group_document import preview
 
@@ -230,7 +251,9 @@ def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=Fal
         else:
             message_type, mime, inlined = MessageType.PHOTO, media["mime_type"], False
             _check_image(path, kind, mime)
-            noun = "GIF 动图" if kind == "native_gif" else "图片"
+            noun = "图片"
+            if kind == "native_gif":
+                noun = "GIF 动图" if mime == "image/gif" else "表情"
             text = f"[微信{noun}]"
             if group:
                 # A fresh, validated phone object, never a model-supplied path.

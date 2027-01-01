@@ -20,6 +20,12 @@ from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import urlencode, urlsplit
 
+# A live adapter can outlast its plugin registration. Bind the transfer
+# implementation here so rediscovery cannot make a pending read raise the
+# next generation's PhoneError outside the current adapter's retry handler.
+from . import transport_media
+from .phone_status import PhoneError, _action_id, _require
+
 _BINDING_HEADERS = {
     "ledger_id": "X-Ledger-Id",
     "installation_id": "X-Installation-Id",
@@ -39,35 +45,6 @@ _ACTION_ERRORS = {
 _TRANSCRIPT_LIMIT = 15.0
 _TRANSCRIPT_POLLS = (0.35, 0.65, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0)
 _IO_ERRORS = (OSError, http.client.HTTPException, TypeError, ValueError, OverflowError, RecursionError)
-
-
-class PhoneError(Exception):
-    """Only stable error names and a numeric HTTP status may reach logs."""
-
-    def __init__(self, status: int, code: str = "phone_error"):
-        self.status = status
-        self.code = code
-        super().__init__(f"{code} ({status})")
-
-    @property
-    def retryable_rejection(self):
-        """Only documented errors that precede the phone's send transaction."""
-        return (self.status, self.code) in {
-            (429, "queue_full"), (503, "wechat_not_ready"),
-            (507, "insufficient_storage"), (429, "media_cache_full"),
-        }
-
-    @property
-    def rejected(self):
-        # A 2xx response with the wrong binding is a verification failure.
-        # Keep probing, as the original action could already have committed.
-        return (self.status in {400, 401, 403, 409, 410, 413, 422}
-                and self.code not in {"binding_mismatch", "receipt_mismatch"})
-
-
-def _require(ok, code="invalid_response"):
-    if not ok:
-        raise PhoneError(0, code)
 
 
 def _seq(value):
@@ -104,11 +81,6 @@ def signed_favorite(body: dict, binding: dict, owner: str, secret: bytes, *, key
     _require(all("\n" not in field and "\r" not in field for field in fields), "invalid_request")
     signature = hmac.digest(secret, "\n".join(fields).encode(), "sha256").hex()
     return {**body, "owner_id": owner, "timestamp": stamp, "signature": signature}
-
-
-def _action_id(value):
-    return (isinstance(value, str) and value != "by-key"
-            and re.fullmatch(r"[a-zA-Z0-9_~-][a-zA-Z0-9._~-]{0,255}", value))
 
 
 def _people(ids):
@@ -349,10 +321,9 @@ class Phone:
             if result.get("max_bytes") or result.get("mime_types"):
                 raise PhoneError(422, "unsupported_capability")
         if kind == "video":
-            from .transport_media import _MIME
             size, mimes = result.get("max_bytes"), result.get("mime_types")
             _require(type(size) is int and size > 0 and isinstance(mimes, list) and mimes
-                     and all(mime in _MIME[kind] for mime in mimes) and len(set(mimes)) == len(mimes))
+                     and all(mime in transport_media._MIME[kind] for mime in mimes) and len(set(mimes)) == len(mimes))
         return result
 
     def typing(self, event: dict, active: bool) -> None:
@@ -421,7 +392,8 @@ class Phone:
 
     def page(self, after: int, limit: int = 50) -> dict:
         _require(_seq(after) and type(limit) is int and 1 <= limit <= 200, "invalid_page")
-        obj = self._json("GET", f"events?after={after}&limit={limit}", headers={"X-Wechat-Room-Grants": "1"})
+        obj = self._json("GET", f"events?after={after}&limit={limit}",
+                         headers={"X-Wechat-Room-Grants": "1", "X-WeChat-Direct-Quotes": "1"})
         items = obj.get("items")
         _require(isinstance(items, list) and len(items) <= limit)
         for seq, event in enumerate(items, after + 1):
@@ -511,18 +483,15 @@ class Phone:
                      checkpoint: Callable[[str], None] | None = None,
                      cancelled: Callable[[], bool] | None = None) -> dict:
         """Stage bytes, returning action.content only. No send is implied."""
-        from .transport_media import upload
-        return upload(self, path, kind, filename, sha256, upload_id, checkpoint, cancelled)
+        return transport_media.upload(self, path, kind, filename, sha256, upload_id, checkpoint, cancelled)
 
     def fetch_media(self, event: dict, directory: Path) -> dict:
         """Retrieve a verified attachment into an existing, private profile directory."""
-        from .transport_media import fetch
-        return fetch(self, event, directory)
+        return transport_media.fetch(self, event, directory)
 
     def fetch_quoted_media(self, event: dict, directory: Path) -> dict:
         """Retrieve the original attachment referenced by this authenticated event."""
-        from .transport_media import fetch
-        return fetch(self, event, directory, quoted=True)
+        return transport_media.fetch(self, event, directory, quoted=True)
 
     def _action(self, obj):
         _require(_action_id(obj.get("action_id")) and isinstance(obj.get("state"), str)

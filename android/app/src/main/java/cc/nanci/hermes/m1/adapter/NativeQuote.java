@@ -88,7 +88,8 @@ final class NativeQuote {
                              String self, NativeInbox.Header outer, boolean mentioned, SourceReader reader)
             throws Exception {
         if (server <= 0 || !(NativeTarget.person(chat) || NativeTarget.room(chat))) return null;
-        boolean preview = !sending && NativeTarget.room(chat);
+        boolean room = NativeTarget.room(chat);
+        boolean preview = !sending && (room || outer != null);
         if (preview && (outer == null || !chat.equals(outer.chat) || !NativeTarget.person(self)
                 || !NativeDirectory.personal(outer.sender, self) || outer.server <= 0 || server == outer.server
                 || (outer.type != NativeInbox.APP_QUOTE && outer.type != 49))) return null;
@@ -105,16 +106,18 @@ final class NativeQuote {
         int type = (int) message.getMethod("getType").invoke(row);
         NativeInbox.Header source = null;
         if (preview) {
-            if (local >= outer.local || (!mentioned && !(outer.owner && direction == 1))) return null;
+            if (local >= outer.local || (room && !mentioned && !(outer.owner && direction == 1))) return null;
             // Only the question needs a native mention. Its author may differ from
             // the original sender, whose prefix comes from the exact SQLite row.
             if (direction == 0) {
                 source = reader.read(loader, self, chat, local, server, type);
-                if (source == null) return null;
+                if (source == null || !chat.equals(source.chat) || source.local != local
+                        || source.server != server || source.type != type
+                        || (!room && !outer.sender.equals(source.sender))) return null;
             }
         }
         String kind = new NativeInbox.Header(local, server, chat, type, null).kind();
-        if (kind == null && (type == 47 || type == 49)) kind = Media3240.subtype(loader, row, type);
+        if (kind == null && NativeInbox.appType(type)) kind = Media3240.subtype(loader, row, type);
         if (kind == null) return null;
         String text = null;
         if ("text".equals(kind)) {
@@ -154,7 +157,7 @@ final class NativeQuote {
         if (h.room && !mentioned) {
             if (!h.owner || source == null || !source.outbound) return null;
             event.put("owner_bot_quote", Long.toString(reply.server));
-        } else if (mentioned && source != null && source.hasMedia()) {
+        } else if (source != null && source.hasMedia()) {
             event.put("quoted_media", true);
         }
         JSONObject quoted = new JSONObject().put("message_id", Long.toString(reply.server))
@@ -167,15 +170,17 @@ final class NativeQuote {
     // author, media path or payload from the original quote card is sufficient.
     static NativeInbox.Header quotedMedia(ClassLoader loader, String self, NativeInbox.Header outer,
                                            long expected, String kind) throws Exception {
-        if (!outer.room || !NativeDirectory.personal(outer.sender, self)
+        if (!NativeDirectory.personal(outer.sender, self)
                 || (outer.type != NativeInbox.APP_QUOTE && outer.type != 49)) return null;
         JSONObject event = NativeInbox.read(loader, self, outer, "quote");
-        if (event == null || !event.optBoolean("mentions_self") || !event.optBoolean("mentions_verified")) return null;
+        if (event == null) return null;
+        boolean mentioned = event.optBoolean("mentions_self") && event.optBoolean("mentions_verified");
+        if (outer.room && !mentioned) return null;
         Object row = IncomingMedia.verifiedRow(loader, outer);
         if (revoked(loader, row)) return null;
         Reply reply = decode(loader, row);
         if (reply == null || reply.server != expected) return null;
-        Original source = original(loader, outer.chat, expected, false, self, outer, true, NativeInbox::quotedSource);
+        Original source = original(loader, outer.chat, expected, false, self, outer, mentioned, NativeInbox::quotedSource);
         return source != null && source.hasMedia() && source.kind.equals(kind) ? source.source : null;
     }
 

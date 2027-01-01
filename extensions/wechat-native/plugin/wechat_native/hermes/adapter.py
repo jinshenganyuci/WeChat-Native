@@ -97,10 +97,12 @@ class NativeAdapter(BasePlatformAdapter):
         self.halt = stop = threading.Event()
         loop = asyncio.get_running_loop()
 
-        def schedule(event, token):
+        def schedule(event, token, companion=None):
             if stop.is_set():
                 raise RuntimeError("disconnecting")
-            return asyncio.run_coroutine_threadsafe(self._dispatch(event, token, service, stop), loop)
+            return asyncio.run_coroutine_threadsafe(self._dispatch(event, token, service, stop, companion), loop)
+
+        schedule.reply_pair = schedule
 
         # A private /群撤销 runs on the pump worker, not the dashboard.
         # Notify this gateway directly even without a control socket. The
@@ -205,7 +207,7 @@ class NativeAdapter(BasePlatformAdapter):
         if active and ticket and ticket.event is active.event and ticket.matches(source):
             active.bind(agent, source, session)
 
-    async def _dispatch(self, event, token, service, stop):
+    async def _dispatch(self, event, token, service, stop, companion=None):
         key = (event["data"]["sender_id"], event["data"]["conversation"]["id"])
         dialog = self._conversations.setdefault(key, steering.Dialog())
         dialog.users += 1
@@ -220,12 +222,12 @@ class NativeAdapter(BasePlatformAdapter):
                     await dialog.entry.wait_for(lambda: dialog.can_offer(seq))
                     window = dialog.active
                     if window is None:
-                        dialog.active = steering.Window(self, event, token, service, stop)
+                        dialog.active = steering.Window(self, event, token, service, stop, companion)
                         del dialog.waiting[seq]
                         dialog.entry.notify_all()
                         break
                     try:
-                        receipt, prepared = await window.offer(event, token, prepared)
+                        receipt, prepared = await window.offer(event, token, prepared, companion)
                     except Exception as exc:
                         log.warning("steer_fallback seq=%s reason=%s", event["seq"], type(exc).__name__)
                         receipt = None
@@ -240,7 +242,11 @@ class NativeAdapter(BasePlatformAdapter):
                 return
             progress = ProgressTurn(service, event, token, stop)
             try:
-                await self._handle_turn(event, token, service, stop, progress, prepared)
+                await self._handle_turn(event, token, service, stop, progress, prepared, companion)
+                if companion:
+                    # The first ticket owns the final answer. The second ticket
+                    # was consumed in that turn and must never reply separately.
+                    return "steered"
             finally:
                 active, dialog.active = dialog.active, None
                 active.close()
@@ -254,7 +260,7 @@ class NativeAdapter(BasePlatformAdapter):
             if not dialog.users:
                 self._conversations.pop(key, None)
 
-    async def _handle_turn(self, event, token, service, stop, progress, prepared=None):
+    async def _handle_turn(self, event, token, service, stop, progress, prepared=None, companion=None):
         while not stop.is_set():
             runner = self.gateway_runner
             if (runner and runner.adapters.get(self.platform) is self and self._message_handler
@@ -280,7 +286,8 @@ class NativeAdapter(BasePlatformAdapter):
             progress.set_stage("processing")
 
             def allowed():
-                return not stop.is_set() and self.service is service and service.route(event) == token
+                return (not stop.is_set() and self.service is service and service.route(event) == token
+                        and steering.same_turn(service, companion, profile, owner))
 
             if not ticket.group and applications.is_command(event):
                 if favorites.owner_ticket(ticket):
@@ -332,19 +339,25 @@ class NativeAdapter(BasePlatformAdapter):
                 async with self._fetches:
                     if not await asyncio.to_thread(allowed):
                         return
-                    kind = event["data"]["kind"]
+                    kind = "file" if companion else event["data"]["kind"]
                     if kind not in ("text", "quote"):
                         progress.set_stage("voice" if kind == "voice" else "receiving")
-                    fields = prepared or await asyncio.to_thread(
-                        prepare_inbound, service.phone, event, service.profiles.path(profile), allowed=allowed,
-                        resolve_quote=lambda: service.pump.quoted_media(event, token, owner=ticket.owner)
-                        if service.pump else None)
+                    if prepared is not None:
+                        fields = prepared
+                    elif companion:
+                        fields = await asyncio.to_thread(steering.prepare_pair, service.phone, event,
+                                                         companion, service.profiles.path(profile), allowed)
+                    else:
+                        fields = await asyncio.to_thread(
+                            prepare_inbound, service.phone, event, service.profiles.path(profile), allowed=allowed,
+                            resolve_quote=lambda: service.pump.quoted_media(event, token, owner=ticket.owner)
+                            if service.pump else None)
             except InboundError as exc:
                 if service.pump and await asyncio.to_thread(allowed):
                     progress.sending()
                     await asyncio.to_thread(service.pump.stage, event, token, str(exc))
                 return
-            if stop.is_set() or await asyncio.to_thread(service.route, event) != token:
+            if not await asyncio.to_thread(allowed):
                 return
             # Hermes' per-chat "all" preference takes precedence over the
             # adapter's auto-TTS probe. Discard only this platform chat's stale
@@ -352,7 +365,7 @@ class NativeAdapter(BasePlatformAdapter):
             modes = getattr(runner, "_voice_mode", None)
             if isinstance(modes, dict):
                 modes.pop(runner._voice_key_for_source(source), None)
-            control = owner and source.chat_type == "dm" and event["data"]["kind"] == "text"
+            control = not companion and owner and source.chat_type == "dm" and event["data"]["kind"] == "text"
             if ticket.group and "_group_picture" in fields:
                 picture = fields.pop("_group_picture")
                 if "vision" in await asyncio.to_thread(service.profiles.group_actions, profile):
@@ -388,7 +401,8 @@ class NativeAdapter(BasePlatformAdapter):
                 await group_resources.end(resources_token)
                 ticket.pictures.clear()
         except Exception as exc:
-            log.warning("gateway dispatch failed (%s)", type(exc).__name__)
+            log.warning("gateway dispatch failed seq=%s kind=%s (%s)",
+                        event["seq"], "file_pair" if companion else event["data"]["kind"], type(exc).__name__)
             raise
         finally:
             if group_route is not None:

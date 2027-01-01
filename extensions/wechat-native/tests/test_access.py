@@ -132,6 +132,33 @@ class TestAccess(unittest.TestCase):
             self.assertEqual(_inbound(forged), 0)
             self.assertIsNone(self.access.route(forged))
 
+    def test_private_quoted_media_requires_exact_incoming_contact_and_live_grant(self):
+        from wechat_native.core.pump import _inbound
+
+        self.access.owner("admin")
+        self.access.bind("friend", "alice")
+        ref = dict(message_id="100", kind="file", available=True)
+        media = dict(kind="quote", quoted=ref, quoted_media=True, message_id="101")
+        for sender, expected in (("admin", ("default", True)), ("friend", ("alice", False)),
+                                 ("stranger", None)):
+            for kind in ("file", "image", "native_gif", "video"):
+                msg = event(sender, **{**media, "quoted": dict(ref, kind=kind)})
+                self.assertGreater(_inbound(msg), 0)
+                grant = self.access.route(msg)
+                self.assertEqual(self.access.destination(msg, grant) if grant else None, expected)
+        for changes in (
+            dict(quoted_media=False), dict(quoted_media=1), dict(quoted=None),
+            dict(quoted=dict(ref, available=False)), dict(quoted=dict(ref, message_id="101")),
+            dict(quoted=dict(ref, kind="text")), dict(quoted=dict(ref, message_id="0")),
+            dict(direction="outgoing"), dict(sender_id="friend"), dict(room_grant=True),
+            dict(conversation=dict(type="contact", id="friend")), dict(native_mentions=["self"]),
+            dict(mentions_verified=True), dict(mentions_self=True), dict(mentions_all=True),
+            dict(owner_bot_quote="100"), dict(conversation=dict(type="room", id="123@chatroom")),
+        ):
+            forged = event(**{**media, **changes})
+            self.assertEqual(_inbound(forged), 0, changes)
+            self.assertIsNone(self.access.route(forged), changes)
+
     def test_room_quoted_media_requires_the_current_turn_and_a_native_mention(self):
         from wechat_native.core.pump import _inbound
 

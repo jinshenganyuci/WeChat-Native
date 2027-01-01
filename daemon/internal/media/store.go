@@ -76,6 +76,9 @@ type record struct {
 	Expires   time.Time `json:"expires_at"`
 	Published bool      `json:"published"`
 	Staging   bool      `json:"staging,omitempty"`
+	// Inbound only. Keep the catalog readable on a rollback to a daemon
+	// which only knows native_gif + image/gif. See catalogEntry.
+	StickerMIME string `json:"sticker_mime,omitempty"`
 }
 
 type index map[string]record
@@ -235,6 +238,7 @@ func (s *Store) load() (index, error) {
 			invalid = r.validate() != nil
 		}
 		if !validID.MatchString(id) || !validIdentity(r.Client, r.Binding) || invalid ||
+			(r.StickerMIME != "" && (r.EventID == "" || r.Kind != "file" || r.MIME != "application/octet-stream" || !otherSticker(r.StickerMIME))) ||
 			(r.Staging && (r.EventID == "" || r.Published || r.Kind == "voice")) ||
 			(r.EventID != "" && (r.Client != model.NativeClient || (!r.Published && !r.Staging) || !validEventID.MatchString(r.EventID))) ||
 			r.Offset < 0 || r.Offset > r.Bytes || (r.Published && r.Offset != r.Bytes) || r.Expires.IsZero() {
@@ -627,7 +631,7 @@ func (s *Store) openPublishedContext(ctx context.Context, id, client string, b m
 		_ = f.Close()
 		return nil, record{}, model.ErrExpired
 	}
-	return f, r, nil
+	return f, r.eventEntry(), nil
 }
 
 // Resolve only returns immutable, digest-checked media from the same pairing and

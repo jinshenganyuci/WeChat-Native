@@ -10,11 +10,12 @@ import java.util.Set;
 public final class IncomingMediaTest {
     @Test public void acceptsOnlyDeclaredRepresentationsForEachIncomingKind() {
         Map<String, String> formats = Map.of("image/jpeg", "image", "image/png", "image",
-                "image/gif", "native_gif", "application/octet-stream", "file",
+                "image/gif", "native_gif", "image/webp", "native_gif", "application/octet-stream", "file",
                 "video/mp4", "video");
         for (String kind : new String[]{"text", "quote", "image", "native_gif", "file", "video", "voice"}) {
             for (String mime : formats.keySet()) {
-                assertEquals(kind.equals(formats.get(mime)), IncomingMedia.validFormat(kind, mime));
+                boolean stickerImage = kind.equals("native_gif") && formats.get(mime).equals("image");
+                assertEquals(stickerImage || kind.equals(formats.get(mime)), IncomingMedia.validFormat(kind, mime));
             }
             for (String audio : new String[]{"audio/opus", "audio/silk", "audio/amr"})
                 assertFalse(IncomingMedia.validFormat(kind, audio));
@@ -58,20 +59,23 @@ public final class IncomingMediaTest {
         }
     }
 
-    @Test public void quotedMediaFetchRequiresASeparateNativeIDAndRoom() throws Exception {
+    @Test public void quotedMediaFetchRequiresASeparateNativeIDAndValidConversation() throws Exception {
         String room = "331@chatroom";
         assertEquals(0, IncomingMedia.quotedMessageId(false, null, "friend", 34, "voice"));
         for (String kind : new String[]{"image", "native_gif", "file", "video"}) {
             assertEquals(Long.MAX_VALUE, IncomingMedia.quotedMessageId(true, Long.toString(Long.MAX_VALUE),
                     room, 34, kind));
             assertEquals(33, IncomingMedia.quotedMessageId(true, "33", room, 34, kind));
+            assertEquals(33, IncomingMedia.quotedMessageId(true, "33", "wxid_a", 34, kind));
         }
         for (Object id : new Object[]{null, 33, 33L, "", "0", "033", "34", "9223372036854775808"}) {
             assertThrows(IncomingMedia.Missing.class,
                     () -> IncomingMedia.quotedMessageId(true, id, room, 34, "file"));
         }
-        assertThrows(IncomingMedia.Missing.class,
-                () -> IncomingMedia.quotedMessageId(true, "33", "friend", 34, "file"));
+        for (String chat : new String[]{"filehelper", "bad@chatroom2", "gh_bad", null}) {
+            assertThrows(IncomingMedia.Missing.class,
+                    () -> IncomingMedia.quotedMessageId(true, "33", chat, 34, "file"));
+        }
         assertThrows(IncomingMedia.Missing.class,
                 () -> IncomingMedia.quotedMessageId(true, "33", room, 34, "voice"));
     }
@@ -93,10 +97,10 @@ public final class IncomingMediaTest {
         }
     }
 
-    @Test public void genericStickerAndShareRequireExtraNativeClassification() {
+    @Test public void onlyGenericShareRequiresExtraNativeClassification() {
         for (long type : new long[]{47, 49}) {
             NativeInbox.Header h = new NativeInbox.Header(9, 3, "friend", type, "");
-            assertNull(h.kind());
+            assertEquals(type == 47 ? "native_gif" : null, h.kind());
             assertTrue(h.candidate("me", Set.of("friend")));
             assertFalse(h.candidate("me", Set.of("other")));
             assertFalse(h.candidate("friend", Set.of("friend")));

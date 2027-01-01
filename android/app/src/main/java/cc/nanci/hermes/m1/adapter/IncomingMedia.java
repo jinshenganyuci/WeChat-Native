@@ -42,16 +42,37 @@ public final class IncomingMedia implements AutoCloseable {
         }
     }
 
-    // 47 can be a static sticker. 49 can be any structured share. Verify the native
-    // subtype only after the user, direction, room prefix and mention checks succeeded.
-    static String classify(ClassLoader loader, String self, NativeInbox.Header h) throws Exception {
-        if (NativeInbox.read(loader, self, h, "candidate") == null) return null;
+    record Classification(String kind, boolean incomplete) {}
+
+    // 49 can be any structured share. Verify the native subtype only after
+    // the user, direction, room prefix and mention checks succeeded.
+    static Classification classify(ClassLoader loader, String self, NativeInbox.Header h) throws Exception {
+        if (NativeInbox.read(loader, self, h, "candidate") == null)
+            return new Classification(null, !h.room);
+        String fallback = h.kind();
         try {
             Object row = verifiedRow(loader, h);
-            return Media3240.subtype(loader, row, h.type);
+            return classifyApp(h, loader.loadClass("oz0.r"), NativeReceipt.appMessage(loader, row));
         } catch (Exception | LinkageError unavailable) {
-            // An unsupported sticker or share must not wedge the inbox watermark.
-            return null;
+            return new Classification(fallback, true);
+        }
+    }
+
+    static Classification classifyApp(NativeInbox.Header h, Class<?> payload, Object app) {
+        String fallback = h.kind();
+        try {
+            if (app == null) return new Classification(fallback, true);
+            int nativeType = payload.getField("i").getInt(app);
+            String kind = Media3240.subtype(h.type, nativeType);
+            if (!"file".equals(kind))
+                return new Classification(kind, nativeType == 0 || "file".equals(fallback));
+            fallback = kind;
+            boolean pending = payload.getField("m").getLong(app) <= 0
+                    || !Media3240.filename((String) payload.getField("f").get(app))
+                    || NativeDownload.mediaId(payload, app) == null;
+            return new Classification(kind, pending);
+        } catch (Exception | LinkageError unavailable) {
+            return new Classification(fallback, true);
         }
     }
 
@@ -132,7 +153,8 @@ public final class IncomingMedia implements AutoCloseable {
                                 String kind) throws Missing {
         if (!present) return 0;
         long expected = messageId(value);
-        if (!NativeTarget.room(chat) || expected == server || NativeJob.mediaLimit(kind) == 0)
+        if (!(NativeTarget.room(chat) || NativeTarget.person(chat))
+                || expected == server || NativeJob.mediaLimit(kind) == 0)
             throw new Missing("unavailable");
         return expected;
     }
@@ -220,7 +242,7 @@ public final class IncomingMedia implements AutoCloseable {
         boolean first = first(task);
         Source source = switch (kind) {
             case "image" -> Media3240.image(verified, first, cache);
-            case "native_gif" -> Media3240.gif(loader, verified.row, verified.header.type);
+            case "native_gif" -> Media3240.stickerSource(loader, verified.row, verified.header.type, first);
             case "file" -> Media3240.document(verified, first);
             case "video" -> NativeVideo.video(verified, first);
             default -> throw new Missing("unavailable");
@@ -240,7 +262,7 @@ public final class IncomingMedia implements AutoCloseable {
     static boolean validFormat(String kind, String mime) {
         return switch (kind) {
             case "image" -> "image/png".equals(mime) || "image/jpeg".equals(mime);
-            case "native_gif" -> "image/gif".equals(mime);
+            case "native_gif" -> StickerFormat.supports(mime);
             case "file" -> "application/octet-stream".equals(mime);
             case "video" -> "video/mp4".equals(mime);
             default -> false;

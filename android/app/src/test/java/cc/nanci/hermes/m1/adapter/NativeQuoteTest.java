@@ -222,7 +222,7 @@ public final class NativeQuoteTest {
     public static final class Cursor {
         int pos;
         int count = 1;
-        String sender = "wxid_other";
+        String sender = "wxid_other", chat = ROOM;
         int type;
         public boolean moveToNext() { return ++pos <= count; }
         public long getLong(int index) {
@@ -232,7 +232,7 @@ public final class NativeQuoteTest {
         }
         public String getString(int index) {
             assertEquals(1, pos);
-            return index == 2 ? ROOM : sender;
+            return index == 2 ? chat : sender;
         }
         public void close() {}
     }
@@ -240,11 +240,16 @@ public final class NativeQuoteTest {
     private final Cursor cursor = new Cursor();
 
     private NativeQuote.Original preview(Row row, NativeInbox.Header outer, boolean mentioned) throws Exception {
+        return preview(ROOM, row, outer, mentioned);
+    }
+
+    private NativeQuote.Original preview(String conversation, Row row, NativeInbox.Header outer,
+                                         boolean mentioned) throws Exception {
         cursor.type = row.type;
         cursor.pos = 0;
         Lookup.original.set(row);
         try {
-            return NativeQuote.original(loader, ROOM, SERVER, false, SELF, outer, mentioned,
+            return NativeQuote.original(loader, conversation, SERVER, false, SELF, outer, mentioned,
                     (cl, self, chat, local, server, type) -> {
                         try (CurrentStore.Rows rows = new CurrentStore.Rows(cursor)) {
                             return NativeInbox.quotedHeader(rows, self, chat, local, server, type);
@@ -252,6 +257,44 @@ public final class NativeQuoteTest {
                     });
         } finally {
             Lookup.original.remove();
+        }
+    }
+
+    @Test public void privateQuoteFetchesOnlyAnOlderIncomingOriginalFromTheSameContact() throws Exception {
+        Row row = new Row();
+        cursor.chat = CHAT;
+        cursor.sender = "forged"; // Private sender is derived solely from the incoming chat row.
+        for (int quoteType : new int[]{NativeInbox.APP_QUOTE, 49}) {
+            NativeInbox.Header outer = new NativeInbox.Header(9, 500, CHAT, quoteType, CHAT);
+            for (int type : new int[]{3, 43, 47, 62, 0x100031, 0x41000031, 49}) {
+                row.type = type;
+                row.raw = "share";
+                NativeQuote.Original original = preview(CHAT, row, outer, false);
+                assertTrue(original.hasMedia());
+                assertFalse(original.outbound);
+                assertEquals(CHAT, original.source.chat);
+                assertEquals(CHAT, original.source.sender);
+                assertEquals(SERVER, original.source.server);
+                assertNull(original.text);
+                row.direction = 1;
+                assertFalse(preview(CHAT, row, outer, false).hasMedia());
+                row.direction = 0;
+            }
+            cursor.chat = ROOM;
+            assertNull(preview(CHAT, row, outer, false));
+            cursor.chat = CHAT;
+            row.chat = "other";
+            assertNull(preview(CHAT, row, outer, false));
+            row.chat = CHAT;
+            row.F = 4;
+            assertNull(preview(CHAT, row, outer, false));
+            row.F = 0;
+            cursor.count = 2;
+            assertNull(preview(CHAT, row, outer, false));
+            cursor.count = 1;
+            assertNull(preview(CHAT, row, new NativeInbox.Header(8, 500, CHAT, quoteType, CHAT), false));
+            assertNull(preview(CHAT, row, new NativeInbox.Header(9, SERVER, CHAT, quoteType, CHAT), false));
+            assertNull(preview(CHAT, row, new NativeInbox.Header(9, 500, "other", quoteType, CHAT), false));
         }
     }
 
@@ -309,7 +352,7 @@ public final class NativeQuoteTest {
             assertEquals(123, result.source.created);
             assertNull(result.source.recipients(SELF, null));
             assertFalse(result.hasMedia());
-            for (int type : new int[]{3, 43, 62, 0x100031, 0x41000031, 49}) {
+            for (int type : new int[]{3, 43, 47, 62, 0x100031, 0x41000031, 49}) {
                 row.type = type;
                 row.raw = "share";
                 result = preview(row, outer, true);
@@ -345,7 +388,7 @@ public final class NativeQuoteTest {
             assertNull(preview(source, question, false));
             assertEquals(Set.of(SELF), question.recipients(SELF, mentions(SELF), "quote"));
             assertEquals("群友原文", preview(source, question, true).text);
-            for (int type : new int[]{3, 43, 62, 0x100031, 0x41000031, 49}) {
+            for (int type : new int[]{3, 43, 47, 62, 0x100031, 0x41000031, 49}) {
                 source.type = type;
                 source.raw = "share";
                 NativeQuote.Original result = preview(source, question, true);

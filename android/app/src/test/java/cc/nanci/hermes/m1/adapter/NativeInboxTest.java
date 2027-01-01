@@ -180,11 +180,13 @@ public final class NativeInboxTest {
     @Test public void metadataOnlyForKnownMediaAndNoUnknownXmlForwarding() {
         assertEquals("image", header(FRIEND, 3, "").kind());
         assertEquals("native_gif", header(FRIEND, 0x100031, "").kind());
+        assertEquals("native_gif", header(FRIEND, 47, "").kind());
+        assertTrue(header(FRIEND, 47, "").allowed(SELF, ALLOWED));
         assertEquals("file", header(FRIEND, 0x41000031, "").kind());
-        for (long type : new long[]{3, 0x100031, 0x41000031}) {
+        for (long type : new long[]{3, 47, 0x100031, 0x41000031}) {
             assertEquals("", header(FRIEND, type, "").body("<private_xml/>"));
         }
-        for (long type : new long[]{47, 49, 10000, -1, (1L << 32) + 1}) {
+        for (long type : new long[]{49, 10000, -1, (1L << 32) + 1}) {
             assertFalse(header(FRIEND, type, "").allowed(SELF, ALLOWED));
         }
     }

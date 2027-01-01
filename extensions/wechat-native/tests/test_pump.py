@@ -87,6 +87,51 @@ class PumpTests(unittest.TestCase):
         self.pump = Pump(self.db, self.phone, self.route, self.reply, cleanup_media=self.cleanup_media)
         self.addCleanup(self.pump.close)
 
+    def test_same_poll_caption_and_file_share_one_durable_dispatch(self):
+        for kinds in (("text", "file"), ("file", "text")):
+            first, second = [self.phone.add(message_kind=k) for k in kinds]
+            second["occurred_at"] = first["occurred_at"]
+            turn = Future()
+            self.pump.reply_pair = Mock(return_value=turn)
+            self.pump.step()
+            self.pump.reply_pair.assert_called_once_with(first, "grant-1", (second, "grant-1"))
+            self.reply.assert_not_called()
+            for event in (first, second):
+                self.assertTrue(self.pump.live_turn(event, "grant-1"))
+            self.assertTrue(self.pump.stage(first, "grant-1", "done"))
+            turn.set_result("steered")
+            self.pump.step()
+            with closing(sqlite3.connect(self.db)) as db:
+                self.assertEqual(db.execute("SELECT state, raw FROM wn_inbox WHERE seq=?",
+                                            (second["seq"],)).fetchone(), ("steered", None))
+            self.pump.close()
+            self.open()
+            self.pump.step()
+            self.reply.assert_not_called()
+        self.assertEqual(len(self.phone.posts), 2)
+
+    def test_file_pair_preserves_commands_sender_grant_poll_and_preflight(self):
+        for case in ("command", "sender", "grant", "time", "preflight", "quote"):
+            first = self.phone.add(message_kind="quote" if case == "quote" else "text",
+                                   text=" /new" if case == "command" else "please read")
+            if case == "quote":
+                first["data"]["quoted"] = dict(message_id="123456", kind="text", text="ref", available=True)
+            second = self.phone.add(message_kind="file")
+            second["occurred_at"] = first["occurred_at"]
+            if case == "sender":
+                second["data"].update(sender_id="bob", conversation={"type": "contact", "id": "bob"})
+            if case == "time":
+                stamp = dt.datetime.fromisoformat(first["occurred_at"]) + dt.timedelta(microseconds=1)
+                second["occurred_at"] = stamp.isoformat()
+            self.route.side_effect = lambda e: "other" if case == "grant" and e == second else "grant-1"
+            self.pump.preflight = lambda e, token: case != "preflight" or e != second
+            self.pump.reply_pair = Mock()
+            self.pump.step()
+            self.reply.assert_called_with(first, "grant-1")
+            self.pump.reply_pair.assert_not_called()
+            self.pump.preflight = None
+            self.pump.step()
+
     def due(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE wn_outbox SET due=0 WHERE due IS NOT NULL")
