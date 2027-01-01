@@ -13,7 +13,7 @@ from ..compat.native import Platform
 from ..compat.native import BasePlatformAdapter, MessageEvent, SendResult, _ExtractedResponse
 from ..compat.native import ProfileRoute
 
-from . import activation, favorites, group_resources, owner_room, proactive, progress_signals, projects, routines, webctx
+from . import activation, applications, favorites, group_resources, owner_room, proactive, progress_signals, projects, routines, webctx
 from .inbound import InboundError, prepare_inbound
 from .outbound import has_media, stage_response
 from . import restricted, steering
@@ -34,6 +34,7 @@ class Delivery:
     owner: bool
     thread: str
     pictures: list = field(default_factory=list, init=False, compare=False, repr=False)
+    application_receipts: list = field(default_factory=list, init=False, compare=False, repr=False)
     capabilities: str = field(default="", init=False, compare=False, repr=False)
     progress: ProgressTurn | None = field(default=None, compare=False, repr=False)
 
@@ -280,6 +281,13 @@ class NativeAdapter(BasePlatformAdapter):
             def allowed():
                 return not stop.is_set() and self.service is service and service.route(event) == token
 
+            if not ticket.group and applications.is_command(event):
+                if favorites.owner_ticket(ticket):
+                    reply = await asyncio.to_thread(applications.command, service, ticket, allowed)
+                    if service.pump and reply and await asyncio.to_thread(allowed):
+                        progress.sending()
+                        await asyncio.to_thread(service.pump.stage, event, token, reply)
+                return
             if not ticket.group and favorites.is_command(event):
                 if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
                     async with self._fetches:
@@ -351,6 +359,8 @@ class NativeAdapter(BasePlatformAdapter):
                     fields["text"] += "\n[本轮附有微信图片，可调用 vision_analyze]"
                 else:
                     fields["text"] += "\n[本群识图未启用或服务未配置，未提供图片内容]"
+            if favorites.owner_ticket(ticket):
+                applications.isolate_quote(ticket.event, fields)
             msg = MessageEvent(**fields, source=source, user_id=source.user_id,
                                message_id=key, allow_gateway_control=control,
                                timestamp=datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00")))
@@ -438,9 +448,9 @@ class NativeAdapter(BasePlatformAdapter):
         primary = _get_platform_tools(cfg, "cli")
         if isinstance(configured, list) and "no_mcp" in configured:
             primary = primary - servers
-        excluded = {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL, _GROUP_TOOL}
+        excluded = {"text_to_speech", "text_to_speech_tool", favorites.TOOL, proactive.TOOL, applications.TOOL, _GROUP_TOOL}
         selected = {name for name in native | primary
-                    if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL, _GROUP_TOOL)
+                    if name not in ("tts", "stt", favorites.TOOL, proactive.TOOL, applications.TOOL, _GROUP_TOOL)
                     and not excluded.intersection(resolve_toolset(name))}
         selected.add(proactive.TOOL)
         if not selected & servers:
@@ -500,7 +510,10 @@ class NativeAdapter(BasePlatformAdapter):
                     if not ticket.owner:
                         return self.service.profiles.friend_toolsets(ticket.profile)
                     if favorites.owner_ticket(ticket) or owner_room.eligible(ticket):
-                        return self._owner_toolsets_or_fallback()
+                        tools = self._owner_toolsets_or_fallback()
+                        if tools and favorites.owner_ticket(ticket) and ticket.event["data"]["kind"] in ("text", "quote"):
+                            return sorted(set(tools) | {applications.TOOL})
+                        return tools
             elif source.platform.value == "wechat_native":
                 evidence = webctx.current(self.service, for_source=source)
                 if evidence is not None and len(evidence) == 3:
@@ -618,6 +631,10 @@ class NativeAdapter(BasePlatformAdapter):
             response, event, session_key, is_ephemeral_response=is_ephemeral_response, **kwargs)
         event._wn_delivered_files = frozenset()
         if ticket and ticket.matches(event.source) and (favorites.owner_ticket(ticket) or owner_room.eligible(ticket)):
+            if ticket.application_receipts:
+                # Only the verified phone receipt can report a decision. These
+                # lines are added after model/attachment parsing, never before it.
+                result.text_content = "\n".join(ticket.application_receipts)
             card = proactive.card(ticket)
             if card is not None:
                 # Parse the model reply only. A receipt can contain a contact
@@ -687,6 +704,7 @@ def register(ctx):
         cron_deliver_env_var="WN_CRON_HOME",
         parse_target_ref_fn=lambda ref: (ref, None), validate_target_ref_fn=routines.valid_target,
         display_tier="minimal", max_message_length=1800, emoji="💬")
+    applications.register_tool(ctx)
     favorites.register_tool(ctx)
     proactive.register_tool(ctx)
     from . import mcp_bridge

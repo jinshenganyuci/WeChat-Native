@@ -85,6 +85,9 @@ func (s *Service) Capabilities() []model.Capability {
 			model.Capability{Name: "owner_dm_direct", Direction: "send"},
 			model.Capability{Name: "owner_room_direct", Direction: "send"},
 			model.Capability{Name: "room_members", Direction: "read"})
+		if s.current.applications != nil {
+			list = append(list, model.Capability{Name: "friend_requests", Direction: "read"}, model.Capability{Name: "friend_requests", Direction: "send"})
+		}
 		if s.current.favorites != nil {
 			list = append(list, model.Capability{Name: "favorites_owner", Direction: "read"},
 				model.Capability{Name: "favorites_owner", Direction: "send"})

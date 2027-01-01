@@ -26,6 +26,7 @@ var fixed = map[string]route{
 	"GET /v1/events/stream":      {"stream", "events.read"},
 	"POST /v1/events/ack":        {"ack", "events.read"},
 	"POST /v1/uploads":           {"createUpload", "media.write"},
+	"POST /v1/friend-requests":   {"friends", "contacts.read"},
 	"POST /v1/favorites/query":   {"favoriteQuery", "favorites.read"},
 	"POST /v1/favorites":         {"favoriteAdd", "favorites.write"},
 }
@@ -106,7 +107,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	readEvents := client.ID == model.NativeClient && client.allows("events.read")
-	favorite := op.name == "favoriteQuery" || op.name == "favoriteAdd"
+	favorite := op.name == "friends" || op.name == "favoriteQuery" || op.name == "favoriteAdd"
 	if !client.allows(op.scope) || ((favorite || op.name == "eventMedia" || op.name == "transcript" || op.name == "typing") && !readEvents) {
 		fail(w, 403, "scope_denied")
 		return
@@ -183,6 +184,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.transcript(w, r, client.ID, b, id)
 	case "typing":
 		h.typing(w, r, client.ID, b, id)
+	case "friends":
+		h.applications(w, r, client.ID, b, client.allows("actions.send"))
 	case "favoriteQuery", "favoriteAdd":
 		h.favorite(w, r, client.ID, b, op.name == "favoriteAdd")
 	case "readMedia", "writeMedia", "createUpload", "eventMedia":

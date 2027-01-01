@@ -42,7 +42,7 @@ async function test(browser) {
     assert.equal(response.status(), 200, endpoint)
     return response.json()
   }
-  const builtin = process.env.WN_TEST_UPGRADE ? '0.18.0' : '0.18.1'
+  const builtin = process.env.WN_TEST_UPGRADE ? '0.18.0' : '0.18.2'
   const expected = step === 'upgrade' ? builtin : (process.env.WN_TEST_UPGRADE || builtin)
   const publicServices = ['alist_guest', 'shiyun_uc', 'shiyun_quark', 'tg_channels', 'video2gif']
   await until(async () => {

@@ -1,6 +1,6 @@
 # 手机端 /v1 契约与各阶段能力
 
-[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.14` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)。0.9.0 新增[私聊输入状态](#私聊输入状态)。0.10.0 开始支持原生单人群提及。0.12.0 新增管理员私聊直发、多人[原生群提及](#原生群提及)、无附加正文提醒和例行任务提及。0.13.0 新增管理员群会话直发、[微信收藏](#微信收藏)签名、入站来源 7 天有效期和媒体复用。0.14.0 新增管理员引用机器人追问及按群引用事件取原件。0.14.1 起，群里每条入站消息都需有本条原生提及或管理员引用机器人本群发言的凭据。0.15.0 在同一组接口上增加[按群授权](#按群授权)。操作总数仍为 26 个。`https://phone.invalid/v1` 仅作占位。
+[OpenAPI 3.1 JSON](openapi.json) 的 `1.0.0-draft.15` 继承[架构基线](../docs/baseline/wechat-mobile-architecture-8081.md)第 4 至 8 节。M3 在 [M2 的 HTTPS 处理器](../daemon/internal/httpapi/) 上补齐联系人查询、按人授权和入站事件。M4 通过事件 ID 按需获取图片、原生 GIF 和普通文件。Phase 2 支持原生视频和引用消息。0.5.2 新增按入站事件请求微信原生语音转文字，同时移除原始语音取件和出站语音。0.6.0 新增两个仅供管理员私聊使用的微信收藏操作。0.7.0 通过现有 `POST /actions` 支持[管理员主动发送与例行任务](#管理员主动发送与例行任务)。0.9.0 新增[私聊输入状态](#私聊输入状态)。0.10.0 开始支持原生单人群提及。0.12.0 新增管理员私聊直发、多人[原生群提及](#原生群提及)、无附加正文提醒和例行任务提及。0.13.0 新增管理员群会话直发、[微信收藏](#微信收藏)签名、入站来源 7 天有效期和媒体复用。0.14.0 新增管理员引用机器人追问及按群引用事件取原件。0.14.1 起，群里每条入站消息都需有本条原生提及或管理员引用机器人本群发言的凭据。0.15.0 在同一组接口上增加[按群授权](#按群授权)。操作总数仍为 26 个。`https://phone.invalid/v1` 仅作占位。
 
 M5 的浏览器控制台单独监听 HTTPS 端口 `38444`。控制台页面及其登录接口不属于 `/v1`，本契约不提供浏览器登录或管理路由。Hermes 仍须使用配对证书。
 
@@ -13,6 +13,7 @@ M5 的浏览器控制台单独监听 HTTPS 端口 `38444`。控制台页面及�
 | `GET /status`、`GET /capabilities` | `status.read` | 查询服务、绑定和版本能力，使用前先读状态 |
 | `POST /actions`、`POST /actions/{id}/cancel` | `actions.send` | 插件提交还需 `people.manage`。普通回复必须提供同一会话的入站事件。主动投递另需 `delivery.send` 和签名 |
 | `GET /actions/{id}`、`GET /actions/by-key`、`POST /actions/{id}/reconcile` | `actions.read` | 查原任务、取消后状态和只读补查结果 |
+| `POST /friend-requests` | `contacts.read`、`events.read`，写入还需 `actions.send` | 专属配对、绑定和管理员签名。scan 首次传 after=-1 取得当前游标。approve 与 remark 必须绑定本人私聊事件、申请行号和编号。验证票据保留在分身内，不更改授权 |
 | `GET /events`、`GET /events/stream`、`POST /events/ack` | `events.read` | `action.changed`、`message` 和 `message.revoked` |
 | `POST /uploads`、`HEAD/PATCH /uploads/{id}`、`POST /uploads/{id}/complete` | `media.write` | 上传、续传、校验、发布媒体引用 |
 | `POST /events/{event_id}/media` | `media.read` 和 `events.read` | 仅限 `wechat-native`，按入站事件取得状态或只读媒体引用 |

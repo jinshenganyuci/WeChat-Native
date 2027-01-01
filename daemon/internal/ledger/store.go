@@ -191,6 +191,11 @@ func (s *Store) initialize() error {
 			}
 			fallthrough
 		case 7:
+			if _, err := tx.Exec(applicationsSchema); err != nil {
+				return false, err
+			}
+			fallthrough
+		case 8:
 			if _, err := binding(tx); err != nil {
 				return false, err
 			}

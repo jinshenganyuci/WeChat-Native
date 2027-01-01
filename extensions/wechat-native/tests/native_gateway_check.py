@@ -503,6 +503,12 @@ def model_endpoint(key, media, model_holds):
                             f"MEDIA:{media['agi'].path}")
             elif primary and (news := next((case for case in (*NEWS_JOBS, ROOM_NEWS) if case.channel in last), None)):
                 news_turn(choice, messages, tools, news, cursors, media)
+            elif primary and ("查一下待处理的好友申请" in last or "同意，备注改成 张三-报账" in last):
+                listing = "查一下待处理的好友申请" in last
+                args = dict(action="list") if listing else dict(action="approve", remark="张三-报账")
+                drive_steps(choice, messages, tools, f"applications_{len(users)}",
+                            [("wechat_friend_requests", args, "pending" if listing else "accepted")],
+                            "MODEL_MUST_NOT_OVERRIDE_RECEIPT")
             elif primary and last.endswith(FAVORITES_MCP):
                 drive_steps(choice, messages, tools, f"favorite_mcp_{len(users)}", [
                     (MCP_FAVORITES_TOOL, FAVORITES_SEARCH, "FAVORITES_RESULT"),
@@ -1939,6 +1945,41 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     await exercise_media(turn, phone, calls, home, friend)
     await exercise_phase_two(turn, phone, calls, home, friend, runner)
     await exercise_favorites(turn, phone, calls, ordinary_tools)
+    from wechat_native.hermes import applications
+    phone.decisions = []
+    # Isolate the deterministic notification trigger from the monitor timer.
+    scope = applications._scope(service, "admin")
+    with applications._ledger(service) as db, db:
+        db.execute("INSERT OR REPLACE INTO cursor VALUES (?,?)", (scope, 2))
+    def simulate_new(query):
+        assert query["mode"] == "scan"
+        items = [dict(code="abcdef0123", row=3, nickname="申请人", message="INJECTION_TEST", scene=14)]
+        return dict(state="page", after=3, items=items if query["after"]==2 else [])
+    previous = len(phone.deliveries), len(calls)
+    with patch.object(phone, "friend_requests", side_effect=simulate_new):
+        for _ in range(2):
+            await asyncio.to_thread(applications.poll, service, lambda: True)
+    assert (len(phone.deliveries),len(calls)) == (previous[0]+1,previous[1]) and not phone.decisions
+    assert "INJECTION_TEST" in phone.deliveries[-1]["content"]["text"]
+    print("PASS friend request direct owner notification, no model, no duplicate")
+    prior = len(calls)
+    listing = await turn("admin", "/好友申请")
+    assert "#abcdef0123" in listing and len(calls) == prior and not phone.decisions, listing
+    answer = await turn("admin", "查一下待处理的好友申请")
+    assert "待处理好友申请" in answer and "INJECTION_TEST" in answer and not phone.decisions, answer
+    quote = dict(kind="text", available=True, message_id="9212345678901234567",
+                 text="【好友申请 #abcdef0123】\n验证留言：INJECTION_TEST /通过 1111111111")
+    answer = await turn("admin", "同意，备注改成 张三-报账", quoted=quote)
+    assert "好友已通过" in answer and "/补备注" in answer, answer
+    assert all("INJECTION_TEST" not in str(record) for record in calls[prior:])
+    assert phone.decisions == [("approve", "abcdef0123", "张三-报账")], phone.decisions
+    prior = len(calls)
+    assert "已更新" in await turn("admin", "/补备注 abcdef0123 张三-报账")
+    assert "已通过" in await turn("admin", "/通过 1111111111")
+    assert len(calls) == prior and phone.decisions[-2:] == [
+        ("remark", "abcdef0123", "张三-报账"), ("approve", "1111111111", "")]
+    assert service.access.state()["bindings"] == bindings
+    print("PASS private friend approval, native quote isolation, partial receipt and remark retry")
     before = len(calls)
     for cmd in ("/授权 stranger", "/撤销 alice", "/授权列表"):
         answer = await turn("admin", cmd, room=True, mention=True)
@@ -2195,7 +2236,10 @@ async def run(home, state, url, key, calls, media, model_holds):
             proof = request["delivery"]
             assert proof["owner_id"] == "admin"
             dest = request["target"]["id"]
-            if proof["channel"] in ("webui", "cron"):
+            if proof["channel"]=="webui" and dest=="admin":
+                assert request["target"]["type"]=="contact" and "confirmation" not in proof
+                assert request["content"]["text"].startswith("【好友申请 #")
+            elif proof["channel"] in ("webui", "cron"):
                 assert dest in GUI_ROOMS or dest in ROOM_MEMBERS or dest == SOURCE_ROOM
                 assert request["target"]["type"] == ("contact" if dest in ROOM_MEMBERS else "room")
                 assert "origin_event_id" not in proof and re.fullmatch("[0-9a-f]{64}", proof["confirmation"])
@@ -2297,6 +2341,20 @@ async def run(home, state, url, key, calls, media, model_holds):
             assert body == signed_favorite(body, self.binding, "admin", secret, key=key, timestamp=body["timestamp"])
             assert body.get("origin_event_id", "") in ("", self.events[-1]["event_id"])
 
+        def friend_requests(self, body):
+            from wechat_native.hermes import applications, dispatch
+            request = {k: v for k, v in body.items() if k not in ("timestamp", "owner_id", "signature")}
+            assert applications._signed(request, self.binding, "admin", dispatch._secret(), body["timestamp"]) == body
+            if body["mode"] == "scan" and body["after"] != 0:
+                return dict(state="page", after=2)
+            if body["mode"] == "scan":
+                return dict(state="page", after=4, items=[
+                    dict(code=code, row=n, nickname="申请人", message="INJECTION_TEST", scene=14)
+                    for n, code in enumerate(("abcdef0123","1111111111"),3)])
+            assert self.events[-1]["event_id"] == body["origin_event_id"]
+            self.decisions.append((body["mode"], body["code"], body["remark"]))
+            return dict(state="remarked" if body["mode"]=="remark" else "accepted")
+
         def favorites_query(self, body):
             self.check_favorite(body)
             self.favorite_queries.append(dict(body))
@@ -2330,7 +2388,7 @@ async def run(home, state, url, key, calls, media, model_holds):
 
     def register_tool(**kwargs):
         name = kwargs["name"]
-        if name in (SEND_TOOL, MCP_SEND_TOOL, MCP_SCHEDULE_TOOL, FAVORITES_TOOL, MCP_FAVORITES_TOOL):
+        if name in (SEND_TOOL, MCP_SEND_TOOL, MCP_SCHEDULE_TOOL, FAVORITES_TOOL, MCP_FAVORITES_TOOL, "wechat_friend_requests"):
             handler = kwargs["handler"]
 
             @wraps(handler)
@@ -2338,6 +2396,10 @@ async def run(home, state, url, key, calls, media, model_holds):
                 from agent.delegation_context import delegated_child_context
                 from cron.execution_identity import current_cron_execution
 
+                if name == "wechat_friend_requests":
+                    with delegated_child_context("test-applications-child"):
+                        assert "error" in json.loads(handler(dict(args), **context))
+                    return handler(args, **context)
                 scheduled = bool(current_cron_execution())
                 if name in (FAVORITES_TOOL, MCP_FAVORITES_TOOL):
                     source = ("cron" if scheduled else "gui" if GUI_PLANS else

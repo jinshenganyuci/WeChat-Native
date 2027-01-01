@@ -131,6 +131,10 @@ class Service:
                 logger.warning('permission_sync_pending')
         monitor = threading.Thread(target=reconcile, daemon=True, name="wn-grants")
         monitor.start()
+        from . import applications
+        notifications = threading.Thread(target=applications.monitor, args=(self, stop),
+                                         daemon=True, name="wn-friend-requests")
+        notifications.start()
         try:
             self.spool.sweep()
             pump = Pump(self.root / "events.sqlite", self.phone, self.route,

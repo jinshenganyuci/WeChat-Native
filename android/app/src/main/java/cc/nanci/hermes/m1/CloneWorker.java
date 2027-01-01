@@ -6,6 +6,7 @@ import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 import cc.nanci.hermes.m1.adapter.NativeAccount;
+import cc.nanci.hermes.m1.adapter.NativeApplications;
 import cc.nanci.hermes.m1.adapter.NativeJob;
 import cc.nanci.hermes.m1.adapter.NativeMention;
 import cc.nanci.hermes.m1.adapter.NativeTarget;
@@ -68,6 +69,7 @@ final class CloneWorker {
                         boolean roomMentionAvailable=NativeJob.roomMentionAvailable(ctx.getClassLoader());
                         JSONObject result=c.call(new JSONObject().put("op","hello").put("uid",Process.myUid())
                                 .put("m3",true).put("m4",true).put("phase2",true).put("voice_text",true)
+                                .put("friend_requests",NativeApplications.available(ctx.getClassLoader(),user))
                                 .put("favorites",true).put("typing",typingAvailable).put("room_mention",roomMentionAvailable)
                                 .put("room_mention_batch",roomMentionAvailable).put("quoted_media",true)
                                 .put("room_grants",true)
@@ -93,6 +95,18 @@ final class CloneWorker {
                             JSONObject task=link.call(message("poll").put("lease",PowerLease.confirmed()));
                             String op=task.getString("op");
                             if("idle".equals(op)) continue;
+                            if("friend_requests".equals(op)) {
+                                stage="friend_requests";
+                                checkBinding(task);
+                                String id=task.getString("id");
+                                require(id.matches("[a-f0-9]{32}"));
+                                identity();
+                                JSONObject response=NativeApplications.perform(ctx.getClassLoader(),user,
+                                        task.getJSONObject("request"));
+                                identity();
+                                link.call(message("friend_requests").put("id",id).put("result",response));
+                                continue;
+                            }
                             if("favorites".equals(op)) {
                                 favorites(task);
                                 continue;

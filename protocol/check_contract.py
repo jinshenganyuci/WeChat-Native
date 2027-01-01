@@ -69,7 +69,7 @@ def check_operations(doc):
         EVENT_MEDIA: "post", EVENT_TRANSCRIPT: "post", EVENT_TYPING: "post", "/uploads": "post",
         "/uploads/{id}": "head patch", "/uploads/{id}/complete": "post",
         "/media/{id}": "get head", "/diagnostics/check": "post",
-        FAVORITE_QUERY: "post", FAVORITE_ADD: "post",
+        "/friend-requests": "post", FAVORITE_QUERY: "post", FAVORITE_ADD: "post",
     }
     paths = doc["paths"]
     require(paths.keys() == expected.keys(), "unexpected route set")
@@ -81,7 +81,7 @@ def check_operations(doc):
                     "security override or missing scope at " + path)
             reserved = path in ("/contacts", "/rooms/{id}/members")
             favorite = path in (FAVORITE_QUERY, FAVORITE_ADD)
-            future = favorite or path == EVENT_TYPING
+            future = path == "/friend-requests" or favorite or path == EVENT_TYPING
             expected_m2 = ("absent" if future or path in ("/people", EVENT_MEDIA, EVENT_TRANSCRIPT)
                            else "reserved" if reserved else "handler")
             require(op["x-m2"] == expected_m2,
@@ -493,7 +493,8 @@ def check_m5(doc):
     names = {rule["if"]["properties"]["name"]["const"]: rule["then"] for rule in rules}
     send_only = {"typing", "room_mention", "room_mention_batch", "room_mention_cron",
                  "owner_dm_direct", "owner_room_direct"}
-    require(names.keys() == directions.keys() | send_only | {"favorites_owner", "room_grants"}
+    require(names.keys() == directions.keys() | send_only | {"favorites_owner", "room_grants", "friend_requests"}
+            and names["friend_requests"] == names["favorites_owner"]
             and len(rules) == len(names)
             and all(names[k]["properties"] == {"direction": {"const": "send"},
                                                "max_bytes": False, "mime_types": False}
@@ -857,7 +858,7 @@ def check_fixture(doc, fixture):
 def main():
     doc = read("openapi.json")
     require(doc["openapi"].startswith("3.1."), "OpenAPI version")
-    require(doc["info"]["version"] == "1.0.0-draft.14", "mobile protocol version")
+    require(doc["info"]["version"] == "1.0.0-draft.15", "mobile protocol version")
     require([s["url"] for s in doc["servers"]] == ["https://phone.invalid/v1"],
             "placeholder HTTPS only")
     require(doc["security"] == [{"clientCertificate": []}]

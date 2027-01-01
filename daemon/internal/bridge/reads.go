@@ -70,6 +70,8 @@ func (p *peer) nextRead() (reply, error) {
 		p.nextScan = time.Time{}
 	}
 	select {
+	case call := <-p.applications:
+		return p.requestFriend(call), nil
 	case call := <-p.favorites:
 		return p.requestFavorite(call), nil
 	case call := <-p.fetches:
@@ -135,6 +137,8 @@ func (p *peer) wait(ctx context.Context) (reply, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-p.s.wake:
+	case call := <-p.applications:
+		return p.requestFriend(call), nil
 	case call := <-p.favorites:
 		return p.requestFavorite(call), nil
 	case call := <-p.fetches:

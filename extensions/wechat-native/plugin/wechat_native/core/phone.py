@@ -324,7 +324,7 @@ class Phone:
         """Negotiate each action against the current binding and Hook connection."""
         _require((kind in ("voice", "video", "quote", "typing") and direction in ("send", "receive"))
                  or (kind == "room_grants" and direction == "receive")
-                 or (kind == "favorites_owner" and direction in ("read", "send"))
+                 or (kind in ("friend_requests", "favorites_owner") and direction in ("read", "send"))
                  or (kind in ("room_mention", "room_mention_batch", "room_mention_cron", "owner_dm_direct",
                               "owner_room_direct")
                      and direction == "send"),
@@ -407,6 +407,9 @@ class Phone:
             if delay is None or delay >= remaining:
                 raise PhoneError(0, "transcript_timeout")
             time.sleep(delay)
+
+    def friend_requests(self, body: dict) -> dict:
+        return self._json("POST", "friend-requests", body=body, timeout=20)
 
     def favorites_query(self, body: dict) -> dict:
         return self._json("POST", "favorites/query", body=body, timeout=15)

@@ -20,7 +20,7 @@ final class CurrentStore {
     private static final Pattern MAIN = Pattern.compile(
             "/data/user/999/com\\.tencent\\.mm/MicroMsg/[A-Fa-f0-9]{32}/EnMicroMsg\\.db");
     private static final Pattern FILE = Pattern.compile("[A-Za-z0-9_-]{1,100}\\.db");
-    private static final Pattern TABLE = Pattern.compile("(?i)\\bFROM\\s+(message|chatroom|rcontact)\\b");
+    private static final Pattern TABLE = Pattern.compile("(?i)\\bFROM\\s+(message|chatroom|rcontact|fmessage_msginfo)\\b");
     private static final Pattern OTHER = Pattern.compile(
             "(?i)\\b(UNION|JOIN|INTERSECT|EXCEPT|PRAGMA|ATTACH|DETACH|INSERT|UPDATE|DELETE|SELECT|WITH)\\b");
     private CurrentStore() {}

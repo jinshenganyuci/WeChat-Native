@@ -36,6 +36,7 @@ type message struct {
 	RoomGrants                                     bool            `json:"room_grants"`
 	Text                                           *string         `json:"text"`
 	NextCursor                                     string          `json:"next_cursor"`
+	Applications                                   bool            `json:"friend_requests"`
 	Favorites                                      bool            `json:"favorites"`
 	Typing                                         bool            `json:"typing"`
 	RoomMention                                    bool            `json:"room_mention"`
@@ -44,31 +45,33 @@ type message struct {
 }
 type reply map[string]any
 type peer struct {
-	s           *Service
-	c           net.Conn
-	b           model.Binding
-	task        model.Work
-	query       bool
-	lastRead    bool
-	file        *os.File
-	size        int64
-	m3          bool
-	support     model.HookSupport
-	voiceText   bool
-	quotedMedia bool
-	roomGrants  bool
-	directory   chan *directoryCall
-	fetches     chan *fetchCall
-	fetch       *fetchCall
-	done        chan struct{}
-	page        *directoryCall
-	scan        *inboxScan
-	favorites   chan *favoriteCall
-	favorite    *favoriteCall
-	lastExtra   bool
-	nextScan    time.Time
-	typings     chan *typingCall
-	typing      *typingCall
+	s            *Service
+	c            net.Conn
+	b            model.Binding
+	task         model.Work
+	query        bool
+	lastRead     bool
+	file         *os.File
+	size         int64
+	m3           bool
+	support      model.HookSupport
+	voiceText    bool
+	quotedMedia  bool
+	roomGrants   bool
+	directory    chan *directoryCall
+	fetches      chan *fetchCall
+	fetch        *fetchCall
+	done         chan struct{}
+	page         *directoryCall
+	scan         *inboxScan
+	applications chan *friendCall
+	application  *friendCall
+	favorites    chan *favoriteCall
+	favorite     *favoriteCall
+	lastExtra    bool
+	nextScan     time.Time
+	typings      chan *typingCall
+	typing       *typingCall
 }
 
 var accountPattern = regexp.MustCompile("^[a-f0-9]{64}$")
@@ -214,6 +217,9 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 			p.roomGrants = p.support.Phase2 && m.RoomGrants
 			p.support.RoomMention = p.support.Phase2 && m.RoomMention
 			p.support.RoomMentionBatch = p.support.RoomMention && m.RoomMentionBatch
+			if m.Applications {
+				p.applications = make(chan *friendCall, 4)
+			}
 			if m.Favorites {
 				p.favorites = make(chan *favoriteCall, 4)
 			}
@@ -223,7 +229,7 @@ func (p *peer) enter(ctx context.Context, m message) (reply, error) {
 	log.Printf("hook_bound_3240_999 typing=%t", p.typings != nil)
 	return reply{"op": "bound", "binding": b, "phase2": p.support.Phase2, "voice_text": p.voiceText,
 		"quoted_media": p.quotedMedia, "room_grants": p.roomGrants,
-		"favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
+		"friend_requests": p.applications != nil, "favorites": p.favorites != nil, "pre_submit_failure": true, "typing": p.typings != nil,
 		"room_mention": p.support.RoomMention, "room_mention_batch": p.support.RoomMentionBatch}, nil
 }
 
@@ -254,6 +260,10 @@ func (p *peer) handle(ctx context.Context, m message) (reply, error) {
 	if p.fetch != nil {
 		s.mu.Unlock()
 		return p.receiveFetch(m)
+	}
+	if p.application != nil || m.Op == "friend_requests" {
+		defer s.mu.Unlock()
+		return p.completeFriend(m)
 	}
 	if p.favorite != nil || m.Op == "favorites" {
 		defer s.mu.Unlock()

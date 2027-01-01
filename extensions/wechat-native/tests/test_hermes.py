@@ -210,7 +210,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_admin_keeps_native_tools_and_mcp_independent_of_message_text(self):
         native = {"memory", "web", "cronjob", "office", "tts", "stt", "synth-alias"}
-        extended = {"wechat_send"}
+        extended = {"wechat_send", "wechat_friend_requests"}
         tools = {"wechat_native": native, "cli": {"terminal", "cloud"}}
         with (patch("gateway.run._load_gateway_config", return_value={"fixture": "native"}) as cfg,
               patch("tools.toolsets._get_platform_tools", side_effect=lambda _, key: tools[key]) as selected,
@@ -228,7 +228,7 @@ class FinalDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
             _, source = self.owner_ticket("查微信收藏", group=True)
             tools["wechat_native"] = native | extended | {"wechat_favorites"}
-            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep | extended))
+            self.assertEqual(self.adapter.toolsets_for_source(source), sorted(keep | {"wechat_send"}))
 
             _, source = self.owner_ticket("查微信收藏")
             cfg.return_value = {"platform_toolsets": {"wechat_native": ["no_mcp"]}}

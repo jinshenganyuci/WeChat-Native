@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "微信手机端与 Hermes 的业务契约",
-    "version": "1.0.0-draft.14",
+    "version": "1.0.0-draft.15",
     "description": "分身用户 999，微信 8.0.81 / 3240，Hermes 通过双向 TLS 连接。当前版支持在微信发送接口长度范围内上传附件，兼容的媒体按原生类型发送。0.7.0 通过现有提交动作接口增加管理员主动发送和例行任务结果投递，见 x-admin-delivery。0.9.0 可协商原生私聊输入提示。0.10.0 可协商单人群提及。0.12.0 通过能力协商增加管理员私聊直发、多人原生群提及、仅提醒和例行任务提及，见 x-admin-delivery 和 x-room-mention。0.13.0 支持管理员群内直发和签名收藏。0.14.0 提供管理员同群引用追问及按当前引用事件取原件，见 Message 与 x-quoted-media。0.14.1 限定群消息仅由当前原生提及或管理员本人引用同群机器人消息触发。0.15.0 在现有接口增加独立群授权和同群回复，见 x-room-grants。历史能力见 x-m2 至 x-m5 和 x-phase3-profile。占位 URL 仅供契约检视。"
   },
   "servers": [
@@ -808,7 +808,10 @@
             "name": "X-Media-Reuse",
             "in": "header",
             "required": false,
-            "schema": {"type": "string", "const": "1"},
+            "schema": {
+              "type": "string",
+              "const": "1"
+            },
             "description": "允许复用同一客户端、同一绑定、声明逐项相同的已发布出站媒体。命中时返回完整长度作为 offset，仍须调用 complete 核验内容。"
           }
         ],
@@ -1867,7 +1870,12 @@
         "description": "仅限 wechat-native 同时具备 media.read 和 events.read。四个绑定头必传，无正文及查询参数。使用手机入账七天内仍获授权的原始媒体事件，或带 quoted_media=true 的群引用事件。后者用当前引用事件的外层 event_id 取同群更早的入站原件，可取图片、动图、文件或视频，响应 kind 对应 quoted.kind。原件无需单独入账。不得提交 quoted.message_id、预览、路径或发送者。撤权、事件过期、未知事件、语音或缺少受信来源均返回 404。取件不推进 ACK，不创建发送动作。超限返回 413。",
         "x-quoted-media": {
           "since": "0.14.0",
-          "peer-requires": ["m3", "m4", "phase2", "quoted_media"],
+          "peer-requires": [
+            "m3",
+            "m4",
+            "phase2",
+            "quoted_media"
+          ],
           "event-flag": "data.quoted_media",
           "lookup": "outer_quote_event_id",
           "source": "earlier_incoming_same_room",
@@ -2293,6 +2301,205 @@
         "x-phase3": "handler",
         "x-since": "0.6.0"
       }
+    },
+    "/friend-requests": {
+      "post": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Ledger"
+          },
+          {
+            "$ref": "#/components/parameters/Installation"
+          },
+          {
+            "$ref": "#/components/parameters/Account"
+          },
+          {
+            "$ref": "#/components/parameters/Epoch"
+          }
+        ],
+        "x-m2": "absent",
+        "x-m3": "absent",
+        "x-m4": "absent",
+        "x-m5": "absent",
+        "x-required-client": "wechat-native",
+        "x-required-additional-scopes": [
+          "events.read"
+        ],
+        "operationId": "friendRequests",
+        "summary": "仅限已配对主档案读取好友申请，写操作另须 actions.send 和管理员私聊事件",
+        "x-since": "0.16.0",
+        "x-required-scope": "contacts.read",
+        "x-required-origin": "owner_signature_and_dm_for_writes",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "mode",
+                  "owner_id",
+                  "timestamp",
+                  "signature"
+                ],
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "scan",
+                      "approve",
+                      "remark"
+                    ]
+                  },
+                  "owner_id": {
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "type": "integer"
+                  },
+                  "signature": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "row": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "after": {
+                    "type": "integer",
+                    "minimum": -1
+                  },
+                  "origin_event_id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{48}$"
+                  },
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{10}$"
+                  },
+                  "remark": {
+                    "type": "string",
+                    "maxLength": 32
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "当前申请页或真实审批结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "binding",
+                    "state",
+                    "after"
+                  ],
+                  "properties": {
+                    "binding": {
+                      "$ref": "#/components/schemas/Binding"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "page",
+                        "unknown",
+                        "unavailable",
+                        "accepted",
+                        "remarked",
+                        "stale",
+                        "rejected"
+                      ]
+                    },
+                    "after": {
+                      "type": "integer"
+                    },
+                    "more": {
+                      "type": "boolean"
+                    },
+                    "items": {
+                      "type": "array",
+                      "maxItems": 12,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "row",
+                          "code",
+                          "created",
+                          "nickname",
+                          "message",
+                          "scene"
+                        ],
+                        "properties": {
+                          "row": {
+                            "type": "integer"
+                          },
+                          "code": {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{10}$"
+                          },
+                          "created": {
+                            "type": "integer"
+                          },
+                          "nickname": {
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "scene": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error413"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error422"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error504"
+          },
+          "507": {
+            "$ref": "#/components/responses/Error507"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2307,7 +2514,10 @@
         "name": "X-Wechat-Room-Grants",
         "in": "header",
         "required": false,
-        "schema": {"type": "string", "const": "1"},
+        "schema": {
+          "type": "string",
+          "const": "1"
+        },
         "description": "客户端支持群专属档案的声明。读取含 room_grant 的事件页、替换已有或新启用的群授权时必须提供，缺少时返回 422 unsupported_capability。该请求头不授予任何权限。"
       },
       "Id": {
@@ -3344,6 +3554,27 @@
                 "mime_types": false
               }
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "name": {
+                  "const": "friend_requests"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "read",
+                    "send"
+                  ]
+                },
+                "max_bytes": false,
+                "mime_types": false
+              }
+            }
           }
         ]
       },
@@ -4059,20 +4290,49 @@
         "dependentSchemas": {
           "room_grant": {
             "properties": {
-              "message_id": {"pattern": "^[1-9][0-9]{0,18}$"},
-              "conversation": {"properties": {"type": {"const": "room"}}}
+              "message_id": {
+                "pattern": "^[1-9][0-9]{0,18}$"
+              },
+              "conversation": {
+                "properties": {
+                  "type": {
+                    "const": "room"
+                  }
+                }
+              }
             }
           },
           "quoted_media": {
             "properties": {
-              "kind": {"const": "quote"},
-              "message_id": {"pattern": "^[1-9][0-9]{0,18}$"},
-              "conversation": {"properties": {"type": {"const": "room"}}},
-              "mentions_self": {"const": true},
+              "kind": {
+                "const": "quote"
+              },
+              "message_id": {
+                "pattern": "^[1-9][0-9]{0,18}$"
+              },
+              "conversation": {
+                "properties": {
+                  "type": {
+                    "const": "room"
+                  }
+                }
+              },
+              "mentions_self": {
+                "const": true
+              },
               "quoted": {
                 "properties": {
-                  "available": {"const": true},
-                  "kind": {"enum": ["image", "native_gif", "file", "video"]}
+                  "available": {
+                    "const": true
+                  },
+                  "kind": {
+                    "enum": [
+                      "image",
+                      "native_gif",
+                      "file",
+                      "video"
+                    ]
+                  }
                 }
               }
             }
@@ -4108,7 +4368,11 @@
             "then": {
               "oneOf": [
                 {
-                  "not": {"required": ["owner_bot_quote"]},
+                  "not": {
+                    "required": [
+                      "owner_bot_quote"
+                    ]
+                  },
                   "properties": {
                     "mentions_all": {
                       "const": false
@@ -4134,8 +4398,14 @@
                     },
                     "quoted": {
                       "properties": {
-                        "available": {"const": true},
-                        "kind": {"not": {"const": "unknown"}}
+                        "available": {
+                          "const": true
+                        },
+                        "kind": {
+                          "not": {
+                            "const": "unknown"
+                          }
+                        }
                       }
                     },
                     "message_id": {
@@ -4158,7 +4428,11 @@
               ]
             },
             "else": {
-              "not": {"required": ["owner_bot_quote"]},
+              "not": {
+                "required": [
+                  "owner_bot_quote"
+                ]
+              },
               "properties": {
                 "mentions_all": {
                   "const": false
@@ -5936,13 +6210,28 @@
   "x-room-grants": {
     "since": "0.15.0",
     "paired-client": "wechat-native",
-    "peer-requires": ["m3", "m4", "phase2", "room_grants"],
-    "capability": {"name": "room_grants", "direction": "receive"},
+    "peer-requires": [
+      "m3",
+      "m4",
+      "phase2",
+      "room_grants"
+    ],
+    "capability": {
+      "name": "room_grants",
+      "direction": "receive"
+    },
     "require-explicit-rooms-when-active": true,
     "client-header": "X-Wechat-Room-Grants",
     "event-flag": "data.room_grant",
-    "session-scope": ["binding", "room", "sender"],
-    "triggers": ["verified_native_mention", "owner_bot_quote"],
+    "session-scope": [
+      "binding",
+      "room",
+      "sender"
+    ],
+    "triggers": [
+      "verified_native_mention",
+      "owner_bot_quote"
+    ],
     "reply-to": "same_room_event",
     "requires-friend": false,
     "allow-personal-fallback": false,
