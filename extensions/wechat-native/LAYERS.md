@@ -16,6 +16,7 @@
 
 完整构建一次校验全部文件的 SHA-256，确认修改位置唯一并编译通过后再输出。上游发布时动态选择最新稳定版，只要文件内容仍然匹配即可继续。若内容变化则停在对应检查中，核对新实现后更新指纹和补丁。
 
+- 0.18.3 沿用原有文件清单。在 tools/cronjob_consent.py 生成确认卡或延迟提案之前，向当前平台注册的适配器核实管理员私聊及原任务授权。tools/cronjob_tools.py 在模型调用入口拒绝定时执行上下文和受限微信档案。保留宿主的任务合并、快照、脚本复核和落库流程。全局审批开关、网页的确认卡与会话权限不变。
 - 定时检查使用 `--only cron`，输出 Docker-Hermes 独立检查挂载的七个文件。`cron/jobs.py`、`cron/job_definition.py`、`cron/scheduler_delivery.py` 和 `hermes_cli/web_server_cron.py` 处理任务授权、执行快照和结果投递。另需 tools/cronjob_consent.py 和 tools/cronjob_tools.py 在正常编辑接口释放外层锁后完成收件人核验，cron/delivery_outcome.py 保留同一次执行的工具发送失败。
 - 完整构建还会安装两个调度模块。`cron/scheduler.py` 为已签名的微信任务加入 `wechat_send` 工具集（含内置 MCP），保留显式空名单和全局禁用设置。`cron/scheduler_prompt.py` 说明条件推送、避免重复投递和 `[SILENT]` 的用法。独立定时测试通过同一生成器校验两个模块的上游摘要，在内存中加载受影响的函数。整镜像测试直接运行安装后的模块。
 - 运行时检查使用 `--only projects`，覆盖 `gateway/session_recovery.py` 和 `tui_gateway/methods_projects.py`。只为主档案的新微信会话设置项目。独立档案的会话平铺，旧自动项目通过宿主会话版本检查迁移，不删除会话。

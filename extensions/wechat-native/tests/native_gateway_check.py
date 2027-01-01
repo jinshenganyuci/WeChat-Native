@@ -60,6 +60,7 @@ SECOND_ROOM = "556@chatroom"
 GUI_ROOMS = {GUI_ROOM: "星河", SECOND_ROOM: "远山"}
 ROOM_MEMBERS = {"wxid_li": "小李", "wxid_wang": "小王"}
 GUI_PLANS = {}
+DM_CRON_PLANS = {}
 MENTION_TEXT = "@小李\u2005@小王\u2005"
 RETRY_TEXT = "收到后请查阅补充说明"
 SEND_OWNER = "用微信给我发消息：DELIVERY_SELF"
@@ -454,6 +455,8 @@ def model_endpoint(key, media, model_holds):
                 ], "GROUP_MODEL_UPDATED")
             elif sender == "group" and "WXCHECK_OUTBOUND_1" in last:
                 choice["message"]["content"] = f"不可代发\nMEDIA:{media['file'].path}\n![a](https://example.invalid/a.png)"
+            elif primary and (plan := next((p for prompt, p in DM_CRON_PLANS.items() if prompt in last), None)):
+                drive_steps(choice, messages, tools, plan[0], [plan[1]], "DM_CRON_OK")
             elif primary and (plan := next((p for prompt, p in GUI_PLANS.items() if prompt in last), None)):
                 drive_steps(choice, messages, tools, plan[0], plan[1], "GUI_STEPS_OK")
             elif primary and last.endswith(ROOM_REQUEST):
@@ -590,7 +593,7 @@ def configure(home, url, person, key):
     if person == "admin":
         cfg = {
             "gateway": {"multiplex_profiles": True},
-            "approvals": {"destructive_slash_confirm": True, "approvers": ["admin"], "timeout": 8},
+            "approvals": {"mode": "off", "destructive_slash_confirm": True, "approvers": ["admin"], "timeout": 8},
             "toolsets": [], "platform_toolsets": {PLATFORM: ["memory", "skills", "cronjob", "fixture"],
                                                  "cron": ["memory", "fixture"], "cli": []},
             "agent": {"service_tier": "priority", "image_input_mode": "auto"},
@@ -1032,6 +1035,8 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
     loop = asyncio.get_running_loop()
     completed = asyncio.Queue()
     confirmed = set()
+    edit_confirmed = []
+    web_resume = "恢复网页暂停任务"
 
     class Viewer:
         client_identity = {"name": f"hermes-{kind}", "kind": kind, "version": "1.0.8"}
@@ -1062,6 +1067,13 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
             async with asyncio.timeout(90):
                 while (result := await completed.get()).get("admission_id") != aid:
                     if result.get("kind") == "approval":
+                        if text == web_resume:
+                            assert result["approval_kind"] == "schedule_edit" and "once" in result["choices"]
+                            assert "网页暂停任务" in result["command"]
+                            await rpc("approval.respond", session_id=session["session_id"], choice="once",
+                                      execution_generation=result["execution_generation"], prompt_id=result["prompt_id"])
+                            edit_confirmed.append(result["approval_kind"])
+                            continue
                         case, = [job for job in NEWS_JOBS if job.request == text]
                         assert result["approval_kind"] == "schedule" and "once" in result["choices"]
                         assert result["command"] == f'<cronjob_manage> (schedule "{case.channel}")'
@@ -1198,6 +1210,17 @@ async def exercise_gui(runner, phone, calls, kind, *, history_sid=None):
                     assert answer == "NEWS_CREATED", (case.channel, answer, [sorted(r[4]) for r in calls[first:]])
                     assert len(phone.deliveries) == prior, "Scheduled update sent at creation"
             assert confirmed == {job.channel for job in NEWS_JOBS if job.recurring == (kind == "desktop")}
+            if kind == "webapp":
+                from cron import jobs
+                job = jobs.create_job("检查网页审批", "in 2h", name="网页暂停任务", deliver="local")
+                try:
+                    jobs.pause_job(job["id"])
+                    await check(web_resume, [(ROUTINE_TOOL, {"action": "resume", "job_id": job["id"]},
+                                              "scheduled")], [])
+                    assert edit_confirmed == ["schedule_edit"]
+                    assert jobs.get_job(job["id"])["state"] == "scheduled"
+                finally:
+                    jobs.remove_job(job["id"])
             print(f"PASS GUI schedule approvals {kind}", flush=True)
     finally:
         await connection.close()
@@ -1286,6 +1309,54 @@ async def exercise_news(runner, phone, service, calls):
                     else:
                         assert not queued and jobs.get_job(job["id"])["last_run_silent"]
                     print("PASS scheduled Telegram check", case.channel, "updated" if fresh else "silent", flush=True)
+
+
+async def exercise_dm_cron(turn, service):
+    """Real native tool, recipient lookup, signed store and pending-control publisher."""
+    from cron import jobs
+    from gateway.session_pending_controls import PendingControls
+    from tools import cronjob_consent
+    from wechat_native import routines
+
+    name = "AGI 更新监控"
+    register, controls = PendingControls.register, []
+
+    def watch(self, sid, key, generation, data, **kwargs):
+        controls.append(data.get("kind"))
+        return register(self, sid, key, generation, data, **kwargs)
+
+    async def run(text, action, expect, **args):
+        step = (ROUTINE_TOOL, dict(action=action, **args), expect)
+        with patch.dict(DM_CRON_PLANS, {text: ("dm_agi_" + action, step)}):
+            answer = await turn("admin", text)
+        assert answer == "DM_CRON_OK", (answer, controls)
+
+    with (patch.dict(os.environ, WN_DELIVERY_SCOPE="confirmed"),
+          patch.object(PendingControls, "register", watch),
+          patch.object(cronjob_consent, "ask_card", wraps=cronjob_consent.ask_card) as card):
+        await run("两小时后检查 AGI 更新并发到星河群", "create", "job_id", name=name,
+                  schedule="in 2h", deliver=f"{PLATFORM}:{GUI_ROOM}", prompt="检查 AGI 更新")
+        job, = [j for j in jobs.load_jobs() if j["name"] == name]
+        jid = job["id"]
+        try:
+            assert routines.authorized_targets(service, job) == {GUI_ROOM}
+            jobs.pause_job(jid)
+            assert jobs.get_job(jid)["state"] == "paused"
+            await run("把暂停的 AGI 更新监控打开", "resume", "scheduled", job_id=name)
+            resumed = jobs.get_job(jid)
+            assert resumed["state"] == "scheduled" and resumed["enabled"]
+            assert resumed[routines._AUTH] == job[routines._AUTH] and routines.grant(service, resumed)
+            await run("改成三小时后，只报新增内容", "update", "success", job_id=jid,
+                      schedule="in 3h", prompt="只报新增内容")
+            edited = jobs.get_job(jid)
+            assert edited["prompt"] == "只报新增内容" and job["next_run_at"] != edited["next_run_at"]
+            assert edited[routines._AUTH] != job[routines._AUTH]
+            assert routines.authorized_targets(service, edited) == {GUI_ROOM}
+            assert not routines.grant(service, dict(edited, deliver=f"{PLATFORM}:filehelper"))
+            assert not controls and not card.called, (controls, card.call_count)
+        finally:
+            assert jobs.remove_job(jid)
+    print("PASS owner DM native create, paused resume by name and edit without schedule cards", flush=True)
 
 
 async def exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools):
@@ -1987,6 +2058,7 @@ async def exercise(runner, phone, service, home, state, url, key, calls, progres
     assert len(calls) == before and service.access.state()["bindings"] == bindings
     await asyncio.to_thread(check_room_badges, service, name)
     await exercise_proactive(turn, phone, calls, ordinary_tools)
+    await exercise_dm_cron(turn, service)
     await exercise_routine(turn, phone, service, calls, home, friend, ordinary_tools)
     from approval import gate
     from gateway.platforms.base import SendResult

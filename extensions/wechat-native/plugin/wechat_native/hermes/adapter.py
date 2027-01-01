@@ -63,6 +63,7 @@ class NativeAdapter(BasePlatformAdapter):
     SUPPORTS_NATIVE_STREAMING = False
     supports_async_delivery = False
     file_new_session = staticmethod(projects.file_new_session)
+    direct_schedule_consent = staticmethod(routines.direct_schedule_consent)
     manual_native_routine = staticmethod(routines.manual_signer)
     isolate_native_routine = staticmethod(routines.isolate_execution)
 

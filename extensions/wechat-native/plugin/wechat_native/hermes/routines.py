@@ -34,6 +34,41 @@ def _store_is_primary(service):
     return _current_cron_store().cron_dir.resolve() == service.profiles.root.resolve() / "cron"
 
 
+def direct_schedule_consent(job=None):
+    """An operator DM authorizes this call only. Never persist an approval in the session."""
+    from ..compat import native
+    from . import cron_tools, favorites, proactive
+
+    turn = favorites._SCOPE.get()
+    if not turn or native.viewer_turn.get() is not None:
+        return False  # WebUI also opens historical WeChat conversations.
+    adapter, ticket, _ = turn
+    event = native._SESSION_TURN_EVENT.get()
+    source = getattr(event, "source", None)
+    if (not source or getattr(event, "internal", False) or native.bound_turn_origin()
+            or getattr(event, "message_id", None) != ticket.event["event_id"]
+            or not ticket.matches(source) or not favorites.owner_ticket(ticket)
+            or (getattr(adapter.gateway_runner, "adapters", None) or {}).get(adapter.platform) is not adapter
+            or native.in_delegated_child(include_subprocesses=True) or native.detached_fork_origin()
+            or cron_tools.in_execution() or native.current_cron_execution()):
+        raise AccessError("当前会话无法核实微信管理员私聊，未保存定时任务。")
+    service, actor = proactive._context()
+    if (service is not adapter.service or actor.source != "owner_dm"
+            or actor.turn != ticket.event["event_id"] or not _store_is_primary(service)):
+        raise AccessError(_DENIED)
+    actor.guard(service)
+    if job is not None:
+        if job.get("profile") not in (None, "", "default"):
+            raise AccessError(_DENIED)
+        # Removing the tag must not turn a signed route into a local-only job.
+        needs_grant = _AUTH in job or _TOOLS in job or any(
+            requested_targets(native._normalize_deliver_value(job.get(key)))
+            for key in ("deliver", "failure_deliver"))
+        if needs_grant and not grant(service, job):
+            raise AccessError("原任务的微信授权校验失败，未修改或恢复任务。")
+    return True
+
+
 def _address_is_current(service, actual, owner):
     if actual in (owner, "filehelper"):
         return True

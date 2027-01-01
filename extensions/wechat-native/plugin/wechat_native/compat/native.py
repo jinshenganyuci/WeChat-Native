@@ -8,6 +8,7 @@ from importlib import import_module
 
 
 _MODULES = {
+    'agent.turn_facade': ('detached_fork_origin',),
     'agent.image_routing': ('build_native_content_parts',),
     'agent.auxiliary_client': ('scoped_runtime_main',),
     'agent.prompt_builder': ('load_soul_md',),

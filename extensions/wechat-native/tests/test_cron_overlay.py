@@ -261,6 +261,62 @@ class CronOverlayTests(unittest.TestCase):
                          ["all", "feishu"])
         self.verified.assert_not_called()
 
+    def test_model_scheduler_rejects_children_isolated_profiles_and_background_workers(self):
+        from tools import cronjob_tools as tools
+        from cron import execution_identity
+        from gateway import session_context, session_cron
+
+        env = {"HERMES_SESSION_PLATFORM": "wechat_native", "HERMES_SESSION_CHAT_TYPE": "dm"}
+        with (patch.object(session_context, "bound_session_env", side_effect=lambda key: env.get(key, "")),
+              patch.object(tools, "cronjob", return_value="native") as call):
+            for profile in ("wx-1", "group-1"):
+                with patch.dict(env, HERMES_SESSION_PROFILE=profile):
+                    self.assertFalse(json.loads(tools._cronjob_handler({"action": "list"}))["success"])
+            for obj, method in ((jobs, "_wn_nested_manual"), (execution_identity, "current_cron_execution"),
+                                (session_cron, "current_execution")):
+                with patch.object(obj, method, return_value=True):
+                    self.assertFalse(json.loads(tools._cronjob_handler({"action": "create"}))["success"])
+            with patch.dict(env, HERMES_SESSION_PLATFORM="", HERMES_CRON_SESSION="1"):
+                self.assertFalse(json.loads(tools._cronjob_handler({"action": "resume"}))["success"])
+            token = jobs._wn_fire.set({})
+            try:
+                self.assertFalse(json.loads(tools._cronjob_handler({"action": "update"}))["success"])
+            finally:
+                jobs._wn_fire.reset(token)
+            call.assert_not_called()
+            with patch.dict(env, HERMES_SESSION_PLATFORM="local"):
+                self.assertEqual(tools._cronjob_handler({"action": "resume"}), "native")
+                self.assertTrue(call.call_args.kwargs["approve"])
+
+    def test_schedule_edit_retains_input_and_concurrency_checks_and_web_card(self):
+        from tools import cronjob_consent as consent
+
+        job = self.create(deliver="wechat_native:wxid_example")
+        updates = {"prompt": "changed"}
+        after = consent.merged_edit(job, updates)
+        env = {"HERMES_SESSION_PLATFORM": "local", "HERMES_SESSION_CHAT_TYPE": "dm"}
+        with (patch("gateway.session_context.bound_session_env", side_effect=lambda k: env.get(k, "")),
+              patch.object(jobs, "_wn_binder", return_value=Mock(return_value=True)) as binder,
+              patch.object(consent, "ask_card", return_value=None) as ask):
+            consent.approve_job_edit(job, after, updates)
+            self.assertEqual(ask.call_args.kwargs["kind"], "schedule_edit")
+            env.update(HERMES_SESSION_PLATFORM="wechat_native", HERMES_SESSION_CHAT_TYPE="group")
+            consent.approve_job_edit(job, after, updates)
+            self.assertEqual(ask.call_count, 2)
+            binder.assert_not_called()
+            env.update(HERMES_SESSION_CHAT_TYPE="dm")
+            _, inputs = consent.approve_job_edit(job, after, updates)
+            self.assertIsNotNone(inputs)
+            self.assertEqual(ask.call_count, 2)
+            with (jobs._jobs_lock(), patch.object(consent, "changed_since_card", return_value="changed script")):
+                self.assertEqual(consent.save_edit(job, updates, asked=True, shown_inputs=inputs),
+                                 (None, "changed script"))
+            with jobs._jobs_lock():
+                saved, error = consent.save_edit(dict(job, _wn_delivery="old"), updates, asked=True)
+                self.assertIsNone(saved)
+                self.assertIn("授权", error)
+            self.assertEqual(jobs.get_job(job["id"])["prompt"], job["prompt"])
+
     def test_real_manage_interface_releases_consent_lock_before_phone_lookup(self):
         from tools.cronjob_tools import cronjob
 

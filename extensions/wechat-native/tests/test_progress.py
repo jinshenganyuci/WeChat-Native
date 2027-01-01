@@ -42,6 +42,23 @@ class NoticePolicyTests(unittest.TestCase):
         self.assertIsNotNone(notices.take(SETTINGS, "dm", "file", 70))
         self.assertIsNone(notices.take(SETTINGS, "dm", "image", 100))
 
+    def test_dm_approval_visible_once_even_after_thinking_or_smart_cap(self):
+        for mode in ("simple", "smart", "detailed"):
+            cfg = dict(SETTINGS, dm_mode=mode)
+            notices = progress.Notices()
+            self.assertIsNotNone(notices.take(cfg, "dm", "thinking", 10))
+            if mode == "smart":
+                self.assertIsNotNone(notices.take(cfg, "dm", "search", 40))
+                self.assertIsNotNone(notices.take(cfg, "dm", "file", 70))
+            self.assertEqual(notices.take(cfg, "dm", "approval", notices.last + 1),
+                             {"type": "text", "text": "🔐 等待确认…"})
+            self.assertIsNone(notices.take(cfg, "dm", "approval", 180))
+        for mode, cfg in (("group", SETTINGS), ("dm", dict(SETTINGS, show_stage=False)),
+                          ("dm", dict(SETTINGS, dm_mode="off"))):
+            notices = progress.Notices()
+            notices.take(cfg, mode, "thinking", 10)
+            self.assertIsNone(notices.take(cfg, mode, "approval", 11))
+
     def test_detailed_can_indicate_additional_distinct_stages(self):
         notices = progress.Notices()
         detailed = {**SETTINGS, "group_mode": "detailed", "quote_groups": False}

@@ -68,6 +68,52 @@ class NativeRoutinesTests(unittest.TestCase):
             "cron.prompt_scan": NS(_scan_cron_prompt=lambda prompt: "denied" if prompt == "bad" else ""),
         }))
 
+    def test_only_current_authenticated_owner_dm_can_skip_native_schedule_card(self):
+        from wechat_native.compat import native
+        from wechat_native.hermes import favorites
+
+        self.signed()
+        self.actor.turn = "current"
+        adapter = self.adapter
+        adapter.platform = "wechat_native"
+        adapter.gateway_runner = NS(adapters={adapter.platform: adapter})
+        ticket = NS(owner=True, profile="default", matches=Mock(return_value=True),
+                    event={"event_id": self.actor.turn, "data": {
+                        "direction": "incoming", "sender_id": self.own,
+                        "conversation": {"type": "contact", "id": self.own}}})
+        scope = Mock(return_value=(adapter, ticket, None))
+        event = NS(source=NS(), message_id=self.actor.turn, internal=False)
+        viewer = Mock(return_value=None)
+        env = dict(viewer_turn=NS(get=viewer), _SESSION_TURN_EVENT=NS(get=lambda: event),
+                   bound_turn_origin=Mock(return_value=None), detached_fork_origin=Mock(return_value=None),
+                   current_cron_execution=Mock(return_value=None), current_execution=Mock(return_value=None),
+                   bound_session_env=Mock(return_value=""), in_delegated_child=Mock(return_value=False))
+        with (patch.object(favorites, "_SCOPE", NS(get=scope)), patch.dict(vars(native), env)):
+            direct = routines.direct_schedule_consent
+            self.assertTrue(direct())
+            self.assertTrue(direct(self.job))
+            self.assertTrue(direct({"deliver": "local"}))
+            for job in (dict(self.job, prompt="forged"), dict(self.job, deliver="wechat_native:filehelper"),
+                        {"deliver": "wechat_native"}, {"failure_deliver": "wechat_native:owner"},
+                        {"deliver": "local", "profile": "friend"}):
+                with self.assertRaises(routines.AccessError):
+                    direct(job)
+            for obj, key, value in ((event, "message_id", "stale"), (event, "internal", True),
+                                    (self.actor, "source", "owner_room"), (self.actor, "source", "webui"),
+                                    (self.actor, "turn", "other"), (ticket, "owner", False),
+                                    (ticket, "profile", "group-1"), (ticket.matches, "return_value", False),
+                                    (adapter.gateway_runner, "adapters", {}), (self, "live_store", self.root)):
+                with patch.object(obj, key, value), self.assertRaises(routines.AccessError):
+                    direct()
+            for key in ("bound_turn_origin", "current_cron_execution", "current_execution",
+                        "detached_fork_origin", "in_delegated_child", "bound_session_env"):
+                with patch.object(env[key], "return_value", True), self.assertRaises(routines.AccessError):
+                    direct()
+            viewer.return_value = object()
+            self.assertFalse(direct())
+            viewer.return_value, scope.return_value = None, None
+            self.assertFalse(direct())
+
     def _native_create(self, **kwargs):
         job = {**self.job, **kwargs, "next_run_at": "tomorrow"}
         self.binding.get()(job)

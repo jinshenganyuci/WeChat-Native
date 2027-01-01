@@ -1,5 +1,5 @@
 {
-  "epoch": 6,
+  "epoch": 7,
   "backward_compatible": true,
-  "migration": "Requires a Docker-Hermes rebuild with the 0.18.0 host adapters for Hermes 1.1.2. Keep phone 0.15.0 and existing pairing. Finish pending group deletions before rolling back an image. Revoked group profiles and their history cannot be restored by rollback."
+  "migration": "Requires a Docker-Hermes rebuild with the 0.18.3 host adapters for Hermes 1.1.2. Keep the existing phone software and pairing. Finish pending group deletions before rolling back an image. Revoked group profiles and their history cannot be restored by rollback."
 }

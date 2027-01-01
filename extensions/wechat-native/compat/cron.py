@@ -642,14 +642,53 @@ _FIRE_EDITS = (
     _insert('        clear_cancel(execution_id)\n        exit_cron_execution(_identity_token)',
             '        _wn_fire.reset(_wn_token)\n'),
 )
+_DM_CONSENT = '''def _wn_direct_schedule(job=None):
+    # Only the in-process adapter can vouch for the actual inbound ticket.
+    # A platform string, cron origin or a WebUI viewer of that same chat cannot.
+    from gateway.session_context import bound_session_env
+    if (bound_session_env("HERMES_SESSION_PLATFORM") != "wechat_native"
+            or bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"):
+        return False
+    check = cron_jobs._wn_binder("direct_schedule_consent")
+    return callable(check) and check(job) is True
+
+
+'''
+
+_MODEL_CRON_GUARD = '''    from gateway.session_context import bound_session_env
+    from gateway.session_cron import current_execution
+    from cron.execution_identity import current_cron_execution
+    if (bound_session_env("HERMES_CRON_SESSION") or current_execution() or current_cron_execution()
+            or cron_jobs._wn_fire.get() is not None):
+        return tool_error("定时任务执行期间不能管理定时任务。", success=False)
+    if (bound_session_env("HERMES_SESSION_PLATFORM") == "wechat_native"
+            and (bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
+                 or cron_jobs._wn_nested_manual())):
+        return tool_error("微信独立档案或子智能体不能管理定时任务。", success=False)
+'''
+
 _MANAGE_EDITS = {
     "tools/cronjob_tools.py": (
+        _insert('    _mon_script, _mon_url = _split_monitor_arg(args.get("monitor"),', _MODEL_CRON_GUARD),
         ('        updated, refused = consent.save_edit(job, updates, asked=a["approve"],',
          '        updated, refused = consent.save_edit(job, updates, _wn_defer=True, asked=a["approve"],'),
         _insert('    if refused:\n        return tool_error(refused, success=False)\n    _notify_provider_jobs_changed_safe()',
                 '    if callable(updated):\n        updated = updated()\n'),
     ),
     "tools/cronjob_consent.py": (
+        _insert('def _skip_reason(pattern_key: str)', _DM_CONSENT),
+        _insert('        outward = outward_reasons(job)\n',
+                '        if shown is None and not offering() and _wn_direct_schedule():\n'
+                '            self.tier = "asked"\n'
+                '            return\n'),
+        _insert('    changes = [f"{label}: {show(job)',
+                '    _wn_direct = _wn_direct_schedule(job)\n'),
+        _insert('    previewed = after.get("next_run_at") if cron_jobs.effective_job_state(after)',
+                '    if _wn_direct:\n'
+                '        return None, seen  # Retain the script and folder recheck in save_edit.\n'),
+        _insert('    if asked and _edit_fingerprint(current) != _edit_fingerprint(job):',
+                '    if asked and any(current.get(k) != job.get(k) for k in ("_wn_delivery", "_wn_tools", "_wn_manual")):\n'
+                '        return None, "微信任务授权已变化，请重新读取任务。"\n'),
         ('def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool,',
          'def save_edit(job: dict[str, Any], updates: dict[str, Any], *, asked: bool, _wn_defer=False,'),
         ('return cron_jobs.update_job(job["id"], updates, shown_next_run=shown_next_run), None',

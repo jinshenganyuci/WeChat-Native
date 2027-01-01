@@ -30,14 +30,17 @@ class Notices:
 
     def take(self, settings, chat_type, stage, elapsed):
         mode = settings[chat_type + "_mode"]
+        # A private wait needs a human response. A previous thinking notice,
+        # flood interval or smart cap must not make the wait invisible.
+        urgent = chat_type == "dm" and stage == "approval" and settings["show_stage"]
         if (mode == "off" or stage == "sending" or elapsed < settings["delay_seconds"]
-                or self.seen and elapsed - self.last < settings["interval_seconds"]):
+                or not urgent and self.seen and elapsed - self.last < settings["interval_seconds"]):
             return None
         if not settings["show_stage"] or stage not in _STAGES:
             stage = "processing"
-        if stage in self.seen or (mode == "simple" and self.seen):
+        if stage in self.seen or (not urgent and mode == "simple" and self.seen):
             return None
-        if mode == "smart" and self.seen and (len(self.seen) >= 3 or stage in ("thinking", "processing")):
+        if not urgent and mode == "smart" and self.seen and (len(self.seen) >= 3 or stage in ("thinking", "processing")):
             return None
         self.seen.add(stage)
         self.last = elapsed
