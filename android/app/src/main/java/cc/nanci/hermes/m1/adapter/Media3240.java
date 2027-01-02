@@ -108,7 +108,7 @@ final class Media3240 {
     // Called only by IncomingMedia after checking the sender and the exact
     // message, or a quoted source in the same conversation. Do not read the
     // emoji store at inbox-scan time: the message often precedes the bytes.
-    static Source stickerSource(ClassLoader loader, Object row, long type, boolean first) throws Exception {
+    static Source stickerSource(ClassLoader loader, Object row, long type, boolean ignoredDownloadClaim) throws Exception {
         String key;
         if (type == 47) {
             // The image-path column can be empty. Reuse the native parser for
@@ -129,16 +129,16 @@ final class Media3240 {
         if (emoji == null) throw new Missing("pending");
         if (!key.equalsIgnoreCase((String) loader.loadClass(EMOJI).getMethod("getMd5").invoke(emoji)))
             throw new Missing("unavailable");
-        return emojiSource(loader, manager, emoji, true, first);
+        return emojiSource(loader, manager, emoji, true);
     }
 
     // Outgoing gallery verification must continue to require a real GIF.
     static Source gifSource(ClassLoader loader, Object manager, Object emoji) throws Exception {
-        return emojiSource(loader, manager, emoji, false, false);
+        return emojiSource(loader, manager, emoji, false);
     }
 
     private static Source emojiSource(ClassLoader loader, Object manager, Object emoji,
-                                      boolean incoming, boolean first) throws Exception {
+                                      boolean incoming) throws Exception {
         if (emoji == null) throw new Missing("pending");
         Class<?> info = loader.loadClass(EMOJI);
         String group = (String) info.getMethod("getGroupId").invoke(emoji);
@@ -147,10 +147,11 @@ final class Media3240 {
         if (path == null || path.isEmpty()) throw new Missing("pending");
         if (!under(path, root(loader, "emoji"))) throw new Missing("unavailable");
         long size = length(loader, path);
-        // On the first authorized read, let WeChat's own manager resolve the
-        // resource even before its VFS cache is populated. Further cold-cache
-        // polls only inspect availability. Never download a message-supplied URL.
-        if (size <= 0 && !first) throw new Missing("pending");
+        // The one-shot download claim may have been consumed before N(key)
+        // returned metadata. E(item) is a native read, not a download request.
+        // Allow each authorized poll to read it. On an empty VFS cache the
+        // bytes must match this exact sticker key before they leave the phone.
+        if (size <= 0 && !incoming) throw new Missing("pending");
         if (size > NativeJob.MAX_MEDIA_BYTES) throw new Missing("too_large");
         if (size > 0 && size < 16) throw new Missing("pending");
         if (size >= 16 && ((int) info.getMethod("a2").invoke(emoji) & 1) == 0) {
@@ -179,7 +180,7 @@ final class Media3240 {
                         expected = (String) info.getMethod("getMd5").invoke(emoji);
                     if (count != size || !NativeReceipt.hex(md5.digest()).equalsIgnoreCase(expected))
                         throw new Missing(incoming ? "pending" : "unavailable");
-                    InputStream verified = new StickerStream(open(loader, path), md5, expected);
+                    InputStream verified = new VerifiedStream(open(loader, path), md5, expected);
                     return new Source(format.filename, format.mime, size, verified);
                 }
             } catch (java.io.EOFException incomplete) {
@@ -226,12 +227,12 @@ final class Media3240 {
     }
 
     // IncomingMedia.complete reads EOF before it commits the attachment. Confirm
-    // the VFS data still matches this emoji even if the cache changed after the scan.
-    private static final class StickerStream extends DigestInputStream {
+    // the VFS bytes still match this resource if the cache changes during the read.
+    private static final class VerifiedStream extends DigestInputStream {
         private final String expected;
         private boolean verified;
 
-        StickerStream(InputStream in, MessageDigest digest, String expected) {
+        VerifiedStream(InputStream in, MessageDigest digest, String expected) {
             super(in, digest);
             this.expected = expected;
         }
@@ -291,7 +292,12 @@ final class Media3240 {
             String id = NativeDownload.mediaId(payload, app);
             if (id != null) {
                 Object existing = NativeDownload.byMediaId(loader, id);
-                if (existing != null) return returnedFile(login, h, app, existing, id, name, size);
+                if (existing != null) {
+                    Class<?> fields = loader.loadClass("tm.s");
+                    if (!fields.getField("field_isUpload").getBoolean(existing))
+                        return reusedDownload(media, app, existing, id, name, size);
+                    return returnedFile(login, h, app, existing, id, name, size);
+                }
             }
             if (first) NativeDownload.document(media, app, name, size);
             throw new Missing("pending");
@@ -310,6 +316,40 @@ final class Media3240 {
         if (!documentPath(login, path)) throw new Missing("unavailable");
         if (length(loader, path) != size) throw new Missing("pending");
         return new Source(name, "application/octet-stream", size, open(loader, path));
+    }
+
+    // 3240 may retain ONE completed download for several occurrences of
+    // a native resource. Its msgInfoId can precede a resend or follow the
+    // original being quoted. The active grant still belongs to THIS receipt.
+    // Only the real native id, bound chat and a verified payload can bridge
+    // that gap. Neither a title nor the 32-bit fallback establishes identity.
+    private static Source reusedDownload(IncomingMedia.Verified media, Object app, Object record,
+                                         String id, String name, long size) throws Exception {
+        ClassLoader loader = media.login.loader;
+        NativeInbox.Header h = media.header;
+        Class<?> f = loader.loadClass("tm.s"), payload = loader.loadClass("oz0.r");
+        String expected = (String) payload.getField("u").get(app);
+        if (!id.equals(payload.getField("q").get(app))
+                || !id.equals(f.getField("field_mediaSvrId").get(record))
+                || !h.chat.equals(f.getField("field_msgInfoTalker").get(record))
+                || f.getField("field_msgInfoId").getLong(record) <= 0
+                || f.getField("field_type").getLong(record) != 6
+                || f.getField("field_isUpload").getBoolean(record)
+                || f.getField("field_totalLen").getLong(record) != size
+                || !GalleryGif.validKey(expected)) throw new Missing("unavailable");
+        long status = f.getField("field_status").getLong(record);
+        long offset = f.getField("field_offset").getLong(record);
+        if (status == 101 && offset >= 0 && offset <= size) throw new Missing("pending");
+        if (status != 199 || offset != size) throw new Missing("unavailable");
+        String path = (String) f.getField("field_fileFullPath").get(record);
+        media.recheck();
+        if (!documentPath(media.login, path) || length(loader, path) != size || !media.login.valid())
+            throw new Missing("unavailable");
+        // The daemon only publishes after complete() has checked the exact
+        // stream at EOF and revalidated the original (and outer quote).
+        MessageDigest digest = MessageDigest.getInstance("MD5");
+        return new Source(name, "application/octet-stream", size,
+                new VerifiedStream(open(loader, path), digest, expected));
     }
 
     // A recipient can forward our own file back. In that case 3240 can keep just

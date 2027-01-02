@@ -341,13 +341,33 @@ class MediaTest(unittest.TestCase):
             calls = self.wire(Reply(dict(binding=BINDING, event_id=EVENT["event_id"], state=state, kind="file")))
             with self.assertRaises(PhoneError) as err:
                 self.phone.fetch_media(EVENT, self.home)
-            self.assertEqual(err.exception.code, expected)
+            self.assertEqual((err.exception.status, err.exception.code), (200, expected))
             self.assertEqual(len(calls), 1)
-        for status, expected in ((404, "media_unavailable"), (413, "media_too_large"), (422, "invalid_media")):
+        for status, expected in ((404, "media_event_missing"), (410, "media_expired"),
+                                 (413, "media_too_large"), (422, "invalid_media")):
             self.wire(Reply({}, status))
             with self.assertRaises(PhoneError) as err:
                 self.phone.fetch_media(EVENT, self.home)
-            self.assertEqual(err.exception.code, expected)
+            self.assertEqual((err.exception.status, err.exception.code), (status, expected))
+
+    def test_ready_event_with_missing_or_expired_bytes_keeps_exact_failure(self):
+        for status, expected in ((404, "media_handle_missing"), (410, "media_expired")):
+            calls = self.wire(pickup(b"test"), Reply({}, status))
+            with self.assertRaises(PhoneError) as err:
+                self.phone.fetch_media(EVENT, self.home)
+            self.assertEqual((err.exception.status, err.exception.code), (status, expected))
+            self.assertEqual([c.args[0] for c in calls], ["POST", "GET"])
+            self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_media_missing_status_cannot_mask_an_explicit_denial(self):
+        for status, code in ((404, "scope_denied"), (410, "binding_mismatch"), (422, "target_denied")):
+            denied = Reply({}, status)
+            denied.headers["X-Error-Code"] = code
+            calls = self.wire(denied)
+            with self.assertRaises(PhoneError) as err:
+                self.phone.fetch_media(EVENT, self.home)
+            self.assertEqual((err.exception.status, err.exception.code), (status, code))
+            self.assertEqual(len(calls), 1)
 
     def test_verified_originals_use_mime_not_untrusted_extension(self):
         for data, kind, mime, suffix in [(b"\x89PNG\r\n\x1a\n", "image", "image/png", ".png"),

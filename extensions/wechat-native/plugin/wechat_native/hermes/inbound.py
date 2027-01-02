@@ -20,7 +20,10 @@ class InboundError(Exception):
 _ERRORS = {
     "thumbnail_only": "微信目前只有缩略图，无法识别原图。请发送原图或以文件形式发送。",
     "media_pending": "微信还没下载完这个附件，请稍后再发一次。",
-    "media_unavailable": "微信无法读取这个附件，可能尚未下载或已过期。请重新发送原件。",
+    "media_unavailable": "手机微信未能提供附件原件。请在分身微信中检查原件能否打开。",
+    "media_event_missing": "手机端找不到可读取的附件消息，请重新发送原件。",
+    "media_handle_missing": "手机端已找到附件，但下载时无法再读取该原件。请稍后重试。",
+    "media_expired": "手机端的附件缓存已过期，请重新发送原件。",
     "media_too_large": "这个附件超过了接收大小限制，请压缩或拆分后再发。",
     "invalid_media": "这个附件未通过内容校验，无法读取。请重新发送原件。",
     "media_storage": "无法安全保存这个附件，请检查智能体的缓存目录和剩余空间。",
@@ -101,12 +104,22 @@ def _cache(home: Path, kind: str) -> Path:
     return directory
 
 
-def _fetch(phone, event, directory, allowed, *, via_quote=False):
+def _media_seq(event):
+    seq = event.get("seq")
+    return seq if type(seq) is int and 0 < seq < 2**63 else 0
+
+
+def _fetch(phone, event, directory, allowed, *, via_quote=False, quote_event=None):
     # Only poll the same inbound object while WeChat is downloading it. No
     # outbound action or message submission is involved in this retry loop.
     # The first request can start one native download. Larger documents
     # often outlive the first few polls. Re-open only the same event.
     kind = event["data"]["quoted"]["kind"] if via_quote else event["data"]["kind"]
+    # Older phones fetch a previous event for a quote. Keep that separate
+    # from both a direct attachment and a native lookup via the outer quote.
+    origin = "native_quote" if via_quote else "history_quote" if quote_event is not None else "direct"
+    seq, source_seq = _media_seq(quote_event or event), _media_seq(event)
+    label = kind if kind in _CACHE else "unknown"
     # A single native fetch may already have taken 55 seconds. Give deferred
     # downloads a bounded chance to finish, independently of transport errors.
     budget = {"file": 120, "video": 120, "native_gif": 90}.get(kind, 45)
@@ -124,14 +137,17 @@ def _fetch(phone, event, directory, allowed, *, via_quote=False):
         except PhoneError as exc:
             transient = _transient(exc)
             failures += int(transient)
-            if (delay is None or (exc.code != "media_pending" and not transient) or failures > 4
+            pending = exc.code == "media_pending" and exc.status in (0, 200)
+            status = exc.status if type(exc.status) is int and 100 <= exc.status <= 599 else 0
+            if (delay is None or (not pending and not transient) or failures > 4
                     or time.monotonic() - started + delay > budget):
-                log.warning("inbound_media kind=%s quoted=%s attempts=%d result=%s", kind, via_quote, attempt,
-                            exc.code if exc.code in _ERRORS else "unknown")
+                log.warning("inbound_media seq=%d source_seq=%d kind=%s origin=%s attempts=%d status=%d "
+                            "result=%s elapsed_ms=%d", seq, source_seq, label, origin, attempt, status,
+                            exc.code if exc.code in _ERRORS else "unknown", int((time.monotonic() - started) * 1000))
                 raise
             if attempt == 1:
-                log.info("inbound_media kind=%s quoted=%s result=%s", kind, via_quote,
-                         "retry" if transient else "pending")
+                log.info("inbound_media seq=%d source_seq=%d kind=%s origin=%s status=%d result=%s",
+                         seq, source_seq, label, origin, status, "retry" if transient else "pending")
             # Don't hold a download slot for the full backoff after revocation.
             while allowed is not None and delay > 2:
                 time.sleep(2)
@@ -140,8 +156,8 @@ def _fetch(phone, event, directory, allowed, *, via_quote=False):
                 delay -= 2
             time.sleep(delay)
         else:
-            log.info("inbound_media kind=%s quoted=%s attempts=%d result=ready elapsed_ms=%d",
-                     kind, via_quote, attempt, int((time.monotonic() - started) * 1000))
+            log.info("inbound_media seq=%d source_seq=%d kind=%s origin=%s attempts=%d result=ready elapsed_ms=%d",
+                     seq, source_seq, label, origin, attempt, int((time.monotonic() - started) * 1000))
             return media
 
 
@@ -206,7 +222,7 @@ def _private_file(path, stage):
     return info.st_size
 
 
-def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=False):
+def _attachment(phone, event, home, kind, allowed, *, via_quote=False, quote_event=None, group=False):
     from ..compat.native import MessageType, clean_attachment_filename
 
     cache = _cache(home, kind)
@@ -214,7 +230,7 @@ def _attachment(phone, event, home, kind, allowed, *, via_quote=False, group=Fal
     prefix = "wn_" + hashlib.sha256(scope).hexdigest()[:24] + "_"
     with TemporaryDirectory(prefix=prefix, dir=cache) as tmp:
         stage = Path(tmp)
-        media = _fetch(phone, event, stage, allowed, via_quote=via_quote)
+        media = _fetch(phone, event, stage, allowed, via_quote=via_quote, quote_event=quote_event)
         if event["binding"] != phone.binding:
             raise PhoneError(409, "binding_mismatch")
         if media.get("quality") in ("thumb", "thumbnail"):
@@ -320,7 +336,7 @@ def _quoted_attachment(phone, event, home, allowed, resolve_quote):
             return fields
         attachment = _attachment(phone, original.event, home, ref["kind"],
                                  lambda: allowed() and original.allowed(), via_quote=original.via_quote,
-                                 group=data.get("room_grant") is True)
+                                 quote_event=event, group=data.get("room_grant") is True)
     except PhoneError as exc:
         if exc.code in ("binding_mismatch", "ledger_mismatch", "disabled") or (
                 exc.code == "cancelled" and not allowed()):

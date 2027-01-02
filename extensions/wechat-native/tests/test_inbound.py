@@ -462,7 +462,7 @@ class InboundTests(unittest.TestCase):
                 self.prepare()
             self.assertEqual(wait.call_args_list, [call(1), call(2), call(4)] + [call(8)] * 14)
             self.assertEqual(self.phone.fetch_media.call_count, 18)
-        for code, msg in (("thumbnail_only", "缩略图"), ("media_unavailable", "过期"),
+        for code, msg in (("thumbnail_only", "缩略图"), ("media_unavailable", "未能提供"),
                           ("media_too_large", "大小"), ("invalid_media", "校验"),
                           ("media_cache_full", "缓存名额"), ("insufficient_storage", "可用存储空间"),
                           ("transport secret-path", "取回"), ("binding_mismatch", "绑定")):
@@ -473,6 +473,53 @@ class InboundTests(unittest.TestCase):
             self.assertNotIn("secret-path", str(err.exception))
             self.phone.fetch_media.assert_called_once()
         self.assertEqual(list((self.home / "cache/documents").iterdir()), [])
+
+    def test_direct_and_quoted_failures_are_distinct_final_and_redacted(self):
+        original = dict(self.event, seq=23, event_id="private-source")
+        ref = dict(message_id="200", kind="file", available=True, path="/private-path")
+        with patch("wechat_native.inbound.time.sleep") as wait:
+            for mode in ("direct", "native_quote", "history_quote"):
+                for status, code, hint in ((200, "media_unavailable", "未能提供"),
+                                           (404, "media_event_missing", "附件消息"),
+                                           (404, "media_handle_missing", "下载时"),
+                                           (410, "media_expired", "缓存已过期")):
+                    with self.subTest(mode=mode, code=code):
+                        self.event = dict(original, seq=52, event_id="private-event", data=dict(original["data"]))
+                        native = mode == "native_quote"
+                        fetch = self.phone.fetch_quoted_media if native else self.phone.fetch_media
+                        fetch.reset_mock()
+                        fetch.side_effect = PhoneError(status, code)
+                        with self.assertLogs("wechat_native", level="WARNING") as logs:
+                            if mode == "direct":
+                                with self.assertRaises(InboundError) as failure:
+                                    self.prepare()
+                                feedback = str(failure.exception)
+                            else:
+                                self.event["data"].update(kind="quote", quoted=ref, text="private-question")
+                                resolved = QuotedMedia(self.event if native else original, lambda: True, via_quote=native)
+                                msg = self.prepare(allowed=lambda: True, resolve_quote=lambda: resolved)
+                                self.assertEqual(msg.text, "private-question")
+                                self.assertFalse(msg.media_urls)
+                                feedback = msg.reply_to_text
+                        self.assertIn(hint, feedback)
+                        if status != 410:
+                            self.assertNotIn("过期", feedback)
+                        fetch.assert_called_once()
+                        wait.assert_not_called()
+                        line, = logs.output
+                        self.assertIn("seq=52 source_seq=" + ("23" if mode == "history_quote" else "52"), line)
+                        self.assertIn(f"kind=file origin={mode} attempts=1 status={status} result={code}", line)
+                        self.assertNotIn("private-", line + feedback)
+
+    def test_unsafe_error_metadata_is_not_logged(self):
+        self.event["seq"] = "unsafe-seq"
+        self.phone.fetch_media.side_effect = PhoneError(0, "unsafe-path")
+        with self.assertLogs("wechat_native", level="WARNING") as logs, self.assertRaises(InboundError):
+            self.prepare()
+        line, = logs.output
+        self.assertIn("seq=0", line)
+        self.assertIn("result=unknown", line)
+        self.assertNotIn("unsafe-", line)
 
     def test_transient_disconnect_only_reopens_same_event(self):
         attempts = []

@@ -309,7 +309,8 @@ public final class NativeInbox {
         }
 
         boolean waitingForServer(String self, Set<String> people) {
-            return local > 0 && server == 0 && !room && (type == 49 || "file".equals(kind()))
+            return local > 0 && server == 0 && !room
+                    && (type == 49 || "file".equals(kind()) || "native_gif".equals(kind()))
                     && NativeDirectory.personal(sender, self) && people.contains(sender);
         }
 

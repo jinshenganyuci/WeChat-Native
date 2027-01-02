@@ -259,6 +259,16 @@ final class CloneWorker {
             return;
         } catch(IncomingMedia.Missing missing) {
             state=missing.state;
+            if ("unavailable".equals(state)) {
+                // Fixed locations only. Never log a native exception message,
+                // file name, path, chat, private identifier or media locator.
+                StackTraceElement[] trace=missing.getStackTrace();
+                if (trace.length>0) {
+                    StackTraceElement at=trace[0];
+                    Log.w(TAG,"media unavailable origin="+(task.has("quoted_message_id")?"quote":"direct")
+                            +" at="+at.getFileName()+":"+at.getLineNumber());
+                }
+            }
         } catch(Exception|LinkageError problem) {
             // Suppress native filenames, WCDB arguments and message bodies.
             Log.w(TAG,"fetch unavailable "+problem.getClass().getSimpleName());

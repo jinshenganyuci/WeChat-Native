@@ -49,6 +49,23 @@ final class ReceiptInspection {
                 out.append(" verified=").append(v.header.type);
                 if ("file".equals(kind)) document(v, out);
                 else if ("native_gif".equals(kind)) sticker(v, out);
+                // Exercise the exact consumer path down to EOF, including
+                // the final digest and grant recheck. No bytes leave the app.
+                task.put("kind", kind).put("start_download", false);
+                try (IncomingMedia media = IncomingMedia.open(loader, self, task, null)) {
+                    if (media.size > 2 * 1024 * 1024L) {
+                        out.append(" above_audit_limit");
+                    } else {
+                        byte[] buffer = new byte[32768];
+                        for (long remaining = media.size; remaining > 0;) {
+                            int amount = (int) Math.min(remaining, buffer.length);
+                            media.read(buffer, amount);
+                            remaining -= amount;
+                        }
+                        media.complete();
+                        out.append(" complete=").append(media.size).append(" mime=").append(media.mime);
+                    }
+                }
             } catch (Exception | LinkageError problem) {
                 failure(out, problem);
             }
@@ -112,10 +129,7 @@ final class ReceiptInspection {
         Object matching = id == null ? null : NativeDownload.byMediaId(loader, id);
         if (matching != null) record(v, out, f, matching, id, size);
         else out.append("empty");
-        // false is mandatory. Never start a transfer or issue a new native grant.
-        IncomingMedia.Source source = Media3240.document(v, false);
-        source.stream.close();
-        out.append(" readable");
+        // The caller will pass only this exact verified event to open().
     }
 
     private static void record(IncomingMedia.Verified v, StringBuilder out, Class<?> f, Object row,
@@ -147,10 +161,5 @@ final class ReceiptInspection {
         out.append(" stickerKeyMatches=").append(key.equalsIgnoreCase((String)c.getMethod("getMd5").invoke(info)))
                 .append(" wrapped=").append(((int)c.getMethod("a2").invoke(info) & 1) != 0)
                 .append(" inCache=").append(under).append(" length=").append(under ? Media3240.length(loader,path) : -1);
-        if (under && Media3240.length(loader,path)>0) {
-            IncomingMedia.Source source = Media3240.stickerSource(loader, v.row, v.header.type, false);
-            source.stream.close();
-            out.append(" mime=").append(source.mime);
-        }
     }
 }

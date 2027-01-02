@@ -297,13 +297,16 @@ def fetch(phone: Phone, event, directory, *, quoted=False):
     _require(isinstance(kind, str) and kind in _MIME, "invalid_event")
     event_id = event["event_id"]
     capability = phone.require_capability(kind, "receive") if kind == "video" else None
+    reading_bytes = False
     try:
         obj = phone._json("POST", f"events/{event_id}/media", timeout=60)
         _require(obj.get("event_id") == event_id and obj.get("kind") == kind, "invalid_media")
         state = obj.get("state")
         _require(isinstance(state, str))
         if state in _UNAVAILABLE:
-            raise PhoneError(0, _UNAVAILABLE[state])
+            # A valid native reply is distinct from a missing event, an
+            # expired media handle or a failure before any HTTP response.
+            raise PhoneError(200, _UNAVAILABLE[state])
         _require(state == "ready")
         _reference(obj, kind, incoming=True)
         # Apply the caller's download budget before anything reaches disk.
@@ -314,11 +317,15 @@ def fetch(phone: Phone, event, directory, *, quoted=False):
         if capability is not None:
             _check_clip(capability, obj["mime_type"], obj["bytes"])
         _name(obj.get("filename"))
+        reading_bytes = True
         path = _save(phone, obj, directory)
     except PhoneError as exc:
-        if exc.code == "unsupported_capability":
+        # Preserve explicit authorization and binding errors even if paired
+        # with an unexpected HTTP status. Never retry a different locator.
+        if exc.code not in ("http", "not_found", "media_expired", "payload_too_large", "invalid_content"):
             raise
-        code = {404: "media_unavailable", 410: "media_unavailable", 413: "media_too_large",
+        code = {404: "media_handle_missing" if reading_bytes else "media_event_missing",
+                410: "media_expired", 413: "media_too_large",
                 422: "invalid_media"}.get(exc.status)
         if code:
             raise PhoneError(exc.status, code) from None

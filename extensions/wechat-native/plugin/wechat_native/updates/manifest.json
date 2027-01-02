@@ -1,7 +1,7 @@
 {
   "contract": "cf26be0565a508460ed49b5276fa103fa9df1c9b54efad5bbac562838aa6f934",
-  "payload": "6bea73aecf5c6011fb9b6160380bbe1b0441630dc908ddc34ed1cd58662e6ede",
+  "payload": "5587f4908ce34a2816dc5eecd0ddc13608d04eed883a7255e7ff1573c3eecd5f",
   "schema": 1,
-  "version": "0.18.4",
-  "signature": "80a0c9b39f2c607d438c9d0216e20391dba4654519a65c28b94dcce191f9307ef6698dbead9311efb09976a6f030bd3f0335b12e4faa67899cf6f4a8af71d50c"
+  "version": "0.18.5",
+  "signature": "00c8ce9c3af95658457dcb82adf39e46f0d2ccfe3d8299d05b77fa5d463fde48ed6183f3158d9ea1eca27976844654a5acbb831c49f0bc360f734d734eb1d201"
 }

@@ -177,6 +177,20 @@ public final class NativeInboxTest {
         assertNull(missing.recipients(SELF, null));
     }
 
+    @Test public void onlyAuthorizedPrivateStickersWaitForALateServerId() {
+        for (long type : new long[]{47, 0x100031}) {
+            NativeInbox.Header early = new NativeInbox.Header(1, 0, FRIEND, type, null);
+            assertFalse(early.candidate(SELF, ALLOWED));
+            assertTrue(early.waitingForServer(SELF, ALLOWED));
+            assertFalse(early.waitingForServer(SELF, Set.of()));
+            assertFalse(new NativeInbox.Header(1, 0, ROOM, type, FRIEND).waitingForServer(SELF, ALLOWED));
+            NativeInbox.Header ready = header(FRIEND, type, null);
+            assertFalse(ready.waitingForServer(SELF, ALLOWED));
+            assertTrue(ready.candidate(SELF, ALLOWED));
+            assertEquals("native_gif", ready.kind());
+        }
+    }
+
     @Test public void metadataOnlyForKnownMediaAndNoUnknownXmlForwarding() {
         assertEquals("image", header(FRIEND, 3, "").kind());
         assertEquals("native_gif", header(FRIEND, 0x100031, "").kind());

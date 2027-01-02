@@ -120,22 +120,48 @@ public final class IncomingStickerTest {
         assertEquals(state, error.state);
     }
 
-    @Test public void admitBeforeCacheAndWaitForNativeBytesWithoutReissuingColdRead() throws Exception {
+    @Test public void admitBeforeCacheAndNeverReturnPlaceholderBytes() throws Exception {
         NativeInbox.Header message = new NativeInbox.Header(7, 42, "friend", 47, null);
         assertTrue(message.allowed("me", Set.of("friend")));
         assertEquals("native_gif", message.kind());
         assertEquals("", message.body("untrusted"));
         store.missing = true;
         missing("pending", 47, true);
+        assertEquals(0, store.reads);
         store.missing = false;
         store.cache = new byte[0];
         store.rendered = GIF; // A different resource or placeholder is not the requested PNG.
-        missing("pending", 47, true);
         missing("pending", 47, false);
         assertEquals(1, store.reads);
         store.cache = PNG;
         check(47, false, StickerFormat.PNG, PNG);
         assertEquals(1, store.reads);
+    }
+
+    @Test public void lateMetadataCanBeReadAfterTheOnlyDownloadClaimWasConsumed() throws Exception {
+        for (long type : new long[]{47, 49, 0x100031}) {
+            load(ANIM);
+            store.group = "fixture.store.pack";
+            store.wrapped = true;
+            store.missing = true;
+            missing("pending", type, true);
+            store.missing = false;
+            store.cache = new byte[0];
+            store.rendered = null;
+            missing("pending", type, false);
+            store.rendered = PNG;
+            missing("pending", type, false);
+            store.rendered = ANIM;
+            check(type, false, StickerFormat.WEBP, ANIM);
+        }
+        assertEquals(9, store.reads);
+        assertEquals(0, store.opens);
+        load(GIF);
+        store.cache = new byte[0];
+        IncomingMedia.Missing pending = assertThrows(IncomingMedia.Missing.class,
+                () -> Media3240.gifSource(loader, store, store));
+        assertEquals("pending", pending.state);
+        assertEquals(9, store.reads);
     }
 
     @Test public void exactResourceAvailableThroughNativeReaderBeforeCacheAppears() throws Exception {
